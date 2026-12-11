@@ -52,6 +52,23 @@ export const TitleBar: React.FC = () => {
   const bridge = getElectronBridge();
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
 
+  const scopeLabel =
+    liveWatch.scopeMode === 'my-work-only'
+      ? 'My Work Only'
+      : liveWatch.scopeMode === 'all-projects'
+      ? 'All Projects'
+      : liveWatch.watchedQueueIds.length > 0 && liveWatch.watchedProjectKeys.length > 0
+      ? `${liveWatch.watchedQueueIds.length}Q + ${liveWatch.watchedProjectKeys.length}P`
+      : liveWatch.watchedQueueIds.length > 0
+      ? `${liveWatch.watchedQueueIds.length} queue${
+          liveWatch.watchedQueueIds.length === 1 ? '' : 's'
+        }`
+      : liveWatch.watchedProjectKeys.length > 0
+      ? `${liveWatch.watchedProjectKeys.length} project${
+          liveWatch.watchedProjectKeys.length === 1 ? '' : 's'
+        }`
+      : 'None selected';
+
   useEffect(() => {
     if (!bridge) return;
     void bridge.window.isMaximized().then(setIsMaximized);
@@ -292,6 +309,11 @@ export const TitleBar: React.FC = () => {
                         ? 'Monitoring Jira Cloud deltas'
                         : 'Demo mode (simulation ready)'}
                     </span>
+                  </div>
+                  <div className="text-[10px] text-txt-muted">
+                    Scope:{' '}
+                    <span className="text-txt-secondary font-medium">{scopeLabel}</span>
+                    {liveWatch.minPriority !== 'Any' ? ` · ${liveWatch.minPriority}+` : ''}
                   </div>
                   <div className="text-[10px] text-txt-muted">
                     Last check:{' '}

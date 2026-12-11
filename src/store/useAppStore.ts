@@ -130,10 +130,11 @@ interface AppState {
 
   updatePreferences: (patch: Partial<AppPreferences>) => void;
   updateLiveWatch: (patch: Partial<LiveWatchSettings>) => void;
+  toggleWatchQueue: (queueId: string) => void;
   dispatchLiveWatchAlerts: (alerts: LiveWatchAlert[]) => void;
   pollLiveUpdates: () => Promise<void>;
   triggerTestNotification: () => void;
-  simulateIncomingTicket: () => Issue;
+  simulateIncomingTicket: (targetQueueId?: string) => Issue;
 
   // Issue actions
   transitionIssueStatus: (issueKey: string, nextStatus: IssueStatus, liveTransitionId?: string) => Promise<void>;
@@ -327,7 +328,13 @@ function mergeIssuesByKey(existing: Issue[], incoming: Issue[]): Issue[] {
   const merged = existing.map((item) => {
     const replacement = incomingMap.get(item.key);
     seen.add(item.key);
-    return replacement ?? item;
+    if (!replacement) return item;
+    const mergedQueueIds = Array.from(
+      new Set([...(item.queueIds ?? []), ...(replacement.queueIds ?? [])])
+    );
+    return mergedQueueIds.length > 0
+      ? { ...replacement, queueIds: mergedQueueIds }
+      : replacement;
   });
   for (const item of incoming) {
     if (!seen.has(item.key)) {
@@ -517,6 +524,32 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
+  toggleWatchQueue: (queueId) => {
+    const lw = normalizeLiveWatch(get().preferences.liveWatch);
+    const queue = get().queues.find((q) => q.id === queueId);
+    const exists = lw.watchedQueueIds.includes(queueId);
+    const nextIds = exists
+      ? lw.watchedQueueIds.filter((id) => id !== queueId)
+      : [...lw.watchedQueueIds, queueId];
+
+    get().updateLiveWatch({
+      watchedQueueIds: nextIds,
+      ...(exists ? {} : { scopeMode: 'selected-queues', enabled: true }),
+    });
+
+    if (queue) {
+      get().pushToast({
+        type: exists ? 'info' : 'success',
+        title: exists ? `Stopped watching "${queue.name}"` : `Watching queue "${queue.name}"`,
+        description: exists
+          ? nextIds.length === 0 && lw.watchedProjectKeys.length === 0
+            ? 'No queues or projects selected — only My Work alerts will fire unless you add one.'
+            : undefined
+          : 'Live alerts scoped to Selected Queues & Projects.',
+      });
+    }
+  },
+
   dispatchLiveWatchAlerts: (alerts) => {
     if (alerts.length === 0) return;
     const lw = normalizeLiveWatch(get().preferences.liveWatch);
@@ -576,8 +609,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       state.lastSyncedAt ||
       new Date(Date.now() - lw.intervalSeconds * 1000).toISOString();
 
+    const watchedQueues = state.queues
+      .filter((q) => lw.watchedQueueIds.includes(q.id))
+      .map((q) => ({
+        id: q.id,
+        serviceDeskId: q.serviceDeskId,
+        name: q.name,
+        jql: q.jql,
+      }));
+
     set({ isPollingUpdates: true });
-    const res = await dataService.pollUpdatesLive(sinceIso, lw.watchedProjectKeys);
+    const res = await dataService.pollUpdatesLive({
+      sinceIso,
+      scopeMode: lw.scopeMode,
+      watchedProjectKeys: lw.watchedProjectKeys,
+      watchedQueues,
+      includePersonal: lw.notifyAssignedToMe || lw.notifyCommentsAndMentions,
+    });
     if (!res.ok) {
       set({ isPollingUpdates: false });
       return;
@@ -588,7 +636,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       currentState.issues,
       res.issues,
       currentState.currentUser,
-      lw
+      lw,
+      currentState.queues
     );
 
     if (res.issues.length > 0) {
@@ -643,10 +692,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  simulateIncomingTicket: () => {
+  simulateIncomingTicket: (targetQueueId) => {
     const s = get();
     const lw = normalizeLiveWatch(s.preferences.liveWatch);
+    const chosenQueueId =
+      targetQueueId ||
+      lw.watchedQueueIds.find((id) => id !== 'q-all') ||
+      lw.watchedQueueIds[0] ||
+      'q-unassigned';
+    const targetQueue = s.queues.find((q) => q.id === chosenQueueId);
+    const desk = targetQueue
+      ? s.serviceDesks.find((d) => d.id === targetQueue.serviceDeskId)
+      : undefined;
+
     const preferredProject =
+      (desk ? s.projects.find((p) => p.key === desk.projectKey) : undefined) ??
       (lw.watchedProjectKeys.length > 0
         ? s.projects.find((p) => lw.watchedProjectKeys.includes(p.key))
         : s.projects.find((p) => p.projectTypeKey === 'service_desk')) ??
@@ -667,23 +727,37 @@ export const useAppStore = create<AppState>((set, get) => ({
       } satisfies UserRef);
     const nowIso = new Date().toISOString();
 
+    const isApprovalQueue = targetQueue?.id === 'q-approvals';
+    const isSlaQueue = targetQueue?.id === 'q-sla-risk';
+    const isIncidentQueue =
+      targetQueue?.id === 'q-incidents' || preferredProject?.projectTypeKey === 'service_desk';
+
     const newIssue: Issue = {
       id: `iss-sim-${Date.now()}`,
       key,
       projectKey,
-      summary: `Incoming live ticket: elevated checkout gateway 502 rate on edge-us-east`,
+      summary: isApprovalQueue
+        ? `Emergency firewall change awaiting approval for edge-us-east`
+        : `Incoming live ticket: elevated checkout gateway 502 rate on edge-us-east`,
       descriptionText:
-        'Simulated real-time ticket arrival triggered from Live Watch to preview in-app notification cards & native desktop alerts.',
+        'Simulated real-time ticket arrival triggered from Live Watch to preview queue-scoped notification cards & native desktop alerts.',
       descriptionAdf: textToAdf(
-        'Simulated real-time ticket arrival triggered from Live Watch to preview in-app notification cards & native desktop alerts.'
+        'Simulated real-time ticket arrival triggered from Live Watch to preview queue-scoped notification cards & native desktop alerts.'
       ),
-      status:
-        preferredProject?.projectTypeKey === 'service_desk'
-          ? STATUS_CATALOG.waitingSupport
-          : STATUS_CATALOG.todo,
-      priority: 'High',
-      issueType: preferredProject?.projectTypeKey === 'service_desk' ? 'Incident' : 'Bug',
+      status: isApprovalQueue
+        ? STATUS_CATALOG.waitingApproval
+        : preferredProject?.projectTypeKey === 'service_desk'
+        ? STATUS_CATALOG.waitingSupport
+        : STATUS_CATALOG.todo,
+      priority: isSlaQueue ? 'Highest' : 'High',
+      issueType: isApprovalQueue
+        ? 'Change'
+        : isIncidentQueue
+        ? 'Incident'
+        : 'Bug',
       reporter,
+      assignee:
+        targetQueue?.id === 'q-unassigned' || isSlaQueue ? undefined : undefined,
       labels: ['live-watch', 'triage'],
       created: nowIso,
       updated: nowIso,
@@ -694,18 +768,56 @@ export const useAppStore = create<AppState>((set, get) => ({
       issueLinks: [],
       history: [],
       serviceDeskId:
-        preferredProject?.projectTypeKey === 'service_desk' ? 'sd-1' : undefined,
+        desk?.id ?? (preferredProject?.projectTypeKey === 'service_desk' ? 'sd-1' : undefined),
       queueIds:
-        preferredProject?.projectTypeKey === 'service_desk'
-          ? ['q-all', 'q-unassigned', 'q-incidents']
+        preferredProject?.projectTypeKey === 'service_desk' || targetQueue
+          ? Array.from(
+              new Set([
+                'q-all',
+                ...(targetQueue ? [targetQueue.id] : []),
+              ])
+            )
           : undefined,
       requestType:
         preferredProject?.projectTypeKey === 'service_desk'
           ? 'Report a System Problem'
           : undefined,
+      slas: isSlaQueue
+        ? [
+            {
+              id: `sla-sim-${Date.now()}`,
+              name: 'Time to First Response',
+              ongoingCycle: {
+                breached: false,
+                paused: false,
+                remainingMillis: 25 * 60_000,
+                goalMillis: 60 * 60_000,
+                elapsedMillis: 35 * 60_000,
+                startedAtMs: Date.now(),
+              },
+            },
+          ]
+        : undefined,
+      approvals: isApprovalQueue
+        ? [
+            {
+              id: `app-sim-${Date.now()}`,
+              name: 'Emergency Change Approval',
+              finalDecision: 'pending',
+              canAnswerApproval: true,
+              approvers: [{ user: s.currentUser, decision: 'pending' }],
+            },
+          ]
+        : undefined,
     };
 
-    const alerts = detectLiveWatchAlerts(s.issues, [newIssue], s.currentUser, lw);
+    const alerts = detectLiveWatchAlerts(
+      s.issues,
+      [newIssue],
+      s.currentUser,
+      lw,
+      s.queues
+    );
     const updatedIssues = [newIssue, ...s.issues];
     set({
       issues: updatedIssues,
@@ -720,9 +832,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().pushToast({
         type: 'info',
         title: `New ticket · ${newIssue.key}`,
-        description: newIssue.summary,
+        description: `${newIssue.summary} (silenced by current scope "${lw.scopeMode}")`,
         issueKey: newIssue.key,
-        badge: 'New Ticket',
+        badge: 'Preview Only',
         actionLabel: 'Open',
         durationMs: 9000,
       });

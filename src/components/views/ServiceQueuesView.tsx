@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
   Database,
   Headphones,
@@ -9,6 +10,7 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
+import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
 import { useAppStore } from '../../store/useAppStore';
 import { formatRelativeTime } from '../../utils/formatters';
 import { evaluateJql } from '../../utils/queryEngine';
@@ -27,11 +29,18 @@ export const ServiceQueuesView: React.FC = () => {
     issues,
     assetObjects,
     currentUser,
+    preferences,
     openIssue,
     openAsset,
     openCreateIssueModal,
     answerApproval,
+    toggleWatchQueue,
   } = useAppStore();
+
+  const liveWatch = normalizeLiveWatch(preferences.liveWatch);
+  const isQueueWatched = (queueId: string) =>
+    liveWatch.scopeMode === 'selected-queues' &&
+    liveWatch.watchedQueueIds.includes(queueId);
 
   const [selectedDeskId, setSelectedDeskId] = useState(serviceDesks[0]?.id ?? '');
   const [selectedQueueId, setSelectedQueueId] = useState(queues[0]?.id ?? '');
@@ -103,28 +112,53 @@ export const ServiceQueuesView: React.FC = () => {
           <div className="space-y-1">
             {deskQueues.map((q) => {
               const active = activeQueue?.id === q.id;
+              const watched = isQueueWatched(q.id);
               return (
-                <button
+                <div
                   key={q.id}
-                  type="button"
-                  onClick={() => setSelectedQueueId(q.id)}
-                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs transition-colors ${
+                  className={`group flex items-center gap-1 rounded-lg pr-1 transition-colors ${
                     active
                       ? 'bg-accent-subtle text-txt-primary font-semibold'
                       : 'text-txt-secondary hover:bg-hover hover:text-txt-primary'
                   }`}
                 >
-                  <span className="truncate">{q.name}</span>
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
-                      q.id === 'q-sla-risk' && q.issueCount > 0
-                        ? 'bg-rose-500/20 text-rose-400'
-                        : 'bg-elevated text-txt-muted'
+                  <button
+                    type="button"
+                    onClick={() => setSelectedQueueId(q.id)}
+                    className="flex flex-1 items-center justify-between gap-2 px-2.5 py-2 text-xs min-w-0 text-left"
+                  >
+                    <span className="truncate">{q.name}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums shrink-0 ${
+                        q.id === 'q-sla-risk' && q.issueCount > 0
+                          ? 'bg-rose-500/20 text-rose-400'
+                          : 'bg-elevated text-txt-muted'
+                      }`}
+                    >
+                      {q.issueCount}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => toggleWatchQueue(q.id)}
+                    title={
+                      watched
+                        ? `Stop watching "${q.name}" alerts`
+                        : `Watch "${q.name}" for live alerts`
+                    }
+                    aria-label={
+                      watched ? `Stop watching queue ${q.name}` : `Watch queue ${q.name}`
+                    }
+                    className={`rounded-md p-1 transition-all shrink-0 ${
+                      watched
+                        ? 'text-emerald-400 bg-emerald-500/15 hover:bg-emerald-500/25'
+                        : 'text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-elevated hover:text-txt-primary'
                     }`}
                   >
-                    {q.issueCount}
-                  </span>
-                </button>
+                    <Bell className={`h-3 w-3 ${watched ? 'fill-current' : ''}`} />
+                  </button>
+                </div>
               );
             })}
           </div>
@@ -156,6 +190,25 @@ export const ServiceQueuesView: React.FC = () => {
                 className="w-44 rounded-lg border border-subtle bg-canvas pl-8 pr-3 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
               />
             </div>
+
+            {activeQueue && (
+              <button
+                type="button"
+                onClick={() => toggleWatchQueue(activeQueue.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  isQueueWatched(activeQueue.id)
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                    : 'border-subtle bg-surface text-txt-secondary hover:border-strong hover:text-txt-primary'
+                }`}
+              >
+                <Bell
+                  className={`h-3.5 w-3.5 ${
+                    isQueueWatched(activeQueue.id) ? 'fill-current' : ''
+                  }`}
+                />
+                {isQueueWatched(activeQueue.id) ? 'Watching Queue' : 'Watch Queue'}
+              </button>
+            )}
 
             <button
               type="button"

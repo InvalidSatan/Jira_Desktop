@@ -1,7 +1,13 @@
-import React from 'react';
-import { Bell, Keyboard, Moon, RotateCcw, Sliders, Sparkles, Sun } from 'lucide-react';
+import React, { useState } from 'react';
+import { Bell, Keyboard, Moon, RotateCcw, Search, Sliders, Sparkles, Sun } from 'lucide-react';
 import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
-import type { AccentPalette, DensityMode, ThemeMode } from '../../shared/types';
+import type {
+  AccentPalette,
+  DensityMode,
+  LiveWatchMinPriority,
+  LiveWatchScopeMode,
+  ThemeMode,
+} from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
 
 const ACCENTS: Array<{ id: AccentPalette; label: string; color: string }> = [
@@ -22,15 +28,19 @@ export const SettingsView: React.FC = () => {
   const {
     preferences,
     projects,
+    queues,
+    serviceDesks,
     workspaceMode,
     updatePreferences,
     updateLiveWatch,
+    toggleWatchQueue,
     triggerTestNotification,
     simulateIncomingTicket,
     resetDemoData,
     setShortcutsModalOpen,
   } = useAppStore();
 
+  const [queueFilter, setQueueFilter] = useState('');
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
 
   const toggleWatchedProject = (projectKey: string) => {
@@ -38,8 +48,15 @@ export const SettingsView: React.FC = () => {
     const next = exists
       ? liveWatch.watchedProjectKeys.filter((k) => k !== projectKey)
       : [...liveWatch.watchedProjectKeys, projectKey];
-    updateLiveWatch({ watchedProjectKeys: next });
+    updateLiveWatch({
+      watchedProjectKeys: next,
+      ...(exists ? {} : { scopeMode: 'selected-queues' }),
+    });
   };
+
+  const filteredQueues = queueFilter.trim()
+    ? queues.filter((q) => q.name.toLowerCase().includes(queueFilter.trim().toLowerCase()))
+    : queues;
 
   return (
     <div className="h-full overflow-y-auto p-6">
@@ -184,6 +201,70 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
+          {/* Notification Scope */}
+          <div className="border-t border-subtle pt-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
+                Notification Scope
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] text-txt-muted">Minimum Priority:</label>
+                <select
+                  value={liveWatch.minPriority}
+                  onChange={(e) =>
+                    updateLiveWatch({ minPriority: e.target.value as LiveWatchMinPriority })
+                  }
+                  aria-label="Minimum alert priority"
+                  className="rounded-lg border border-subtle bg-canvas px-2.5 py-1 text-xs text-txt-primary"
+                >
+                  <option value="Any">Any priority</option>
+                  <option value="Medium">Medium & above</option>
+                  <option value="High">High & Highest</option>
+                  <option value="Highest">Highest only</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {(
+                [
+                  [
+                    'my-work-only',
+                    'My Work Only',
+                    'Assigned tickets, @mentions & comments on your tickets (quietest)',
+                  ],
+                  [
+                    'selected-queues',
+                    'Selected Queues & Projects',
+                    'Only the specific queues & projects checked below + My Work',
+                  ],
+                  [
+                    'all-projects',
+                    'All Projects & Queues',
+                    'Alert for new tickets across every project & queue',
+                  ],
+                ] as Array<[LiveWatchScopeMode, string, string]>
+              ).map(([mode, title, desc]) => {
+                const active = liveWatch.scopeMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => updateLiveWatch({ scopeMode: mode })}
+                    className={`rounded-xl border p-3 text-left transition-all ${
+                      active
+                        ? 'border-accent bg-accent-subtle/40'
+                        : 'border-subtle bg-canvas/50 hover:border-strong'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-txt-primary">{title}</div>
+                    <div className="mt-1 text-[11px] text-txt-muted leading-snug">{desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-subtle pt-4">
             <div className="space-y-2">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
@@ -233,7 +314,7 @@ export const SettingsView: React.FC = () => {
                   }
                   className="rounded border-subtle accent-[var(--accent)]"
                 />
-                New tickets in watched projects
+                New tickets (within selected scope)
               </label>
               <label className="flex items-center gap-2 text-xs text-txt-primary cursor-pointer select-none">
                 <input
@@ -260,9 +341,98 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
+          {/* Watched Service Queues */}
+          {queues.length > 0 && (
+            <div className="border-t border-subtle pt-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
+                    Watched Service Queues ({liveWatch.watchedQueueIds.length} selected)
+                  </div>
+                  <div className="text-[11px] text-txt-muted">
+                    Pick specific JSM queues to monitor (clicking a queue switches scope to Selected Queues & Projects)
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {queues.length > 8 && (
+                    <div className="relative">
+                      <Search className="absolute left-2 top-1.5 h-3 w-3 text-txt-muted" />
+                      <input
+                        value={queueFilter}
+                        onChange={(e) => setQueueFilter(e.target.value)}
+                        placeholder="Filter queues..."
+                        className="w-36 rounded-lg border border-subtle bg-canvas pl-6 pr-2 py-1 text-[11px] text-txt-primary focus:border-accent focus:outline-none"
+                      />
+                    </div>
+                  )}
+                  {liveWatch.watchedQueueIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => updateLiveWatch({ watchedQueueIds: [] })}
+                      className="text-[11px] text-txt-secondary hover:text-txt-primary hover:underline"
+                    >
+                      Clear queues
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {(serviceDesks.length > 0
+                  ? serviceDesks
+                  : [{ id: '', projectKey: 'JSM', projectName: 'Service Queues' }]
+                ).map((desk) => {
+                  const deskQs = filteredQueues.filter(
+                    (q) => !desk.id || q.serviceDeskId === desk.id
+                  );
+                  if (deskQs.length === 0) return null;
+                  return (
+                    <div key={desk.id || 'all'} className="space-y-1.5">
+                      {serviceDesks.length > 1 && (
+                        <div className="text-[10px] font-semibold text-txt-muted">
+                          {desk.projectKey} — {desk.projectName}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-1.5">
+                        {deskQs.map((q) => {
+                          const watched =
+                            liveWatch.scopeMode === 'selected-queues' &&
+                            liveWatch.watchedQueueIds.includes(q.id);
+                          return (
+                            <button
+                              key={q.id}
+                              type="button"
+                              onClick={() => toggleWatchQueue(q.id)}
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                                watched
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                  : 'border-subtle bg-canvas text-txt-secondary hover:text-txt-primary'
+                              }`}
+                            >
+                              <Bell
+                                className={`h-3 w-3 ${
+                                  watched ? 'fill-current text-emerald-400' : 'text-txt-muted'
+                                }`}
+                              />
+                              <span>{q.name}</span>
+                              <span className="rounded bg-elevated px-1 py-0.5 font-mono text-[10px] text-txt-muted">
+                                {q.issueCount}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Watched Whole Projects */}
           <div className="border-t border-subtle pt-4 space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
-              Watched Project Scope
+              Watched Whole Projects (for Selected Queues & Projects scope)
             </div>
             <div className="flex flex-wrap gap-1.5">
               <button
@@ -274,10 +444,12 @@ export const SettingsView: React.FC = () => {
                     : 'border-subtle bg-canvas text-txt-secondary hover:text-txt-primary'
                 }`}
               >
-                All Projects
+                None (Queues Only)
               </button>
               {projects.map((proj) => {
-                const selected = liveWatch.watchedProjectKeys.includes(proj.key);
+                const selected =
+                  liveWatch.scopeMode === 'selected-queues' &&
+                  liveWatch.watchedProjectKeys.includes(proj.key);
                 return (
                   <button
                     key={proj.key}

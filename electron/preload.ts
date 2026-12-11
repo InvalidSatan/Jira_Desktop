@@ -42,8 +42,7 @@ const bridge: JiraDesktopBridge = {
   jira: {
     testConnection: (input) => ipcRenderer.invoke('jira:testConnection', input),
     syncWorkspace: () => ipcRenderer.invoke('jira:syncWorkspace'),
-    pollUpdates: (sinceIso, watchedProjectKeys) =>
-      ipcRenderer.invoke('jira:pollUpdates', sinceIso, watchedProjectKeys),
+    pollUpdates: (req) => ipcRenderer.invoke('jira:pollUpdates', req),
     searchIssues: (jql, maxResults) => ipcRenderer.invoke('jira:searchIssues', jql, maxResults),
     getTransitions: (issueKey) => ipcRenderer.invoke('jira:getTransitions', issueKey),
     transitionIssue: (issueKey, transitionId) =>

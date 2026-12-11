@@ -390,13 +390,34 @@ export type ThemeMode = 'dark' | 'light';
 export type AccentPalette = 'cobalt' | 'indigo' | 'emerald' | 'amber' | 'rose';
 export type DensityMode = 'compact' | 'comfortable' | 'spacious';
 
+export type LiveWatchScopeMode = 'my-work-only' | 'selected-queues' | 'all-projects';
+export type LiveWatchMinPriority = 'Any' | 'Medium' | 'High' | 'Highest';
+
+export interface LiveWatchPollQueueTarget {
+  id: string;
+  serviceDeskId: string;
+  name: string;
+  jql: string;
+}
+
+export interface LiveWatchPollRequest {
+  sinceIso: string;
+  scopeMode: LiveWatchScopeMode;
+  watchedProjectKeys: string[];
+  watchedQueues: LiveWatchPollQueueTarget[];
+  includePersonal: boolean;
+}
+
 export interface LiveWatchSettings {
   enabled: boolean;
   intervalSeconds: number;
+  scopeMode: LiveWatchScopeMode;
   desktopNotifications: boolean;
   inAppToasts: boolean;
   muted: boolean;
   watchedProjectKeys: string[];
+  watchedQueueIds: string[];
+  minPriority: LiveWatchMinPriority;
   notifyNewTickets: boolean;
   notifyAssignedToMe: boolean;
   notifyCommentsAndMentions: boolean;
@@ -551,8 +572,7 @@ export interface JiraDesktopBridge {
     }) => Promise<ConnectionTestResult>;
     syncWorkspace: () => Promise<LiveWorkspaceSyncResult>;
     pollUpdates: (
-      sinceIso: string,
-      watchedProjectKeys?: string[]
+      req: LiveWatchPollRequest
     ) => Promise<{ ok: boolean; issues: Issue[]; checkedAt: string; error?: string }>;
     searchIssues: (jql: string, maxResults?: number) => Promise<{ ok: boolean; issues: Issue[]; error?: string }>;
     getTransitions: (issueKey: string) => Promise<{ ok: boolean; transitions: IssueTransitionOption[]; error?: string }>;

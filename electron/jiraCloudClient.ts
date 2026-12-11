@@ -1,5 +1,10 @@
 import { adfToPlainText, textToAdf } from '../src/shared/adf';
-import { buildDeltaPollJql } from '../src/shared/liveWatchConfig';
+import {
+  buildDeltaPollJql,
+  buildPersonalDeltaJql,
+  buildProjectDeltaJql,
+  buildQueueDeltaJql,
+} from '../src/shared/liveWatchConfig';
 import type {
   ApprovalItem,
   AssetAttributeKind,
@@ -24,6 +29,7 @@ import type {
   IssueTransitionOption,
   IssueTypeName,
   JiraDashboardSummary,
+  LiveWatchPollRequest,
   LiveWorkspaceSyncResult,
   PriorityName,
   Project,
@@ -265,10 +271,14 @@ export function mergeDeduplicatedIssues(groups: Issue[][]): Issue[] {
       if (!existing) {
         byKey.set(issue.key, issue);
       } else {
+        const mergedQueueIds = Array.from(
+          new Set([...(existing.queueIds ?? []), ...(issue.queueIds ?? [])])
+        );
         byKey.set(issue.key, {
           ...existing,
           watching: Boolean(existing.watching || issue.watching),
           mentionedMe: Boolean(existing.mentionedMe || issue.mentionedMe),
+          queueIds: mergedQueueIds.length > 0 ? mergedQueueIds : undefined,
         });
       }
     }
@@ -1668,7 +1678,7 @@ export class JiraCloudClient {
           });
           try {
             const qResp = await this.requestSite<{ values?: any[] }>(
-              `/rest/servicedeskapi/servicedesk/${d.id}/queue?includeCount=true`
+              `/rest/servicedeskapi/servicedesk/${d.id}/queue?includeCount=true&limit=100`
             );
             for (const q of qResp.values ?? []) {
               queues.push({
@@ -1902,8 +1912,7 @@ export class JiraCloudClient {
   }
 
   async pollUpdates(
-    sinceIso: string,
-    watchedProjectKeys: string[] = []
+    req: LiveWatchPollRequest
   ): Promise<{ issues: Issue[]; checkedAt: string }> {
     if (!this.cachedAccountId) {
       try {
@@ -1918,8 +1927,86 @@ export class JiraCloudClient {
     }
 
     const checkedAt = new Date().toISOString();
-    const jql = buildDeltaPollJql(sinceIso, watchedProjectKeys);
-    const issues = await this.searchIssues(jql, 40, this.cachedAccountId);
-    return { issues, checkedAt };
+
+    if (req.scopeMode === 'all-projects') {
+      const jql = buildDeltaPollJql(req.sinceIso, []);
+      const issues = await this.searchIssues(jql, 40, this.cachedAccountId);
+      return { issues, checkedAt };
+    }
+
+    if (req.scopeMode === 'my-work-only') {
+      if (!req.includePersonal) {
+        return { issues: [], checkedAt };
+      }
+      const jql = buildPersonalDeltaJql(req.sinceIso);
+      const issues = await this.searchIssues(jql, 30, this.cachedAccountId);
+      return { issues, checkedAt };
+    }
+
+    // Selected Queues & Projects mode
+    const tasks: Array<Promise<Issue[]>> = [];
+
+    if (req.includePersonal) {
+      tasks.push(
+        this.searchIssues(
+          buildPersonalDeltaJql(req.sinceIso),
+          30,
+          this.cachedAccountId
+        ).catch(() => [] as Issue[])
+      );
+    }
+
+    if (req.watchedProjectKeys.length > 0) {
+      tasks.push(
+        this.searchIssues(
+          buildProjectDeltaJql(req.watchedProjectKeys, req.sinceIso),
+          40,
+          this.cachedAccountId
+        ).catch(() => [] as Issue[])
+      );
+    }
+
+    const sinceMs = Date.parse(req.sinceIso);
+    const cutoffMs = Number.isNaN(sinceMs) ? Date.now() - 5 * 60_000 : sinceMs - 60_000;
+
+    for (const q of req.watchedQueues.slice(0, 10)) {
+      tasks.push(
+        (async () => {
+          try {
+            const jql = buildQueueDeltaJql(q.jql, req.sinceIso);
+            const qIssues = await this.searchIssues(jql, 25, this.cachedAccountId);
+            return qIssues.map((iss) => ({
+              ...iss,
+              queueIds: Array.from(new Set([...(iss.queueIds ?? []), q.id])),
+            }));
+          } catch {
+            try {
+              const qResp = await this.requestSite<{ values?: any[] }>(
+                `/rest/servicedeskapi/servicedesk/${q.serviceDeskId}/queue/${q.id}/issue?limit=25`
+              );
+              return (qResp.values ?? [])
+                .map((item) => this.normalizeIssue(item, this.cachedAccountId))
+                .filter((iss) => (Date.parse(iss.updated) || 0) >= cutoffMs)
+                .map((iss) => ({
+                  ...iss,
+                  queueIds: Array.from(new Set([...(iss.queueIds ?? []), q.id])),
+                }));
+            } catch {
+              return [] as Issue[];
+            }
+          }
+        })()
+      );
+    }
+
+    if (tasks.length === 0) {
+      return { issues: [], checkedAt };
+    }
+
+    const batches = await Promise.all(tasks);
+    return {
+      issues: mergeDeduplicatedIssues(batches),
+      checkedAt,
+    };
   }
 }

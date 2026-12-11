@@ -13,6 +13,7 @@ import type {
   Issue,
   JiraConnectionConfig,
   JiraDashboardSummary,
+  LiveWatchPollRequest,
   SavedAssetSearch,
   UserRef,
   WorkspaceMode,
@@ -672,10 +673,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'jira:pollUpdates',
-    async (_event, sinceIso: string, watchedProjectKeys?: string[]) => {
+    async (_event, req: LiveWatchPollRequest) => {
       try {
         const { client } = getLiveClient();
-        const res = await client.pollUpdates(sinceIso, watchedProjectKeys);
+        const res = await client.pollUpdates(req);
         return { ok: true, issues: res.issues, checkedAt: res.checkedAt };
       } catch (err: any) {
         return {

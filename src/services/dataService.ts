@@ -17,6 +17,7 @@ import type {
   JiraConnectionConfig,
   JiraDashboardSummary,
   JiraDesktopBridge,
+  LiveWatchPollRequest,
   LiveWorkspaceSyncResult,
   SavedAssetSearch,
   UserRef,
@@ -237,8 +238,7 @@ export const dataService = {
   },
 
   async pollUpdatesLive(
-    sinceIso: string,
-    watchedProjectKeys?: string[]
+    req: LiveWatchPollRequest
   ): Promise<{ ok: boolean; issues: Issue[]; checkedAt: string; error?: string }> {
     const bridge = getElectronBridge();
     if (!bridge) {
@@ -249,7 +249,7 @@ export const dataService = {
         error: 'Not in Electron runtime.',
       };
     }
-    return bridge.jira.pollUpdates(sinceIso, watchedProjectKeys);
+    return bridge.jira.pollUpdates(req);
   },
 
   async showDesktopNotification(payload: DesktopNotificationPayload): Promise<boolean> {
