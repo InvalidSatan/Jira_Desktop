@@ -1,42 +1,296 @@
+<div align="center">
+
 # JIRA Desktop
 
-An interactive, sleek Windows desktop workstation built with **Electron + React + TypeScript** for managing **Jira Cloud**, **Jira Software**, **Jira Service Management (JSM)**, and **JSM Assets / CMDB** outside of a browser.
+**A high-speed, keyboard-first desktop workstation for Jira Software, Jira Service Management, and JSM Assets CMDB.**
 
-## Key Capabilities
+![Electron](https://img.shields.io/badge/Electron-33-47848F?style=flat-square&logo=electron&logoColor=white)
+![React](https://img.shields.io/badge/React-18-61DAFB?style=flat-square&logo=react&logoColor=111827)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-6-646CFF?style=flat-square&logo=vite&logoColor=white)
+![Tailwind CSS](https://img.shields.io/badge/Tailwind%20CSS-3.4-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white)
+![Vitest](https://img.shields.io/badge/Vitest-2-6E9F18?style=flat-square&logo=vitest&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop-0078D6?style=flat-square&logo=windows&logoColor=white)
 
-- **Personal Command Center (`My Work`)**: Unified inbox across *Assigned*, *Watching*, *Mentioned*, *Pending Approvals*, and *Recently Updated* with instant quick-capture, inline status transitions, and live worklog time tracking.
-- **Executive Telemetry (`Analytics`)**: Sprint burndown, issue lifecycle distribution, team workload charts, SLA compliance, and CMDB health pulse.
-- **Power JQL Explorer**: Client/live JQL query bar with syntax validation, saved views, multi-select bulk transitions/assignments, and CSV / JSON export.
-- **Jira Software (`Boards`, `Backlog & Sprints`, `Roadmap Timeline`)**: Drag-and-drop Kanban & Scrum boards with WIP limits and swimlanes, sprint planning with inline story-point editing, and an interactive Epics Gantt roadmap.
-- **Jira Service Management (`Service Queues`)**: Live ticking SLA countdown timers, breach detection, one-click Approval / Decline workflows, and *Internal Note* vs. *Reply to Customer* comment composer.
-- **Assets & CMDB Topology (`Assets CMDB`)**: Hierarchical object schemas & types, AQL query bar, table/card views, inline attribute editor, and an interactive pan-and-zoom SVG **Dependency & Blast-Radius Graph** linking infrastructure CIs directly to Jira incidents.
-- **Built-in Demo Workspace + Live Jira Cloud Sync**: Explore immediately with the interactive **NovaCorp Enterprise** demo dataset, or connect your live Atlassian Cloud site (`*.atlassian.net`) with Windows DPAPI encrypted API token storage (`Electron safeStorage`).
+[Overview](#overview) ·
+[Capabilities](#core-capabilities) ·
+[Live Watch](#live-watch--desktop-notifications) ·
+[Architecture](#architecture--security) ·
+[Quick Start](#quick-start) ·
+[Jira Cloud Setup](#connecting-to-live-jira-cloud) ·
+[Shortcuts](#keyboard-shortcuts) ·
+[Development](#development--testing)
+
+</div>
+
+---
+
+## Overview
+
+**JIRA Desktop** eliminates browser tab sprawl by bringing **Jira Cloud**, **Jira Software**, **Jira Service Management (JSM)**, and **JSM Assets / CMDB** into a single frameless Electron desktop workspace. Designed for SREs, platform engineers, IT operations leads, and engineering managers, it pairs multi-tab issue inspection and keyboard-driven navigation with direct Atlassian Cloud API integration.
+
+Switch between two workspace modes directly from the title bar:
+
+| Mode | Purpose | Persistence & Data |
+| :--- | :--- | :--- |
+| **NovaCorp Enterprise (Demo)** | Explore every feature immediately with zero Atlassian setup — Software boards, active sprints, JSM SLA queues, pending CAB approvals, and a 24-node CMDB topology graph. | Persisted locally in `localStorage` and resettable anytime from **Appearance**. |
+| **Live Jira Cloud** | Work directly against your `*.atlassian.net` tenant across REST v3, Agile 1.0, JSM Service Desk, and JSM Assets Cloud APIs. | API token encrypted at rest via **Windows DPAPI** (`Electron safeStorage`); sync metadata stored locally. |
+
+---
+
+## Core Capabilities
+
+### Tabbed Multitasking, Title Bar & Command Palette
+- **Multi-Tab Workspace (`WorkspaceTabBar`)**: Keep a pinned primary workspace view alongside dynamic open tabs for individual tickets, CMDB asset records, and side-by-side views (including a one-click **`+ Assets`** tab launcher). Supports middle-click to close, right-click to close other tabs, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycling, and `Ctrl+W`.
+- **Global Command Palette (`Ctrl+K`)**: Instant fuzzy search across issues, CMDB assets, saved JQL filters, views, workspace sync, issue creation, and theme toggles.
+- **Frameless Native Window (`TitleBar`)**: Includes the Demo/Live workspace switcher, persistent live worklog stopwatch pill (pause, resume, stop & log directly from the header), quick-create button (`C`), manual sync trigger, and Live Watch status popover.
+
+### Personal Command Center (`My Work`)
+- Six focused triage tabs: **Assigned**, **Activity**, **Watching**, **Mentioned**, **Approvals**, and **Recent**.
+- Urgency-ranked triage with SLA breach and `< 1h` risk indicators, **Needs Reply** detection, unread/read state tracking, inline status transitions, one-click worklog timer start, and an inline **Quick Reply** composer supporting **Internal agent note** vs. public replies.
+
+### Executive Telemetry & Jira Dashboards (`Analytics`)
+- **Executive Overview**: Active sprint burndown, issue lifecycle distribution, team workload charts (Recharts), SLA compliance percentage, and CMDB operational health pulse.
+- **Jira Cloud Dashboard Importer**: Search, import, switch between, and refresh gadgets from your existing Jira Cloud dashboards directly inside the desktop client.
+
+### Power JQL Explorer (`JQL Explorer`)
+- Executes live JQL against Jira Cloud (`POST /rest/api/3/search/jql`) or evaluates queries locally in Demo mode via the built-in JQL query engine with syntax validation.
+- One-click JQL snippets, a saved & favorite views sidebar, floating multi-select bulk action bar (**Set Status**, **Set Priority**, **Assign To**), and **CSV / JSON export**.
+
+### Jira Software Delivery (`Boards`, `Backlog & Sprints`, `Roadmap Timeline`)
+- **Boards**: Drag-and-drop Kanban & Scrum boards with quick filters (**My Issues**, **High Priority**, **Linked Assets**) and swimlanes grouped by **Assignee**, **Priority**, or **Epic**.
+- **Backlog & Sprints**: Collapsible Epics filter panel, inline story-point editing, sprint start/complete controls, and sprint/backlog reassignment.
+- **Roadmap Timeline**: Interactive Epics Gantt roadmap with expandable child milestones, **Months** / **Wide** zoom modes, and a `Today` indicator.
+
+### Full Ticket Inspector (`Issue Detail`)
+- Opens inside dedicated workspace tabs so multiple issues stay open side-by-side without losing your place.
+- Renders rich **Atlassian Document Format (ADF)** descriptions with copyable syntax-labeled code blocks and `@mention` pills.
+- Live `editmeta`-driven system and custom field editing, workflow transitions, assignable user search, JSM Approvals banner, ticking SLA badges, Subtasks, Linked Issues, Attachments, Linked CMDB Assets, **Internal Note** vs. **Reply to Customer** comments, Worklogs (manual duration input + live stopwatch), and full Changelog History.
+
+### Jira Service Management (`Service Queues`)
+- Multi-Service-Desk and queue navigation with authoritative live queue counts, live SLA countdown timers, breach detection, one-click **Approve / Decline** CAB decisions, and per-queue Live Watch bell toggles.
+
+### Assets & CMDB Topology (`Assets CMDB`)
+- **Dual Search Modes**: Quick **Serial / Asset Tag** lookup (across all schemas or scoped to one schema) and an **AQL Query Bar** with presets and saved/pinned searches.
+- **Three Exploration Views**: Customizable **Table** (toggleable extra attribute columns + full CSV/JSON export), **Cards**, and an interactive pan-and-zoom SVG **Dependency & Blast-Radius Graph** with 1-hop cross-schema neighbor traversal.
+- **Asset Detail Card**: View inline or in its own workspace tab, inspect object type attribute schemas, pick linked objects via searchable reference lookup, edit attributes inline, inspect connected Jira tickets, and create or update CMDB objects.
+
+### Appearance & Personalization (`Appearance`)
+- **Themes**: *Obsidian Dark* and *Porcelain Light*.
+- **Accent Palettes**: *Cobalt Blue*, *Electric Indigo*, *Emerald Mint*, *Amber Gold*, and *Crimson Rose*.
+- **UI Density**: *Compact*, *Comfortable*, and *Spacious*, plus a collapsible navigation sidebar and configurable background full sync (`Manual only`, `2m`, `5m`, `15m`).
+
+---
+
+## Live Watch & Desktop Notifications
+
+Live Watch performs lightweight background delta polling using bounded `updated >= "-Xm"` JQL queries so you receive timely updates without triggering full workspace syncs.
+
+| Setting | Options | Notes |
+| :--- | :--- | :--- |
+| **Polling Interval** | `15s`, `30s` (default), `1m`, `2m` | Configurable from **Appearance** or inspected from the Title Bar **Live** popover. |
+| **Notification Scope** | `My Work Only` (default), `Selected Queues & Projects`, `All Projects & Queues` | Toggle individual JSM queues directly from **Service Queues** or pick projects in **Appearance**. |
+| **Minimum Priority** | `Any`, `Medium & above`, `High & Highest`, `Highest only` | Filters out low-noise alerts while keeping high-severity incidents loud. |
+| **Event Triggers** | New tickets in scope, Newly assigned to me, New comments & `@mentions` | Each trigger can be enabled or disabled independently. |
+| **Alert Delivery** | In-app clickable toast cards, Native Windows notifications, **Do Not Disturb** mute | Clicking a native Windows notification restores/focuses the window and opens the exact issue. |
+| **Demo Testing** | **Send Test Alert**, **Simulate Incoming Ticket** | Test notification routing and UI cards directly in Demo mode. |
+
+---
+
+## Architecture & Security
+
+```mermaid
+flowchart LR
+  subgraph Renderer["Renderer Process (Sandboxed UI)"]
+    UI["React 18 + Tailwind CSS + Recharts"]
+    Store["Zustand Store + Client Query Engine"]
+  end
+
+  Bridge["Preload contextBridge (contextIsolation: true)"]
+
+  subgraph Main["Electron Main Process"]
+    IPC["IPC Handlers + Native Notifications"]
+    Vault["safeStorage (Windows DPAPI) + Atomic Config"]
+    Client["JiraCloudClient (HTTPS)"]
+  end
+
+  subgraph Cloud["Atlassian Cloud APIs"]
+    REST["Jira Platform REST API v3"]
+    Agile["Jira Software Agile API 1.0"]
+    JSM["JSM Service Desk API"]
+    Assets["JSM Assets Cloud API v1"]
+  end
+
+  UI --> Store
+  Store --> Bridge
+  Bridge --> IPC
+  IPC --> Vault
+  IPC --> Client
+  Client --> REST
+  Client --> Agile
+  Client --> JSM
+  Client --> Assets
+```
+
+### Security & Local Persistence
+- **Process Isolation**: BrowserWindow runs with `contextIsolation: true`, `nodeIntegration: false`, and `sandbox: true`. Exposed capabilities flow strictly through `electron/preload.ts`.
+- **Credential Encryption**: Jira Cloud API tokens never enter renderer memory and are encrypted at rest via Windows DPAPI (`safeStorage.encryptString`) in `%APPDATA%\jira-desktop\secrets.enc.json`.
+- **Atomic Configuration Storage**: Preferences, connection metadata, imported dashboards, and saved asset searches are written atomically to `%APPDATA%\jira-desktop\config.json`.
+- **Runtime Guards**: Enforces a single application instance (`app.requestSingleInstanceLock()`) and validates `http://` / `https://` protocols before opening external URLs.
+
+### Atlassian Cloud API Coverage
+
+| Surface | Endpoints Used | Capabilities |
+| :--- | :--- | :--- |
+| **Jira Platform REST v3** | `/rest/api/3/myself`, `/search/jql`, `/issue` (`expand=names,editmeta,changelog`), `/transitions`, `/comment`, `/worklog`, `/dashboard`, `/filter`, `/user/assignable/search`, `/status`, `/project/search` | Workspace sync, live JQL search, dynamic field editing, transitions, comments, worklogs, and dashboard import. |
+| **Jira Software Agile 1.0** | `/rest/agile/1.0/board`, `/board/{id}/configuration`, `/board/{id}/sprint`, `/sprint/{id}/issue` | Scrum/Kanban board column discovery, active/future sprints, and sprint assignment. |
+| **JSM Service Desk API** | `/rest/servicedeskapi/servicedesk`, `/queue`, `/queue/{id}/issue`, `/request/{key}/comment`, `/sla`, `/approval`, `/assets/workspace` | Service desks, live queue issue lists, internal vs. customer comments, SLAs, CAB approvals, and Assets workspace discovery. |
+| **JSM Assets Cloud v1** | `https://api.atlassian.com/jsm/assets/workspace/{workspaceId}/v1/...` (with `ex/jira/{cloudId}` fallback) | AQL search, total counts, serial lookup, object type attribute schemas, linked object reference search, connected Jira tickets, and object CRUD. |
+
+---
 
 ## Quick Start
 
+### Prerequisites
+- **Node.js 20+** and **npm**
+- **Windows 10 / 11** (primary target for Windows DPAPI credential encryption and `Launch-Jira-Desktop.bat`; development mode also runs on macOS/Linux via Electron)
+
+### Install & Launch in Development Mode
+
 ```powershell
-# 1. Install dependencies (already done if node_modules exists)
+git clone https://github.com/InvalidSatan/Jira_Desktop.git
+cd Jira_Desktop
 npm install
-
-# 2. Launch in development mode (Vite HMR + Electron)
 npm run dev
+```
 
-# 3. Or build production bundles & double-click Launch-Jira-Desktop.bat
+`npm run dev` builds the Electron main and preload bundles with `esbuild`, starts the Vite dev server on `http://127.0.0.1:5173`, and launches the Electron desktop window with Hot Module Replacement.
+
+### Production Build & Windows One-Click Launcher
+
+```powershell
+# Build renderer (dist/) and Electron bundles (dist-electron/)
 npm run build
+
+# Launch production Electron app
 npm run start
 ```
 
-## Connecting Live Jira Cloud
+Or double-click **`Launch-Jira-Desktop.bat`** from Windows Explorer — it checks for `dist\index.html` and `dist-electron\main.cjs`, runs `npm run build` automatically if missing, and launches Electron directly.
 
-1. Open **Connections** in the sidebar.
-2. Enter your Jira Cloud URL (e.g. `https://your-company.atlassian.net`), Atlassian account email, and an API token created at `https://id.atlassian.com/manage-profile/security/api-tokens`.
-3. Click **Test Connection** — JIRA Desktop automatically verifies REST v3 (`/rest/api/3/myself`), discovers Agile boards, JSM Service Desks, and your JSM Assets `workspaceId`.
-4. Click **Save & Sync Live**. Your API token is encrypted locally using Windows DPAPI via Electron `safeStorage` and never leaves the main process.
+> [!NOTE]
+> Running `npm run dev:vite` opens the UI in a standard browser using the built-in **NovaCorp Enterprise** Demo Workspace persisted to `localStorage`. Live Jira Cloud connectivity and DPAPI credential storage require the Electron desktop runtime (`npm run dev` or `npm run start`).
+
+---
+
+## Connecting to Live Jira Cloud
+
+1. Open **Connections** in the left sidebar (or click the Workspace Switcher in the title bar).
+2. Enter your **Jira Cloud Site URL** (e.g., `https://your-company.atlassian.net`), **Atlassian Account Email**, and an API token generated at [Atlassian API Tokens](https://id.atlassian.com/manage-profile/security/api-tokens).
+3. Click **Test Connection** — JIRA Desktop verifies `/rest/api/3/myself` and automatically discovers Projects, Agile Boards, JSM Service Desks, and your JSM Assets `workspaceId`.
+4. Click **Save & Sync Live**. Your API token is encrypted locally with Windows DPAPI and remains strictly inside the Electron main process.
+
+<details>
+<summary>Connection & Sync Tips</summary>
+
+- **Partial Licensing**: If your Jira Cloud site does not include JSM or JSM Assets, **Test Connection** and **Save & Sync Live** still succeed for Jira Software and surface clear partial-sync notes rather than blocking access.
+- **Manual Assets Workspace ID**: If automatic Assets workspace discovery is restricted by site permissions, you can paste your Assets `workspaceId` directly into the optional **JSM Assets Workspace ID** field before testing or saving.
+- **Instant Workspace Switching**: Once configured, switch freely between **NovaCorp Enterprise (Demo)** and your **Live Jira Cloud** workspace from the top-left title bar menu without re-entering credentials.
+
+</details>
+
+---
 
 ## Keyboard Shortcuts
 
-- `Ctrl + K`: Global Command Palette (issues, CMDB assets, views, actions)
-- `C`: Create New Issue
-- `G` then `M / D / E / B / S / T / Q / A`: Navigate directly to views
-- `?`: Open Keyboard Shortcuts Reference
-- `Esc`: Close topmost drawer or modal
+Press **`?`** anywhere outside an input field to open the in-app **Keyboard Shortcuts** modal.
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl` + `K` | Open Global Command Palette |
+| `C` | Create New Issue |
+| `G` then `M` | Go to **My Work** Inbox |
+| `G` then `D` | Go to **Analytics** Dashboard |
+| `G` then `E` | Go to **JQL Explorer** |
+| `G` then `B` | Go to **Boards** (Kanban / Scrum) |
+| `G` then `S` | Go to **Backlog & Sprints** |
+| `G` then `T` | Go to **Roadmap Timeline** |
+| `G` then `Q` | Go to **Service Queues** |
+| `G` then `A` | Go to **Assets CMDB** |
+| `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | Cycle Next / Previous Open Tab |
+| `Ctrl` + `W` | Close Active Ticket / Asset Tab |
+| `?` | Show Keyboard Shortcuts Reference |
+| `Esc` | Close Topmost Modal or Return to Workspace Tab |
+
+---
+
+## Project Structure
+
+```text
+JIRA_DESKTOP/
+├── electron/
+│   ├── main.ts                     # Frameless window, IPC handlers, DPAPI secrets & native notifications
+│   ├── preload.ts                  # Sandboxed contextBridge API exposed as window.jiraDesktop
+│   └── jiraCloudClient.ts          # Atlassian Cloud REST v3, Agile 1.0, JSM & Assets Cloud client
+├── scripts/
+│   ├── build-electron.mjs          # esbuild bundler for Electron main & preload (CJS)
+│   └── dev.mjs                     # Orchestrates Electron build, Vite HMR server & Electron launch
+├── src/
+│   ├── components/
+│   │   ├── common/                 # AdfRenderer, Badges, CreateIssueModal
+│   │   ├── drawers/                # IssueDetailDrawer (embedded tab ticket inspector)
+│   │   ├── layout/                 # TitleBar, Sidebar, WorkspaceTabBar, CommandPalette, Modals, Toasts
+│   │   └── views/                  # MyWork, Dashboard (+ gadgets), Explorer, Boards, Backlog, Timeline,
+│   │                               # ServiceQueues, Assets (+ DependencyGraph, DetailCard, Modal),
+│   │                               # Connections, Settings
+│   ├── data/demoData.ts            # NovaCorp Enterprise demo dataset
+│   ├── services/dataService.ts     # Electron IPC bridge & browser localStorage fallback adapter
+│   ├── shared/                     # Shared TS types, ADF helpers, issue field utils, Live Watch config
+│   ├── store/useAppStore.ts        # Central Zustand state & workspace/live action orchestration
+│   ├── utils/                      # Query engine (JQL/AQL), Live Watch, Asset utils, Activity, Tabs, Tests
+│   ├── App.tsx                     # Root workspace shell, tab router & global keyboard bindings
+│   └── index.css                   # Theme tokens, density classes & Tailwind entry
+├── Launch-Jira-Desktop.bat         # Windows auto-build & launch wrapper
+├── package.json
+├── tailwind.config.cjs
+├── tsconfig.json
+├── tsconfig.electron.json
+└── vite.config.ts
+```
+
+---
+
+## Development & Testing
+
+### Available Scripts
+
+| Command | Description |
+| :--- | :--- |
+| `npm run dev` | Build Electron bundles, start Vite on `127.0.0.1:5173`, and launch Electron with HMR. |
+| `npm run dev:vite` | Run the Vite renderer standalone in a browser (Demo Workspace mode). |
+| `npm run build` | Build production renderer (`dist/`) and Electron (`dist-electron/`) bundles. |
+| `npm run build:electron` | Bundle `electron/main.ts` and `electron/preload.ts` via `esbuild`. |
+| `npm run start` | Launch the production Electron application from built bundles. |
+| `npm run typecheck` | Run TypeScript strict type-checking across both renderer and Electron configs. |
+| `npm test` | Run the Vitest unit test suite. |
+
+### Technology Stack
+
+| Layer | Technologies |
+| :--- | :--- |
+| **Desktop Runtime** | Electron `33`, Node.js, `esbuild` |
+| **Frontend & State** | React `18`, TypeScript `5.7`, Zustand `5`, Vite `6` |
+| **Styling & Visualization** | Tailwind CSS `3.4`, Lucide React, Recharts `2.15`, custom SVG topology graph |
+| **Verification** | Vitest `2`, TypeScript (`tsc --noEmit`) |
+
+### Automated Checks
+
+```powershell
+# Run the full unit test suite (8 test files, 55 tests)
+npm test
+
+# Type-check both renderer and Electron main/preload sources
+npm run typecheck
+```
+
+Unit tests cover the client-side JQL & AQL query engine, Jira Cloud API client mapping, Live Watch delta polling & filtering, Assets attribute/reference utilities, My Work attention & activity scoring, dynamic issue field utilities, workspace badge counts, and tab state management.
