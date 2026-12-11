@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildReferenceAqlCandidates,
   buildSerialAqlCandidates,
   classifyGadgetKind,
   ensureBoundedJql,
@@ -49,6 +50,106 @@ describe('buildSerialAqlCandidates', () => {
     expect(queries).toContain('"Serial Number" LIKE "C02YM4X8"');
     expect(queries).toContain('Name LIKE "C02YM4X8"');
     expect(queries.some((q) => q.startsWith('Key ='))).toBe(false);
+  });
+});
+
+describe('buildReferenceAqlCandidates', () => {
+  it('builds exact objectTypeId query and descendant fallback when includeChildObjectTypes is false', () => {
+    const candidates = buildReferenceAqlCandidates({
+      referenceObjectTypeId: '44',
+      referenceObjectTypeName: 'Departments',
+      referenceSchemaId: '9',
+      includeChildObjectTypes: false,
+      descendantObjectTypeIds: ['44', '45', '46'],
+    });
+    expect(candidates[0]).toEqual({ qlQuery: 'objectTypeId = 44' });
+    expect(candidates[1]).toEqual({
+      qlQuery: 'objectSchemaId = 9 AND objectType = "Departments"',
+    });
+    expect(candidates[2]).toEqual({
+      qlQuery: 'objectTypeId IN (44, 45, 46)',
+      fallbackOnEmpty: true,
+    });
+  });
+
+  it('uses descendant IN and objectTypeAndChildren when includeChildObjectTypes is true', () => {
+    const withDescendants = buildReferenceAqlCandidates({
+      referenceObjectTypeId: '44',
+      referenceObjectTypeName: 'Departments',
+      includeChildObjectTypes: true,
+      descendantObjectTypeIds: ['44', '45'],
+    });
+    expect(withDescendants.map((c) => c.qlQuery)).toEqual([
+      'objectTypeId IN (44, 45)',
+      'objectType IN objectTypeAndChildren(44)',
+      'objectType IN objectTypeAndChildren("Departments")',
+      'objectTypeId = 44',
+    ]);
+
+    const withoutDescendants = buildReferenceAqlCandidates({
+      referenceObjectTypeId: '44',
+      includeChildObjectTypes: true,
+    });
+    expect(withoutDescendants.map((c) => c.qlQuery)).toEqual([
+      'objectType IN objectTypeAndChildren(44)',
+      'objectTypeId = 44',
+    ]);
+  });
+
+  it('applies attribute referenceAql filter and skips dynamic placeholders', () => {
+    const filtered = buildReferenceAqlCandidates({
+      referenceObjectTypeId: '44',
+      referenceAql: 'Status = "Active"',
+    });
+    expect(filtered).toEqual([
+      { qlQuery: '(objectTypeId = 44) AND (Status = "Active")' },
+      { qlQuery: 'objectTypeId = 44' },
+    ]);
+
+    const placeholderSkipped = buildReferenceAqlCandidates({
+      referenceObjectTypeId: '44',
+      referenceAql: 'Department = ${Department.label}',
+    });
+    expect(placeholderSkipped).toEqual([{ qlQuery: 'objectTypeId = 44' }]);
+  });
+
+  it('builds search queries with label, Name, anyAttribute, and Key equality', () => {
+    const textSearch = buildReferenceAqlCandidates({
+      referenceObjectTypeId: '44',
+      searchQuery: 'Fin',
+    });
+    expect(textSearch).toEqual([
+      { qlQuery: '(objectTypeId = 44) AND label LIKE "Fin"' },
+      { qlQuery: '(objectTypeId = 44) AND Name LIKE "Fin"' },
+      { qlQuery: '(objectTypeId = 44) AND anyAttribute LIKE "Fin"', fallbackOnEmpty: true },
+    ]);
+
+    const keySearch = buildReferenceAqlCandidates({
+      referenceObjectTypeId: '44',
+      searchQuery: 'DEP-12',
+    });
+    expect(keySearch[0]).toEqual({
+      qlQuery: '(objectTypeId = 44) AND (Key = "DEP-12" OR label LIKE "DEP-12")',
+    });
+    expect(keySearch[1]).toEqual({
+      qlQuery: '(objectTypeId = 44) AND Key = "DEP-12"',
+    });
+  });
+
+  it('falls back cleanly when referenceObjectTypeId is missing', () => {
+    expect(
+      buildReferenceAqlCandidates({ referenceObjectTypeName: 'Departments', referenceSchemaId: '9' })
+    ).toEqual([
+      { qlQuery: 'objectSchemaId = 9 AND objectType = "Departments"' },
+      { qlQuery: 'objectType = "Departments"' },
+    ]);
+    expect(buildReferenceAqlCandidates({ referenceSchemaId: '9' })).toEqual([
+      { qlQuery: 'objectSchemaId = 9' },
+    ]);
+    expect(buildReferenceAqlCandidates({ fallbackSchemaId: '12' })).toEqual([
+      { qlQuery: 'objectSchemaId = 12' },
+    ]);
+    expect(buildReferenceAqlCandidates({})).toEqual([{ qlQuery: 'objectId > 0' }]);
   });
 });
 

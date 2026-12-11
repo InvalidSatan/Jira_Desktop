@@ -21,6 +21,8 @@ import type {
   AppPreferences,
   AssetObject,
   AssetObjectType,
+  AssetReferenceOption,
+  AssetReferenceSearchResponse,
   AssetSchema,
   AssetStatus,
   AssetTypeAttributeDef,
@@ -62,6 +64,7 @@ import {
   upsertWorkspaceTab,
 } from '../utils/workspaceTabs';
 import { formatDuration } from '../utils/formatters';
+import { collectDescendantObjectTypeIds } from '../utils/assetUtils';
 import { buildJiraFieldUpdatePayload } from '../shared/issueFieldUtils';
 import {
   DEFAULT_LIVE_WATCH,
@@ -108,6 +111,10 @@ interface AppState {
   assetObjectTypes: AssetObjectType[];
   assetObjects: AssetObject[];
   assetTypeAttributes: Record<string, AssetTypeAttributeDef[]>;
+  assetReferenceOptionsCache: Record<
+    string,
+    { options: AssetReferenceOption[]; total: number; isLast: boolean; loadedAt: number }
+  >;
   assetDetailLoading: boolean;
   assetsTotalCount: number;
   assetsIsLast: boolean;
@@ -214,11 +221,17 @@ interface AppState {
   loadLiveAssetConnectedIssues: (objectId: string) => Promise<void>;
   loadAssetDetails: (objectId: string) => Promise<void>;
   loadObjectTypeAttributes: (objectTypeId: string) => Promise<AssetTypeAttributeDef[]>;
+  loadAssetReferenceOptions: (
+    def: AssetTypeAttributeDef,
+    searchQuery?: string,
+    fallbackSchemaId?: string
+  ) => Promise<AssetReferenceSearchResponse>;
   saveAssetAttributeValue: (
     objectId: string,
     def: AssetTypeAttributeDef,
     displayValue: string,
-    rawValue?: string
+    rawValue?: string,
+    extra?: { rawValues?: string[]; refObjects?: AssetReferenceOption[] }
   ) => Promise<boolean>;
   saveAssetSearch: (input: Omit<SavedAssetSearch, 'id' | 'createdAt'>) => void;
   toggleAssetSearchFavorite: (id: string) => void;
@@ -475,6 +488,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   assetObjectTypes: initialDemo.assetObjectTypes,
   assetObjects: initialDemo.assetObjects,
   assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
+  assetReferenceOptionsCache: {},
   assetDetailLoading: false,
   assetsTotalCount: initialDemo.assetObjects.length,
   assetsIsLast: true,
@@ -534,6 +548,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: demo.assetSchemas,
       assetObjectTypes: demo.assetObjectTypes,
       assetObjects: demo.assetObjects,
+      assetReferenceOptionsCache: {},
       assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
       assetsTotalCount: demo.assetObjects.length,
       assetsIsLast: true,
@@ -2114,6 +2129,110 @@ export const useAppStore = create<AppState>((set, get) => ({
     return res.attributes;
   },
 
+  loadAssetReferenceOptions: async (def, searchQuery, fallbackSchemaId) => {
+    let effectiveDef = def;
+    if (get().workspaceMode === 'live' && !def.referenceObjectTypeId && def.objectTypeId) {
+      let typeDefs = get().assetTypeAttributes[def.objectTypeId];
+      if (!typeDefs || typeDefs.length === 0) {
+        typeDefs = await get().loadObjectTypeAttributes(def.objectTypeId);
+      }
+      const matched = typeDefs.find(
+        (d) => d.id === def.id || d.name.toLowerCase() === def.name.toLowerCase()
+      );
+      if (matched) {
+        effectiveDef = matched;
+      }
+    }
+
+    const descendantIds = collectDescendantObjectTypeIds(
+      effectiveDef.referenceObjectTypeId,
+      get().assetObjectTypes
+    );
+    const refTypeMeta = effectiveDef.referenceObjectTypeId
+      ? get().assetObjectTypes.find((t) => t.id === effectiveDef.referenceObjectTypeId)
+      : undefined;
+
+    if (get().workspaceMode !== 'live') {
+      const allObjs = get().assetObjects;
+      let pool = allObjs;
+      if (effectiveDef.referenceObjectTypeId) {
+        const exactOrTree = effectiveDef.includeChildObjectTypes
+          ? allObjs.filter((o) => descendantIds.includes(o.objectTypeId))
+          : allObjs.filter((o) => o.objectTypeId === effectiveDef.referenceObjectTypeId);
+        pool =
+          exactOrTree.length > 0
+            ? exactOrTree
+            : allObjs.filter((o) => descendantIds.includes(o.objectTypeId));
+      }
+      const q = (searchQuery ?? '').trim().toLowerCase();
+      const filtered = q
+        ? pool.filter(
+            (o) =>
+              o.label.toLowerCase().includes(q) ||
+              o.objectKey.toLowerCase().includes(q) ||
+              o.objectTypeName.toLowerCase().includes(q)
+          )
+        : pool;
+      const options: AssetReferenceOption[] = filtered
+        .map((o) => ({
+          id: o.id,
+          objectKey: o.objectKey,
+          label: o.label,
+          objectTypeId: o.objectTypeId,
+          objectTypeName: o.objectTypeName,
+          schemaId: o.schemaId,
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+      return { ok: true, options, total: options.length, isLast: true };
+    }
+
+    const query = (searchQuery ?? '').trim();
+    const cacheKey = `${effectiveDef.referenceObjectTypeId || effectiveDef.id}|${
+      effectiveDef.includeChildObjectTypes ? '1' : '0'
+    }|${effectiveDef.referenceAql || ''}|${fallbackSchemaId || ''}`;
+
+    if (!query) {
+      const cached = get().assetReferenceOptionsCache[cacheKey];
+      if (cached && Date.now() - cached.loadedAt < 300_000) {
+        return {
+          ok: true,
+          options: cached.options,
+          total: cached.total,
+          isLast: cached.isLast,
+        };
+      }
+    }
+
+    const res = await dataService.searchAssetReferenceObjectsLive({
+      referenceObjectTypeId: effectiveDef.referenceObjectTypeId,
+      referenceObjectTypeName: effectiveDef.referenceObjectTypeName ?? refTypeMeta?.name,
+      referenceSchemaId: effectiveDef.referenceSchemaId ?? refTypeMeta?.schemaId,
+      includeChildObjectTypes: effectiveDef.includeChildObjectTypes,
+      descendantObjectTypeIds: descendantIds,
+      referenceAql: effectiveDef.referenceAql,
+      searchQuery: query || undefined,
+      fallbackSchemaId,
+      maxResults: 200,
+      workspaceId: get().connection?.assetsWorkspaceId,
+    });
+
+    if (res.ok && !query) {
+      set((s) => ({
+        assetReferenceOptionsCache: {
+          ...s.assetReferenceOptionsCache,
+          [cacheKey]: {
+            options: res.options,
+            total: res.total,
+            isLast: res.isLast,
+            loadedAt: Date.now(),
+          },
+        },
+      }));
+    }
+
+    return res;
+  },
+
   loadAssetDetails: async (objectId) => {
     const target = get().assetObjects.find((o) => o.id === objectId);
     if (get().workspaceMode !== 'live') {
@@ -2156,7 +2275,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  saveAssetAttributeValue: async (objectId, def, displayValue, rawValue) => {
+  saveAssetAttributeValue: async (objectId, def, displayValue, rawValue, extra) => {
     const prevAssets = get().assetObjects;
     const target = prevAssets.find((o) => o.id === objectId);
     if (!target) return false;
@@ -2166,6 +2285,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     const isStatusField = def.kind === 'status' || def.name.toLowerCase() === 'status';
     const isSerialField = /serial|service.?tag|s\/n|imei/i.test(def.name);
     const isOwnerField = def.kind === 'user' || def.name.toLowerCase().includes('owner') || def.name.toLowerCase() === 'assigned user';
+
+    const sendValues: string[] =
+      extra?.rawValues !== undefined
+        ? extra.rawValues.map((v) => v.trim()).filter((v) => v.length > 0)
+        : rawValue !== undefined
+        ? rawValue.trim()
+          ? [rawValue.trim()]
+          : []
+        : trimmedDisplay
+        ? [trimmedDisplay]
+        : [];
 
     const mappedUser = isOwnerField
       ? get().users.find(
@@ -2208,19 +2338,53 @@ export const useAppStore = create<AppState>((set, get) => ({
               ? ('url' as const)
               : ('text' as const),
           value: trimmedDisplay,
-          rawValue: rawValue ?? trimmedDisplay,
-          refObjectId: def.kind === 'reference' ? rawValue : undefined,
+          rawValue: sendValues[0] ?? '',
+          rawValues: sendValues.length > 0 ? sendValues : undefined,
+          multiValues:
+            def.kind === 'reference' && extra?.refObjects && extra.refObjects.length > 1
+              ? extra.refObjects.map((r) => r.label)
+              : undefined,
+          refObjectId: def.kind === 'reference' ? sendValues[0] : undefined,
+          refObjects:
+            def.kind === 'reference' && extra?.refObjects && extra.refObjects.length > 0
+              ? extra.refObjects
+              : undefined,
         };
 
         const nextAttrs = [...o.attributes];
         if (idx >= 0) {
-          if (trimmedDisplay === '') {
+          if (trimmedDisplay === '' && sendValues.length === 0) {
             nextAttrs.splice(idx, 1);
           } else {
             nextAttrs[idx] = nextAttr;
           }
-        } else if (trimmedDisplay !== '') {
+        } else if (trimmedDisplay !== '' || sendValues.length > 0) {
           nextAttrs.push(nextAttr);
+        }
+
+        let nextReferences = o.references;
+        if (def.kind === 'reference') {
+          const keptRefs = o.references.filter(
+            (r) =>
+              r.direction === 'inbound' ||
+              r.label.toLowerCase() !== def.name.toLowerCase()
+          );
+          const addedRefs =
+            extra?.refObjects && extra.refObjects.length > 0
+              ? extra.refObjects.map((ref) => ({
+                  targetObjectId: ref.id,
+                  targetKey: ref.objectKey,
+                  targetLabel: ref.label,
+                  label: def.name,
+                  direction: 'outbound' as const,
+                }))
+              : sendValues.map((id) => ({
+                  targetObjectId: id,
+                  targetLabel: trimmedDisplay || undefined,
+                  label: def.name,
+                  direction: 'outbound' as const,
+                }));
+          nextReferences = [...keptRefs, ...addedRefs];
         }
 
         return {
@@ -2230,18 +2394,18 @@ export const useAppStore = create<AppState>((set, get) => ({
           serialNumber: isSerialField ? trimmedDisplay || undefined : o.serialNumber,
           owner: isOwnerField && mappedUser ? mappedUser : o.owner,
           attributes: nextAttrs,
+          references: nextReferences,
           updated: new Date().toISOString(),
         };
       }),
     }));
 
     if (get().workspaceMode === 'live') {
-      const sendVal = rawValue ?? trimmedDisplay;
       const res = await dataService.updateAssetAttributeLive({
         objectId,
         objectTypeId: target.objectTypeId,
         attributeId: def.id,
-        values: sendVal ? [sendVal] : [],
+        values: sendValues,
         workspaceId: get().connection?.assetsWorkspaceId,
       });
 
@@ -2257,16 +2421,15 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       if (res.object) {
         set((s) => ({
-          assetObjects: s.assetObjects.map((o) =>
-            o.id === objectId
-              ? {
-                  ...res.object!,
-                  schemaId: res.object!.schemaId || o.schemaId,
-                  references:
-                    res.object!.references.length > 0 ? res.object!.references : o.references,
-                }
-              : o
-          ),
+          assetObjects: s.assetObjects.map((o) => {
+            if (o.id !== objectId) return o;
+            const inboundRefs = o.references.filter((r) => r.direction === 'inbound');
+            return {
+              ...res.object!,
+              schemaId: res.object!.schemaId || o.schemaId,
+              references: [...res.object!.references, ...inboundRefs],
+            };
+          }),
         }));
       }
     } else {
@@ -2533,6 +2696,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         assetSchemas: demo.assetSchemas,
         assetObjectTypes: demo.assetObjectTypes,
         assetObjects: demo.assetObjects,
+        assetReferenceOptionsCache: {},
         assetsTotalCount: demo.assetObjects.length,
         assetsIsLast: true,
         assetsLoading: false,
@@ -2569,6 +2733,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       queueIssuesByQueueId: {},
       queueIssuesLoading: false,
       queuesRefreshing: false,
+      assetReferenceOptionsCache: {},
     });
     await get().syncLiveWorkspace();
   },
@@ -2663,6 +2828,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: res.assetSchemas,
       assetObjectTypes: res.assetObjectTypes,
       assetObjects: res.assetObjects,
+      assetReferenceOptionsCache: {},
       assetsTotalCount: res.assetsTotalCount ?? res.assetObjects.length,
       assetsIsLast:
         (res.assetsTotalCount ?? res.assetObjects.length) <= res.assetObjects.length,
@@ -2702,6 +2868,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: demo.assetSchemas,
       assetObjectTypes: demo.assetObjectTypes,
       assetObjects: demo.assetObjects,
+      assetReferenceOptionsCache: {},
       issues: demo.issues,
       savedFilters: demo.savedFilters,
       selectedIssueKey: null,
@@ -2732,6 +2899,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: fresh.assetSchemas,
       assetObjectTypes: fresh.assetObjectTypes,
       assetObjects: fresh.assetObjects,
+      assetReferenceOptionsCache: {},
       issues: fresh.issues,
       savedFilters: fresh.savedFilters,
       selectedIssueKey: null,

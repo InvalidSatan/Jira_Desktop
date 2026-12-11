@@ -73,6 +73,8 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:searchAssetsAql', aql, workspaceId, startAt, maxResults, fallbackSchemaId),
     searchAssetsBySerial: (query, workspaceId, schemaId) =>
       ipcRenderer.invoke('jira:searchAssetsBySerial', query, workspaceId, schemaId),
+    searchAssetReferenceObjects: (req) =>
+      ipcRenderer.invoke('jira:searchAssetReferenceObjects', req),
     getAssetConnectedIssues: (objectId, workspaceId) =>
       ipcRenderer.invoke('jira:getAssetConnectedIssues', objectId, workspaceId),
     getObjectTypeAttributes: (objectTypeId, workspaceId) =>

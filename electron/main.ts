@@ -6,6 +6,7 @@ import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../src/shared/liveWatchC
 import type {
   AppConfigSnapshot,
   AppPreferences,
+  AssetReferenceSearchRequest,
   CreateAssetInput,
   CreateIssueInput,
   DesktopNotificationPayload,
@@ -620,6 +621,34 @@ function registerIpcHandlers(): void {
           startAt: 0,
           isLast: true,
           error: err?.message ?? 'Serial number search failed.',
+        };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:searchAssetReferenceObjects',
+    async (_event, req: AssetReferenceSearchRequest) => {
+      try {
+        const { client, connection } = getLiveClient();
+        const wsId = req.workspaceId || connection.assetsWorkspaceId;
+        if (!wsId) {
+          return {
+            ok: false,
+            options: [],
+            total: 0,
+            isLast: true,
+            error: 'No Assets Workspace ID configured.',
+          };
+        }
+        return await client.searchAssetReferenceObjects(wsId, req);
+      } catch (err: any) {
+        return {
+          ok: false,
+          options: [],
+          total: 0,
+          isLast: true,
+          error: err?.message ?? 'Failed to load linked objects.',
         };
       }
     }

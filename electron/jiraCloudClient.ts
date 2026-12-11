@@ -12,6 +12,10 @@ import type {
   AssetAttributeValue,
   AssetObject,
   AssetObjectType,
+  AssetReference,
+  AssetReferenceOption,
+  AssetReferenceSearchRequest,
+  AssetReferenceSearchResponse,
   AssetSchema,
   AssetSearchResponse,
   AssetStatus,
@@ -291,6 +295,166 @@ export function mergeDeduplicatedIssues(groups: Issue[][]): Issue[] {
   );
 }
 
+function normalizeAssetId(val: unknown): string | undefined {
+  if (val == null) return undefined;
+  const trimmed = String(val).trim();
+  if (!trimmed || trimmed === '0') return undefined;
+  return trimmed;
+}
+
+export function buildReferenceAqlCandidates(
+  req: AssetReferenceSearchRequest
+): Array<{ qlQuery: string; fallbackOnEmpty?: boolean }> {
+  const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const isNumericId = (id?: string): id is string => Boolean(id && /^\d+$/.test(id.trim()));
+
+  const refId = normalizeAssetId(req.referenceObjectTypeId);
+  const refName = req.referenceObjectTypeName?.trim() || undefined;
+  const refSchemaId = normalizeAssetId(req.referenceSchemaId);
+  const fallbackSchemaId = normalizeAssetId(req.fallbackSchemaId);
+
+  const descendantIds = Array.from(
+    new Set(
+      [refId, ...(req.descendantObjectTypeIds ?? [])]
+        .map((id) => normalizeAssetId(id))
+        .filter((id): id is string => Boolean(id))
+    )
+  );
+  const allDescendantsNumeric =
+    descendantIds.length > 1 && descendantIds.every((id) => isNumericId(id));
+
+  const baseScopes: Array<{ scope: string; fallbackOnEmpty?: boolean }> = [];
+
+  if (refId) {
+    if (req.includeChildObjectTypes) {
+      if (allDescendantsNumeric) {
+        baseScopes.push({ scope: `objectTypeId IN (${descendantIds.join(', ')})` });
+      }
+      if (isNumericId(refId)) {
+        baseScopes.push({ scope: `objectType IN objectTypeAndChildren(${refId.trim()})` });
+      }
+      if (refName) {
+        if (isNumericId(refSchemaId)) {
+          baseScopes.push({
+            scope: `objectSchemaId = ${refSchemaId.trim()} AND objectType IN objectTypeAndChildren("${esc(refName)}")`,
+          });
+        } else {
+          baseScopes.push({
+            scope: `objectType IN objectTypeAndChildren("${esc(refName)}")`,
+          });
+        }
+      }
+      if (isNumericId(refId)) {
+        baseScopes.push({ scope: `objectTypeId = ${refId.trim()}` });
+      }
+    } else {
+      if (isNumericId(refId)) {
+        baseScopes.push({ scope: `objectTypeId = ${refId.trim()}` });
+      }
+      if (refName) {
+        if (isNumericId(refSchemaId)) {
+          baseScopes.push({
+            scope: `objectSchemaId = ${refSchemaId.trim()} AND objectType = "${esc(refName)}"`,
+          });
+        } else {
+          baseScopes.push({ scope: `objectType = "${esc(refName)}"` });
+        }
+      }
+      if (allDescendantsNumeric) {
+        baseScopes.push({
+          scope: `objectTypeId IN (${descendantIds.join(', ')})`,
+          fallbackOnEmpty: true,
+        });
+      }
+    }
+  } else if (refName) {
+    if (isNumericId(refSchemaId)) {
+      baseScopes.push({
+        scope: `objectSchemaId = ${refSchemaId.trim()} AND objectType = "${esc(refName)}"`,
+      });
+    }
+    baseScopes.push({ scope: `objectType = "${esc(refName)}"` });
+  } else if (isNumericId(refSchemaId)) {
+    baseScopes.push({ scope: `objectSchemaId = ${refSchemaId.trim()}` });
+  } else if (isNumericId(fallbackSchemaId)) {
+    baseScopes.push({ scope: `objectSchemaId = ${fallbackSchemaId.trim()}` });
+  } else {
+    baseScopes.push({ scope: 'objectId > 0' });
+  }
+
+  if (baseScopes.length === 0) {
+    if (isNumericId(refSchemaId)) {
+      baseScopes.push({ scope: `objectSchemaId = ${refSchemaId.trim()}` });
+    } else if (isNumericId(fallbackSchemaId)) {
+      baseScopes.push({ scope: `objectSchemaId = ${fallbackSchemaId.trim()}` });
+    } else {
+      baseScopes.push({ scope: 'objectId > 0' });
+    }
+  }
+
+  const rawFilter = req.referenceAql?.trim() ?? '';
+  const usableFilter = rawFilter.length > 0 && !rawFilter.includes('${') ? rawFilter : '';
+
+  const expandedScopes: Array<{
+    scope: string;
+    fallbackOnEmpty?: boolean;
+    isErrorFallback?: boolean;
+  }> = [];
+
+  if (usableFilter) {
+    for (const entry of baseScopes) {
+      expandedScopes.push({
+        scope: `(${entry.scope}) AND (${usableFilter})`,
+        fallbackOnEmpty: entry.fallbackOnEmpty,
+      });
+    }
+    for (const entry of baseScopes) {
+      expandedScopes.push({
+        scope: entry.scope,
+        isErrorFallback: true,
+      });
+    }
+  } else {
+    expandedScopes.push(...baseScopes);
+  }
+
+  const q = req.searchQuery?.trim() ?? '';
+  const candidates: Array<{ qlQuery: string; fallbackOnEmpty?: boolean }> = [];
+  const seen = new Set<string>();
+
+  const push = (qlQuery: string, fallbackOnEmpty?: boolean) => {
+    if (!seen.has(qlQuery)) {
+      seen.add(qlQuery);
+      candidates.push(fallbackOnEmpty ? { qlQuery, fallbackOnEmpty: true } : { qlQuery });
+    }
+  };
+
+  if (q) {
+    const isKey = /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(q);
+    for (const entry of expandedScopes) {
+      if (isKey) {
+        push(
+          `(${entry.scope}) AND (Key = "${q.toUpperCase()}" OR label LIKE "${esc(q)}")`,
+          entry.fallbackOnEmpty
+        );
+        push(`(${entry.scope}) AND Key = "${q.toUpperCase()}"`, entry.fallbackOnEmpty);
+      }
+      push(`(${entry.scope}) AND label LIKE "${esc(q)}"`, entry.fallbackOnEmpty);
+      push(`(${entry.scope}) AND Name LIKE "${esc(q)}"`, entry.fallbackOnEmpty);
+      push(
+        `(${entry.scope}) AND anyAttribute LIKE "${esc(q)}"`,
+        entry.isErrorFallback ? false : true
+      );
+    }
+  } else {
+    for (const entry of expandedScopes) {
+      push(entry.scope, entry.fallbackOnEmpty);
+    }
+  }
+
+  return candidates;
+}
+
 export function mapJiraAttributeDef(
   raw: any,
   objectTypeId: string,
@@ -299,10 +463,17 @@ export function mapJiraAttributeDef(
   const name = String(raw.name ?? `Attribute ${raw.id ?? ''}`);
   const rawType = Number(raw.type ?? 0);
   const defaultTypeId = Number(raw.defaultType?.id ?? raw.defaultTypeId ?? 0);
+  const explicitRefTypeId =
+    normalizeAssetId(raw.referenceObjectTypeId) ?? normalizeAssetId(raw.referenceObjectType?.id);
 
   let kind: AssetAttributeKind = 'text';
-  if (rawType === 1) kind = 'reference';
-  else if (rawType === 2) kind = 'user';
+  if (
+    rawType === 1 ||
+    String(raw.type ?? '').toLowerCase() === 'object' ||
+    Boolean(explicitRefTypeId)
+  ) {
+    kind = 'reference';
+  } else if (rawType === 2) kind = 'user';
   else if (rawType === 7) kind = 'status';
   else if (rawType === 0) {
     if (defaultTypeId === 1 || defaultTypeId === 3) kind = 'number';
@@ -343,6 +514,19 @@ export function mapJiraAttributeDef(
   }
 
   const maxCardinality = Number(raw.maximumCardinality ?? 1);
+  const referenceObjectTypeId =
+    kind === 'reference' ? explicitRefTypeId ?? normalizeAssetId(raw.typeValue) : undefined;
+  const referenceObjectTypeName =
+    kind === 'reference' && raw.referenceObjectType?.name
+      ? String(raw.referenceObjectType.name)
+      : undefined;
+  const referenceSchemaId =
+    kind === 'reference' ? normalizeAssetId(raw.referenceObjectType?.objectSchemaId) : undefined;
+  const includeChildObjectTypes =
+    kind === 'reference' && raw.includeChildObjectTypes === true ? true : undefined;
+  const rawAql = kind === 'reference' ? raw.qlQuery ?? raw.iql : undefined;
+  const referenceAql =
+    typeof rawAql === 'string' && rawAql.trim().length > 0 ? rawAql.trim() : undefined;
 
   return {
     id: String(raw.id),
@@ -355,11 +539,11 @@ export function mapJiraAttributeDef(
     multiValue: maxCardinality === -1 || maxCardinality > 1,
     options,
     statusOptions,
-    referenceObjectTypeId: raw.referenceObjectTypeId
-      ? String(raw.referenceObjectTypeId)
-      : raw.typeValue
-      ? String(raw.typeValue)
-      : undefined,
+    referenceObjectTypeId,
+    referenceObjectTypeName,
+    referenceSchemaId,
+    includeChildObjectTypes,
+    referenceAql,
   };
 }
 
@@ -369,6 +553,7 @@ export class JiraCloudClient {
   private cloudId?: string;
   private assetsWorkspaceId?: string;
   private attributeNameById = new Map<string, string>();
+  private attributeKindById = new Map<string, AssetAttributeKind>();
   private serialAttrNamesBySchema = new Map<string, string[]>();
   private allSerialAttrNames = new Set<string>();
   private statusTypesCache: Array<{ id: string; name: string }> | null = null;
@@ -1198,6 +1383,107 @@ export class JiraCloudClient {
     };
   }
 
+  async searchAssetReferenceObjects(
+    workspaceId: string,
+    req: AssetReferenceSearchRequest
+  ): Promise<AssetReferenceSearchResponse> {
+    const safeMax = Math.min(Math.max(1, req.maxResults ?? 100), 200);
+    const candidates = buildReferenceAqlCandidates(req);
+    let hadSuccess = false;
+    let lastError: string | undefined;
+    let lastEmptyResult: AssetReferenceSearchResponse | null = null;
+
+    for (const candidate of candidates) {
+      if (hadSuccess && !candidate.fallbackOnEmpty) {
+        continue;
+      }
+      try {
+        const resp = await this.requestAssets<{
+          values?: any[];
+          objectEntries?: any[];
+          results?: { objectEntries?: any[]; totalFilterCount?: number };
+          total?: number;
+          totalFilterCount?: number;
+          isLast?: boolean;
+          last?: boolean;
+        }>(
+          workspaceId,
+          `/object/aql?startAt=0&maxResults=${safeMax}&includeAttributes=false`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ qlQuery: candidate.qlQuery }),
+          }
+        );
+
+        const rows = resp.values ?? resp.objectEntries ?? resp.results?.objectEntries ?? [];
+        const seenIds = new Set<string>();
+        const options: AssetReferenceOption[] = [];
+        for (const entry of rows) {
+          const id = entry?.id != null ? String(entry.id) : '';
+          if (!id || seenIds.has(id)) continue;
+          seenIds.add(id);
+          const objectKey = String(entry.objectKey ?? `AST-${id}`);
+          const label = String(entry.label ?? entry.name ?? objectKey);
+          options.push({
+            id,
+            objectKey,
+            label,
+            objectTypeId: entry.objectType?.id ? String(entry.objectType.id) : undefined,
+            objectTypeName: entry.objectType?.name ? String(entry.objectType.name) : undefined,
+            schemaId: entry.objectType?.objectSchemaId
+              ? String(entry.objectType.objectSchemaId)
+              : entry.objectSchemaId
+              ? String(entry.objectSchemaId)
+              : undefined,
+          });
+        }
+
+        const respTotalRaw =
+          resp.total ?? resp.totalFilterCount ?? resp.results?.totalFilterCount;
+        const parsedTotal =
+          respTotalRaw !== undefined &&
+          respTotalRaw !== null &&
+          Number.isFinite(Number(respTotalRaw))
+            ? Number(respTotalRaw)
+            : null;
+        const total =
+          parsedTotal !== null ? Math.max(parsedTotal, options.length) : options.length;
+        const explicitIsLast =
+          typeof resp.isLast === 'boolean'
+            ? resp.isLast
+            : typeof resp.last === 'boolean'
+            ? resp.last
+            : null;
+        const isLast =
+          explicitIsLast !== null
+            ? explicitIsLast
+            : parsedTotal !== null
+            ? options.length >= parsedTotal
+            : options.length < safeMax;
+
+        if (options.length > 0) {
+          return { ok: true, options, total, isLast };
+        }
+        hadSuccess = true;
+        lastEmptyResult = { ok: true, options: [], total: 0, isLast: true };
+      } catch (err: any) {
+        lastError = err?.message ?? 'Failed to load linked objects.';
+      }
+    }
+
+    if (lastEmptyResult) {
+      return lastEmptyResult;
+    }
+
+    return {
+      ok: false,
+      options: [],
+      total: 0,
+      isLast: true,
+      error: lastError ?? 'Failed to load linked objects.',
+    };
+  }
+
   async searchAssetsBySerial(
     workspaceId: string,
     query: string,
@@ -1291,29 +1577,79 @@ export class JiraCloudClient {
         this.attributeNameById.set(attrId, name);
       }
       const attrVals: any[] = Array.isArray(a.objectAttributeValues) ? a.objectAttributeValues : [];
-      const firstVal = attrVals[0];
       const displayList = attrVals
-        .map((v) => String(v?.displayValue ?? v?.value ?? ''))
+        .map((v) =>
+          String(
+            v?.displayValue ??
+              v?.referencedObject?.label ??
+              v?.user?.displayName ??
+              v?.status?.name ??
+              v?.value ??
+              ''
+          )
+        )
         .filter((s) => s.length > 0);
       const val = displayList.join(', ');
-      const refObjId = firstVal?.referencedObject?.id
-        ? String(firstVal.referencedObject.id)
-        : undefined;
-      const rawValue = String(
-        firstVal?.referencedObject?.id ??
-          firstVal?.user?.accountId ??
-          firstVal?.status?.id ??
-          firstVal?.value ??
-          val
-      );
-      const rawTypeNum = Number(a.objectTypeAttribute?.type ?? 0);
-      const valType: AssetAttributeValue['type'] = refObjId
-        ? 'reference'
-        : rawTypeNum === 7 || name.toLowerCase() === 'status'
-        ? 'status'
-        : rawTypeNum === 2
-        ? 'user'
-        : 'text';
+
+      const refObjects: AssetReferenceOption[] = [];
+      const seenRefIds = new Set<string>();
+      for (const v of attrVals) {
+        const refObj = v?.referencedObject;
+        if (refObj && refObj.id != null) {
+          const id = String(refObj.id);
+          if (!seenRefIds.has(id)) {
+            seenRefIds.add(id);
+            const objectKey = String(refObj.objectKey ?? `#${id}`);
+            const label = String(refObj.label ?? refObj.name ?? v?.displayValue ?? objectKey);
+            refObjects.push({
+              id,
+              objectKey,
+              label,
+              objectTypeId: refObj.objectType?.id ? String(refObj.objectType.id) : undefined,
+              objectTypeName: refObj.objectType?.name ? String(refObj.objectType.name) : undefined,
+              schemaId: refObj.objectType?.objectSchemaId
+                ? String(refObj.objectType.objectSchemaId)
+                : refObj.objectSchemaId
+                ? String(refObj.objectSchemaId)
+                : undefined,
+            });
+          }
+        }
+      }
+
+      const rawValues = attrVals
+        .map((v) =>
+          String(
+            v?.referencedObject?.id ??
+              v?.user?.accountId ??
+              v?.status?.id ??
+              v?.value ??
+              ''
+          )
+        )
+        .filter((s) => s.length > 0);
+
+      const refObjId = refObjects[0]?.id;
+      const rawValue = rawValues[0] || val || '';
+      const rawTypeNum =
+        a.objectTypeAttribute?.type !== undefined
+          ? Number(a.objectTypeAttribute.type)
+          : undefined;
+      const knownKind = attrId ? this.attributeKindById.get(attrId) : undefined;
+      const valType: AssetAttributeValue['type'] =
+        refObjects.length > 0 || rawTypeNum === 1 || knownKind === 'reference'
+          ? 'reference'
+          : rawTypeNum === 7 || knownKind === 'status' || name.toLowerCase() === 'status'
+          ? 'status'
+          : rawTypeNum === 2 || knownKind === 'user'
+          ? 'user'
+          : knownKind === 'date'
+          ? 'date'
+          : knownKind === 'number'
+          ? 'number'
+          : knownKind === 'url'
+          ? 'url'
+          : 'text';
 
       return {
         attributeId: attrId || undefined,
@@ -1321,8 +1657,10 @@ export class JiraCloudClient {
         type: valType,
         value: val,
         rawValue: rawValue || undefined,
+        rawValues: rawValues.length > 0 ? rawValues : undefined,
         multiValues: displayList.length > 1 ? displayList : undefined,
         refObjectId: refObjId,
+        refObjects: refObjects.length > 0 ? refObjects : undefined,
       };
     });
 
@@ -1344,13 +1682,27 @@ export class JiraCloudClient {
       (a) => /asset.?tag|\btag\b/i.test(a.name) && a.value.trim().length > 0
     );
 
-    const references = attributes
-      .filter((a) => a.refObjectId)
-      .map((a) => ({
-        targetObjectId: a.refObjectId!,
-        label: a.name,
-        direction: 'outbound' as const,
-      }));
+    const references: AssetReference[] = [];
+    for (const a of attributes) {
+      if (a.refObjects && a.refObjects.length > 0) {
+        for (const ref of a.refObjects) {
+          references.push({
+            targetObjectId: ref.id,
+            targetKey: ref.objectKey,
+            targetLabel: ref.label,
+            label: a.name,
+            direction: 'outbound',
+          });
+        }
+      } else if (a.refObjectId) {
+        references.push({
+          targetObjectId: a.refObjectId,
+          targetLabel: a.value || undefined,
+          label: a.name,
+          direction: 'outbound',
+        });
+      }
+    }
 
     return {
       id: String(entry.id),
@@ -1583,6 +1935,7 @@ export class JiraCloudClient {
     const defs = list.map((raw) => {
       const def = mapJiraAttributeDef(raw, objectTypeId, statusTypes);
       this.attributeNameById.set(def.id, def.name);
+      this.attributeKindById.set(def.id, def.kind);
       if (SERIAL_ATTR_REGEX.test(def.name)) {
         this.allSerialAttrNames.add(def.name);
       }
@@ -1602,7 +1955,7 @@ export class JiraCloudClient {
       this.getAssetConnectedTickets(workspaceId, objectId).catch(() => [] as string[]),
     ]);
 
-    const objectTypeId = String(rawObj.objectType?.id ?? '');
+    const objectTypeId = String(rawObj.objectType?.id ?? rawObj.objectTypeId ?? '');
     const attributes = objectTypeId
       ? await this.getObjectTypeAttributes(workspaceId, objectTypeId).catch(
           () => [] as AssetTypeAttributeDef[]
@@ -1631,27 +1984,32 @@ export class JiraCloudClient {
       .filter((v) => v.length > 0)
       .map((v) => ({ value: v }));
 
-    const updated = await this.requestAssets<any>(
-      workspaceId,
-      `/object/${encodeURIComponent(objectId)}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          objectTypeId,
-          attributes: [
-            {
-              objectTypeAttributeId: attributeId,
-              objectAttributeValues: cleanValues,
-            },
-          ],
-        }),
-      }
-    );
+    const [updated, connectedIssueKeys] = await Promise.all([
+      this.requestAssets<any>(
+        workspaceId,
+        `/object/${encodeURIComponent(objectId)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            objectTypeId,
+            attributes: [
+              {
+                objectTypeAttributeId: attributeId,
+                objectAttributeValues: cleanValues,
+              },
+            ],
+          }),
+        }
+      ),
+      this.getAssetConnectedTickets(workspaceId, objectId).catch(() => [] as string[]),
+      objectTypeId
+        ? this.getObjectTypeAttributes(workspaceId, objectTypeId).catch(
+            () => [] as AssetTypeAttributeDef[]
+          )
+        : Promise.resolve([] as AssetTypeAttributeDef[]),
+    ]);
 
     const normalized = this.normalizeAssetObject(updated);
-    const connectedIssueKeys = await this.getAssetConnectedTickets(workspaceId, objectId).catch(
-      () => [] as string[]
-    );
     return {
       ...normalized,
       connectedIssueKeys,

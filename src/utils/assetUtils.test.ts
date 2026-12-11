@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildAssetsCsvMatrix,
+  collectDescendantObjectTypeIds,
   getDisplaySerial,
   mergeAssetAttributesWithDefs,
+  mergeReferenceOptions,
 } from './assetUtils';
 import { mapJiraAttributeDef } from '../../electron/jiraCloudClient';
-import type { AssetObject, AssetTypeAttributeDef } from '../shared/types';
+import type {
+  AssetObject,
+  AssetObjectType,
+  AssetReferenceOption,
+  AssetTypeAttributeDef,
+} from '../shared/types';
 
 function makeSampleAsset(overrides: Partial<AssetObject> = {}): AssetObject {
   return {
@@ -137,6 +144,103 @@ describe('mergeAssetAttributesWithDefs', () => {
     expect(byName['Serial Number'].def.editable).toBe(true);
     expect(byName['Created'].value).toBe('2026-01-15');
     expect(byName['Created'].def.editable).toBe(false);
+  });
+
+  it('preserves multi-value refObjects and rawValues on reference attributes', () => {
+    const refDefs: AssetTypeAttributeDef[] = [
+      {
+        id: 'att-dept',
+        objectTypeId: 'ot-laptop',
+        name: 'Departments',
+        kind: 'reference',
+        editable: true,
+        required: false,
+        multiValue: true,
+        referenceObjectTypeId: 'ot-dept',
+      },
+    ];
+    const refObjs: AssetReferenceOption[] = [
+      { id: '101', objectKey: 'DEP-1', label: 'Engineering', objectTypeId: 'ot-dept' },
+      { id: '102', objectKey: 'DEP-2', label: 'Security', objectTypeId: 'ot-dept' },
+    ];
+    const asset = makeSampleAsset({
+      attributes: [
+        {
+          attributeId: 'att-dept',
+          name: 'Departments',
+          type: 'reference',
+          value: 'Engineering, Security',
+          rawValue: '101',
+          rawValues: ['101', '102'],
+          refObjectId: '101',
+          refObjects: refObjs,
+        },
+      ],
+    });
+
+    const rows = mergeAssetAttributesWithDefs(asset, refDefs);
+    expect(rows[0].refObjects).toEqual(refObjs);
+    expect(rows[0].rawValues).toEqual(['101', '102']);
+    expect(rows[0].refObjectId).toBe('101');
+  });
+});
+
+describe('collectDescendantObjectTypeIds', () => {
+  const tree: AssetObjectType[] = [
+    { id: '1', schemaId: 's1', name: 'Org', icon: 'folder', objectCount: 0 },
+    { id: '2', schemaId: 's1', parentObjectTypeId: '1', name: 'Departments', icon: 'folder', objectCount: 5 },
+    { id: '3', schemaId: 's1', parentObjectTypeId: '2', name: 'Engineering Teams', icon: 'folder', objectCount: 3 },
+    { id: '4', schemaId: 's1', parentObjectTypeId: '2', name: 'Finance Teams', icon: 'folder', objectCount: 2 },
+    { id: '5', schemaId: 's1', name: 'Leaf Type', icon: 'server', objectCount: 1 },
+  ];
+
+  it('collects multi-level descendants and handles leaf or undefined roots', () => {
+    expect(collectDescendantObjectTypeIds('1', tree)).toEqual(['1', '2', '3', '4']);
+    expect(collectDescendantObjectTypeIds('2', tree)).toEqual(['2', '3', '4']);
+    expect(collectDescendantObjectTypeIds('5', tree)).toEqual(['5']);
+    expect(collectDescendantObjectTypeIds(undefined, tree)).toEqual([]);
+  });
+
+  it('guards against cycles in parentObjectTypeId references', () => {
+    const cyclic: AssetObjectType[] = [
+      { id: 'a', schemaId: 's1', parentObjectTypeId: 'b', name: 'A', icon: 'folder', objectCount: 0 },
+      { id: 'b', schemaId: 's1', parentObjectTypeId: 'a', name: 'B', icon: 'folder', objectCount: 0 },
+    ];
+    expect(collectDescendantObjectTypeIds('a', cyclic)).toEqual(['a', 'b']);
+  });
+});
+
+describe('mergeReferenceOptions', () => {
+  it('deduplicates options by id and prefers richer non-placeholder metadata', () => {
+    const merged = mergeReferenceOptions([
+      [
+        { id: '10', objectKey: '#10', label: '10' },
+        { id: '20', objectKey: 'DEP-20', label: 'Platform', objectTypeName: 'Departments' },
+      ],
+      [
+        { id: '10', objectKey: 'DEP-10', label: 'Finance', objectTypeName: 'Departments' },
+        { id: '20', objectKey: '#20', label: 'Platform' },
+      ],
+    ]);
+
+    expect(merged).toEqual([
+      {
+        id: '10',
+        objectKey: 'DEP-10',
+        label: 'Finance',
+        objectTypeId: undefined,
+        objectTypeName: 'Departments',
+        schemaId: undefined,
+      },
+      {
+        id: '20',
+        objectKey: 'DEP-20',
+        label: 'Platform',
+        objectTypeId: undefined,
+        objectTypeName: 'Departments',
+        schemaId: undefined,
+      },
+    ]);
   });
 });
 
@@ -306,5 +410,53 @@ describe('mapJiraAttributeDef', () => {
       'ot-srv'
     );
     expect(systemKeyAttr.editable).toBe(false);
+
+    const nestedRefAttr = mapJiraAttributeDef(
+      {
+        id: '110',
+        name: 'Departments',
+        type: 1,
+        maximumCardinality: -1,
+        includeChildObjectTypes: true,
+        referenceObjectType: { id: '44', name: 'Departments', objectSchemaId: '9' },
+        qlQuery: 'Status = "Active"',
+      },
+      'ot-emp'
+    );
+    expect(nestedRefAttr.kind).toBe('reference');
+    expect(nestedRefAttr.multiValue).toBe(true);
+    expect(nestedRefAttr.referenceObjectTypeId).toBe('44');
+    expect(nestedRefAttr.referenceObjectTypeName).toBe('Departments');
+    expect(nestedRefAttr.referenceSchemaId).toBe('9');
+    expect(nestedRefAttr.includeChildObjectTypes).toBe(true);
+    expect(nestedRefAttr.referenceAql).toBe('Status = "Active"');
+
+    const iqlFallbackRefAttr = mapJiraAttributeDef(
+      {
+        id: '111',
+        name: 'Division',
+        type: 'object',
+        referenceObjectTypeId: '0',
+        typeValue: '55',
+        iql: 'Name LIKE "Ops"',
+      },
+      'ot-emp'
+    );
+    expect(iqlFallbackRefAttr.kind).toBe('reference');
+    expect(iqlFallbackRefAttr.referenceObjectTypeId).toBe('55');
+    expect(iqlFallbackRefAttr.referenceAql).toBe('Name LIKE "Ops"');
+
+    const nonRefWithTypeValue = mapJiraAttributeDef(
+      {
+        id: '112',
+        name: 'Count',
+        type: 0,
+        defaultType: { id: 1 },
+        typeValue: '999',
+      },
+      'ot-emp'
+    );
+    expect(nonRefWithTypeValue.kind).toBe('number');
+    expect(nonRefWithTypeValue.referenceObjectTypeId).toBeUndefined();
   });
 });

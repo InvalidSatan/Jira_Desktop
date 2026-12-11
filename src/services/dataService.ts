@@ -4,6 +4,8 @@ import type {
   AppConfigSnapshot,
   AppPreferences,
   AssetObject,
+  AssetReferenceSearchRequest,
+  AssetReferenceSearchResponse,
   AssetSearchResponse,
   AssetTypeAttributeDef,
   ConnectionTestResult,
@@ -433,6 +435,22 @@ export const dataService = {
       };
     }
     return bridge.jira.searchAssetsBySerial(query, workspaceId, schemaId);
+  },
+
+  async searchAssetReferenceObjectsLive(
+    req: AssetReferenceSearchRequest
+  ): Promise<AssetReferenceSearchResponse> {
+    const bridge = getElectronBridge();
+    if (!bridge) {
+      return {
+        ok: false,
+        options: [],
+        total: 0,
+        isLast: true,
+        error: 'Not in Electron runtime.',
+      };
+    }
+    return bridge.jira.searchAssetReferenceObjects(req);
   },
 
   async getAssetConnectedIssuesLive(

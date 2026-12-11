@@ -313,6 +313,36 @@ export type AssetAttributeKind =
   | 'user'
   | 'reference';
 
+export interface AssetReferenceOption {
+  id: string;
+  objectKey: string;
+  label: string;
+  objectTypeId?: string;
+  objectTypeName?: string;
+  schemaId?: string;
+}
+
+export interface AssetReferenceSearchRequest {
+  referenceObjectTypeId?: string;
+  referenceObjectTypeName?: string;
+  referenceSchemaId?: string;
+  includeChildObjectTypes?: boolean;
+  descendantObjectTypeIds?: string[];
+  referenceAql?: string;
+  searchQuery?: string;
+  fallbackSchemaId?: string;
+  maxResults?: number;
+  workspaceId?: string;
+}
+
+export interface AssetReferenceSearchResponse {
+  ok: boolean;
+  options: AssetReferenceOption[];
+  total: number;
+  isLast: boolean;
+  error?: string;
+}
+
 export interface AssetTypeAttributeDef {
   id: string;
   objectTypeId: string;
@@ -325,6 +355,10 @@ export interface AssetTypeAttributeDef {
   options?: string[];
   statusOptions?: Array<{ id: string; name: string }>;
   referenceObjectTypeId?: string;
+  referenceObjectTypeName?: string;
+  referenceSchemaId?: string;
+  includeChildObjectTypes?: boolean;
+  referenceAql?: string;
 }
 
 export interface SavedAssetSearch {
@@ -345,12 +379,16 @@ export interface AssetAttributeValue {
   type: 'text' | 'status' | 'user' | 'date' | 'number' | 'reference' | 'url';
   value: string;
   rawValue?: string;
+  rawValues?: string[];
   multiValues?: string[];
   refObjectId?: string;
+  refObjects?: AssetReferenceOption[];
 }
 
 export interface AssetReference {
   targetObjectId: string;
+  targetKey?: string;
+  targetLabel?: string;
   label: string;
   direction: 'outbound' | 'inbound';
 }
@@ -714,6 +752,9 @@ export interface JiraDesktopBridge {
       attributes?: AssetTypeAttributeDef[];
       error?: string;
     }>;
+    searchAssetReferenceObjects: (
+      req: AssetReferenceSearchRequest
+    ) => Promise<AssetReferenceSearchResponse>;
     updateAssetAttribute: (input: {
       objectId: string;
       objectTypeId: string;

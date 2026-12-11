@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -21,6 +21,7 @@ import {
 import { dataService } from '../../../services/dataService';
 import type {
   AssetObject,
+  AssetReferenceOption,
   AssetStatus,
   AssetTypeAttributeDef,
 } from '../../../shared/types';
@@ -28,6 +29,8 @@ import { useAppStore } from '../../../store/useAppStore';
 import {
   getDisplaySerial,
   mergeAssetAttributesWithDefs,
+  mergeReferenceOptions,
+  type MergedAssetAttributeRow,
 } from '../../../utils/assetUtils';
 import { formatRelativeTime } from '../../../utils/formatters';
 import {
@@ -65,6 +68,7 @@ export const AssetDetailCard: React.FC<Props> = ({
     issues,
     users,
     loadAssetDetails,
+    loadAssetReferenceOptions,
     saveAssetAttributeValue,
     updateAssetObject,
     openIssue,
@@ -87,11 +91,30 @@ export const AssetDetailCard: React.FC<Props> = ({
   const [editRawDraft, setEditRawDraft] = useState<string | undefined>(undefined);
   const [savingAttrId, setSavingAttrId] = useState<string | null>(null);
 
+  const [editRefSelection, setEditRefSelection] = useState<AssetReferenceOption[]>([]);
+  const [refSearchQuery, setRefSearchQuery] = useState('');
+  const [refOptions, setRefOptions] = useState<AssetReferenceOption[]>([]);
+  const [refOptionsTotal, setRefOptionsTotal] = useState(0);
+  const [refOptionsIsLast, setRefOptionsIsLast] = useState(true);
+  const [refOptionsLoading, setRefOptionsLoading] = useState(false);
+  const [refOptionsError, setRefOptionsError] = useState<string | null>(null);
+  const refFetchSeqRef = useRef(0);
+  const didServerRefSearchRef = useRef(false);
+
   useEffect(() => {
+    refFetchSeqRef.current += 1;
+    didServerRefSearchRef.current = false;
     setTitleDraft(asset.label);
     setEditingTitle(false);
     setEditingAttrId(null);
     setAttrFilter('');
+    setEditRefSelection([]);
+    setRefSearchQuery('');
+    setRefOptions([]);
+    setRefOptionsTotal(0);
+    setRefOptionsIsLast(true);
+    setRefOptionsLoading(false);
+    setRefOptionsError(null);
     void loadAssetDetails(asset.id);
   }, [asset.id, loadAssetDetails]);
 
@@ -144,26 +167,141 @@ export const AssetDetailCard: React.FC<Props> = ({
           { id: 'Retired', name: 'Retired' },
         ];
 
-  const beginInlineEdit = (
-    def: AssetTypeAttributeDef,
-    currentVal: string,
-    currentRaw?: string
-  ) => {
+  const fetchReferenceChoices = useCallback(
+    async (def: AssetTypeAttributeDef, query: string) => {
+      const seq = ++refFetchSeqRef.current;
+      setRefOptionsLoading(true);
+      setRefOptionsError(null);
+
+      const res = await loadAssetReferenceOptions(def, query, asset.schemaId);
+      if (seq !== refFetchSeqRef.current) return;
+
+      setRefOptionsLoading(false);
+      if (!res.ok) {
+        setRefOptionsError(res.error ?? 'Failed to load linked objects.');
+        return;
+      }
+      setRefOptions(res.options);
+      setRefOptionsTotal(res.total);
+      setRefOptionsIsLast(res.isLast);
+    },
+    [asset.schemaId, loadAssetReferenceOptions]
+  );
+
+  const activeEditingRow = useMemo(
+    () => (editingAttrId ? mergedRows.find((r) => r.def.id === editingAttrId) ?? null : null),
+    [editingAttrId, mergedRows]
+  );
+
+  const mergedRefOptions = useMemo(
+    () => mergeReferenceOptions([refOptions, editRefSelection]),
+    [refOptions, editRefSelection]
+  );
+
+  const displayedRefOptions = useMemo(() => {
+    const q = refSearchQuery.trim().toLowerCase();
+    const filtered = q
+      ? mergedRefOptions.filter(
+          (opt) =>
+            opt.label.toLowerCase().includes(q) ||
+            opt.objectKey.toLowerCase().includes(q) ||
+            (opt.objectTypeName?.toLowerCase().includes(q) ?? false)
+        )
+      : mergedRefOptions;
+    if (refOptionsIsLast) {
+      return [...filtered].sort((a, b) => a.label.localeCompare(b.label));
+    }
+    return filtered;
+  }, [mergedRefOptions, refSearchQuery, refOptionsIsLast]);
+
+  useEffect(() => {
+    if (!activeEditingRow || activeEditingRow.def.kind !== 'reference') return;
+    if (workspaceMode !== 'live') return;
+
+    const q = refSearchQuery.trim();
+    if (!q) {
+      if (didServerRefSearchRef.current) {
+        didServerRefSearchRef.current = false;
+        void fetchReferenceChoices(activeEditingRow.def, '');
+      }
+      return;
+    }
+
+    const lowerQ = q.toLowerCase();
+    const hasLocalMatches = refOptions.some(
+      (opt) =>
+        opt.label.toLowerCase().includes(lowerQ) ||
+        opt.objectKey.toLowerCase().includes(lowerQ) ||
+        (opt.objectTypeName?.toLowerCase().includes(lowerQ) ?? false)
+    );
+
+    if (!refOptionsIsLast || !hasLocalMatches) {
+      const timer = window.setTimeout(() => {
+        didServerRefSearchRef.current = true;
+        void fetchReferenceChoices(activeEditingRow.def, q);
+      }, 280);
+      return () => window.clearTimeout(timer);
+    }
+  }, [
+    activeEditingRow,
+    workspaceMode,
+    refSearchQuery,
+    refOptions,
+    refOptionsIsLast,
+    fetchReferenceChoices,
+  ]);
+
+  const beginInlineEdit = (row: MergedAssetAttributeRow) => {
+    const { def } = row;
     if (!def.editable) return;
     setEditingAttrId(def.id);
-    setEditValueDraft(currentVal);
-    setEditRawDraft(currentRaw);
+    setEditValueDraft(row.value);
+    setEditRawDraft(row.rawValue ?? row.refObjectId);
+
+    if (def.kind === 'reference') {
+      let initialSelection: AssetReferenceOption[] = [];
+      if (row.refObjects && row.refObjects.length > 0) {
+        initialSelection = row.refObjects;
+      } else if (row.refObjectId) {
+        const existingObj = assetObjects.find((o) => o.id === row.refObjectId);
+        initialSelection = [
+          existingObj
+            ? {
+                id: existingObj.id,
+                objectKey: existingObj.objectKey,
+                label: existingObj.label,
+                objectTypeId: existingObj.objectTypeId,
+                objectTypeName: existingObj.objectTypeName,
+                schemaId: existingObj.schemaId,
+              }
+            : {
+                id: row.refObjectId,
+                objectKey: `#${row.refObjectId}`,
+                label: row.value || row.refObjectId,
+              },
+        ];
+      }
+      didServerRefSearchRef.current = false;
+      setEditRefSelection(initialSelection);
+      setRefSearchQuery('');
+      setRefOptions([]);
+      setRefOptionsTotal(0);
+      setRefOptionsIsLast(true);
+      setRefOptionsError(null);
+      void fetchReferenceChoices(def, '');
+    }
   };
 
   const commitInlineEdit = async (
     def: AssetTypeAttributeDef,
     overrideDisplay?: string,
-    overrideRaw?: string
+    overrideRaw?: string,
+    extra?: { rawValues?: string[]; refObjects?: AssetReferenceOption[] }
   ) => {
     const nextDisplay = overrideDisplay !== undefined ? overrideDisplay : editValueDraft;
     const nextRaw = overrideRaw !== undefined ? overrideRaw : editRawDraft;
     setSavingAttrId(def.id);
-    await saveAssetAttributeValue(asset.id, def, nextDisplay, nextRaw);
+    await saveAssetAttributeValue(asset.id, def, nextDisplay, nextRaw, extra);
     setSavingAttrId(null);
     setEditingAttrId(null);
   };
@@ -601,40 +739,163 @@ export const AssetDetailCard: React.FC<Props> = ({
                               ))}
                             </select>
                           ) : row.def.kind === 'reference' ? (
-                            <select
-                              autoFocus
-                              value={editRawDraft ?? row.refObjectId ?? ''}
-                              onChange={(e) => {
-                                const target = assetObjects.find((o) => o.id === e.target.value);
-                                void commitInlineEdit(
-                                  row.def,
-                                  target ? target.label : '',
-                                  target ? target.id : ''
-                                );
-                              }}
-                              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none"
-                            >
-                              <option value="">None</option>
-                              {assetObjects
-                                .filter(
-                                  (o) =>
-                                    !row.def.referenceObjectTypeId ||
-                                    o.objectTypeId === row.def.referenceObjectTypeId
-                                )
-                                .concat(
-                                  assetObjects.filter(
-                                    (o) =>
-                                      Boolean(row.def.referenceObjectTypeId) &&
-                                      o.objectTypeId !== row.def.referenceObjectTypeId
+                            <div className="space-y-1.5">
+                              {row.def.multiValue && editRefSelection.length > 0 && (
+                                <div className="flex flex-wrap gap-1">
+                                  {editRefSelection.map((sel) => (
+                                    <span
+                                      key={sel.id}
+                                      className="inline-flex items-center gap-1 rounded-md border border-accent/40 bg-accent-subtle px-1.5 py-0.5 text-[11px] font-medium text-accent"
+                                    >
+                                      <span className="font-mono text-[10px] opacity-80">
+                                        {sel.objectKey}
+                                      </span>
+                                      <span className="truncate max-w-[140px]">{sel.label}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setEditRefSelection((prev) =>
+                                            prev.filter((x) => x.id !== sel.id)
+                                          )
+                                        }
+                                        title={`Remove ${sel.label}`}
+                                        className="rounded hover:text-txt-primary"
+                                      >
+                                        <X className="h-2.5 w-2.5" />
+                                      </button>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="relative">
+                                <Search className="absolute left-2.5 top-2 h-3 w-3 text-txt-muted" />
+                                <input
+                                  autoFocus
+                                  value={refSearchQuery}
+                                  onChange={(e) => setRefSearchQuery(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Escape') {
+                                      refFetchSeqRef.current += 1;
+                                      setEditingAttrId(null);
+                                    }
+                                  }}
+                                  placeholder={`Search ${
+                                    row.def.referenceObjectTypeName || row.def.name
+                                  }...`}
+                                  className="w-full rounded-lg border border-accent bg-canvas pl-7 pr-7 py-1.5 text-xs text-txt-primary placeholder:text-txt-muted focus:outline-none"
+                                />
+                                {refOptionsLoading ? (
+                                  <Loader2 className="absolute right-2.5 top-2 h-3 w-3 animate-spin text-accent" />
+                                ) : (
+                                  refSearchQuery && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setRefSearchQuery('')}
+                                      title="Clear filter"
+                                      className="absolute right-2 top-1.5 rounded p-0.5 text-txt-muted hover:text-txt-primary"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
                                   )
-                                )
-                                .slice(0, 60)
-                                .map((o) => (
-                                  <option key={o.id} value={o.id}>
-                                    {o.objectKey} — {o.label}
-                                  </option>
-                                ))}
-                            </select>
+                                )}
+                              </div>
+
+                              <div className="max-h-52 overflow-y-auto rounded-lg border border-subtle bg-canvas divide-y divide-white/[0.04]">
+                                {refOptionsLoading && displayedRefOptions.length === 0 ? (
+                                  <div className="flex items-center justify-center gap-2 py-4 text-[11px] text-txt-muted">
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                                    Loading {row.def.referenceObjectTypeName || row.def.name}...
+                                  </div>
+                                ) : refOptionsError && displayedRefOptions.length === 0 ? (
+                                  <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-[11px] text-rose-400">
+                                    <span className="truncate" title={refOptionsError}>
+                                      {refOptionsError}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void fetchReferenceChoices(
+                                          row.def,
+                                          refSearchQuery.trim()
+                                        )
+                                      }
+                                      className="shrink-0 rounded border border-rose-400/40 px-2 py-0.5 text-[10px] font-medium hover:bg-rose-500/10"
+                                    >
+                                      Retry
+                                    </button>
+                                  </div>
+                                ) : !refOptionsLoading && displayedRefOptions.length === 0 ? (
+                                  <div className="py-3 text-center text-[11px] text-txt-muted">
+                                    {refSearchQuery.trim()
+                                      ? `No matches for "${refSearchQuery.trim()}"`
+                                      : `No ${
+                                          row.def.referenceObjectTypeName || row.def.name
+                                        } objects found`}
+                                  </div>
+                                ) : (
+                                  displayedRefOptions.map((opt) => {
+                                    const isSelected = editRefSelection.some(
+                                      (s) => s.id === opt.id
+                                    );
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        disabled={isSaving}
+                                        onClick={() => {
+                                          if (row.def.multiValue) {
+                                            setEditRefSelection((prev) =>
+                                              prev.some((s) => s.id === opt.id)
+                                                ? prev.filter((s) => s.id !== opt.id)
+                                                : [...prev, opt]
+                                            );
+                                          } else {
+                                            void commitInlineEdit(row.def, opt.label, opt.id, {
+                                              rawValues: [opt.id],
+                                              refObjects: [opt],
+                                            });
+                                          }
+                                        }}
+                                        className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors ${
+                                          isSelected
+                                            ? 'bg-accent-subtle text-txt-primary'
+                                            : 'text-txt-secondary hover:bg-hover hover:text-txt-primary'
+                                        }`}
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-1.5">
+                                            <span className="font-mono text-[10px] font-semibold text-accent shrink-0">
+                                              {opt.objectKey}
+                                            </span>
+                                            <span className="truncate font-medium text-txt-primary">
+                                              {opt.label}
+                                            </span>
+                                          </div>
+                                          {opt.objectTypeName &&
+                                            opt.objectTypeName !==
+                                              row.def.referenceObjectTypeName && (
+                                              <div className="text-[10px] text-txt-muted truncate">
+                                                {opt.objectTypeName}
+                                              </div>
+                                            )}
+                                        </div>
+                                        {isSelected && (
+                                          <Check className="h-3.5 w-3.5 text-accent shrink-0" />
+                                        )}
+                                      </button>
+                                    );
+                                  })
+                                )}
+                              </div>
+
+                              {!refOptionsIsLast && refOptionsTotal > refOptions.length && (
+                                <div className="text-[10px] text-txt-muted px-0.5">
+                                  Showing {refOptions.length} of{' '}
+                                  {refOptionsTotal.toLocaleString()} · Type to search all in Jira
+                                </div>
+                              )}
+                            </div>
                           ) : row.def.kind === 'textarea' ? (
                             <textarea
                               autoFocus
@@ -672,42 +933,70 @@ export const AssetDetailCard: React.FC<Props> = ({
 
                           {row.def.kind !== 'boolean' && (
                             <div className="flex items-center justify-end gap-1.5">
-                              {!row.def.required && !row.isEmpty && (
-                                <button
-                                  type="button"
-                                  disabled={isSaving}
-                                  onClick={() => void commitInlineEdit(row.def, '', '')}
-                                  className="mr-auto text-[11px] text-rose-400 hover:underline"
-                                >
-                                  Clear
-                                </button>
-                              )}
+                              {!row.def.required &&
+                                (row.def.kind === 'reference'
+                                  ? editRefSelection.length > 0 || !row.isEmpty
+                                  : !row.isEmpty) && (
+                                  <button
+                                    type="button"
+                                    disabled={isSaving}
+                                    onClick={() =>
+                                      row.def.kind === 'reference'
+                                        ? void commitInlineEdit(row.def, '', '', {
+                                            rawValues: [],
+                                            refObjects: [],
+                                          })
+                                        : void commitInlineEdit(row.def, '', '')
+                                    }
+                                    className="mr-auto text-[11px] text-rose-400 hover:underline"
+                                  >
+                                    Clear
+                                  </button>
+                                )}
                               <button
                                 type="button"
-                                onClick={() => setEditingAttrId(null)}
+                                onClick={() => {
+                                  refFetchSeqRef.current += 1;
+                                  setEditingAttrId(null);
+                                }}
                                 className="rounded-md border border-subtle px-2 py-0.5 text-[11px] text-txt-muted hover:text-txt-primary"
                               >
                                 <X className="inline h-3 w-3 mr-0.5" />
                                 Cancel
                               </button>
-                              {row.def.kind !== 'select' &&
+                              {((row.def.kind !== 'select' &&
                                 row.def.kind !== 'status' &&
                                 row.def.kind !== 'user' &&
-                                row.def.kind !== 'reference' && (
-                                  <button
-                                    type="button"
-                                    disabled={isSaving}
-                                    onClick={() => void commitInlineEdit(row.def)}
-                                    className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
-                                  >
-                                    {isSaving ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                    ) : (
-                                      <Check className="h-3 w-3" />
-                                    )}
-                                    Save
-                                  </button>
-                                )}
+                                row.def.kind !== 'reference') ||
+                                (row.def.kind === 'reference' && row.def.multiValue)) && (
+                                <button
+                                  type="button"
+                                  disabled={isSaving}
+                                  onClick={() => {
+                                    if (row.def.kind === 'reference') {
+                                      void commitInlineEdit(
+                                        row.def,
+                                        editRefSelection.map((o) => o.label).join(', '),
+                                        editRefSelection[0]?.id ?? '',
+                                        {
+                                          rawValues: editRefSelection.map((o) => o.id),
+                                          refObjects: editRefSelection,
+                                        }
+                                      );
+                                    } else {
+                                      void commitInlineEdit(row.def);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+                                >
+                                  {isSaving ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Check className="h-3 w-3" />
+                                  )}
+                                  Save
+                                </button>
+                              )}
                             </div>
                           )}
                         </div>
@@ -716,9 +1005,7 @@ export const AssetDetailCard: React.FC<Props> = ({
                           <button
                             type="button"
                             disabled={!row.def.editable}
-                            onClick={() =>
-                              beginInlineEdit(row.def, row.value, row.rawValue ?? row.refObjectId)
-                            }
+                            onClick={() => beginInlineEdit(row)}
                             className={`flex-1 min-w-0 text-left rounded-md px-1.5 py-1 -mx-1.5 transition-colors ${
                               row.def.editable
                                 ? 'hover:bg-hover cursor-pointer'
@@ -739,11 +1026,27 @@ export const AssetDetailCard: React.FC<Props> = ({
                                     : 'Operational'
                                 }
                               />
-                            ) : row.def.kind === 'reference' && row.refObjectId ? (
-                              <span className="inline-flex items-center gap-1 text-xs font-medium text-accent">
-                                <Link2 className="h-3 w-3" />
-                                {row.value}
-                              </span>
+                            ) : row.def.kind === 'reference' &&
+                              ((row.refObjects && row.refObjects.length > 0) ||
+                                row.refObjectId) ? (
+                              row.refObjects && row.refObjects.length > 1 ? (
+                                <span className="flex flex-wrap gap-1">
+                                  {row.refObjects.map((refObj) => (
+                                    <span
+                                      key={refObj.id}
+                                      className="inline-flex items-center gap-1 rounded bg-accent-subtle/60 px-1.5 py-0.5 text-[11px] font-medium text-accent"
+                                    >
+                                      <Link2 className="h-2.5 w-2.5 shrink-0" />
+                                      <span>{refObj.label}</span>
+                                    </span>
+                                  ))}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-accent">
+                                  <Link2 className="h-3 w-3 shrink-0" />
+                                  <span>{row.value}</span>
+                                </span>
+                              )
                             ) : (
                               <span className="block break-words text-xs font-medium text-txt-primary">
                                 {row.value}
@@ -765,9 +1068,7 @@ export const AssetDetailCard: React.FC<Props> = ({
                           {row.def.editable && (
                             <button
                               type="button"
-                              onClick={() =>
-                                beginInlineEdit(row.def, row.value, row.rawValue ?? row.refObjectId)
-                              }
+                              onClick={() => beginInlineEdit(row)}
                               title={`Edit ${row.def.name}`}
                               className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-accent shrink-0"
                             >
@@ -793,8 +1094,9 @@ export const AssetDetailCard: React.FC<Props> = ({
             ) : (
               asset.references.map((ref, idx) => {
                 const target = assetObjects.find((o) => o.id === ref.targetObjectId);
-                if (!target) return null;
-                return (
+                const displayKey = target?.objectKey ?? ref.targetKey ?? `#${ref.targetObjectId}`;
+                const displayLabel = target?.label ?? ref.targetLabel ?? ref.targetObjectId;
+                return target ? (
                   <button
                     key={`${ref.targetObjectId}-${idx}`}
                     type="button"
@@ -808,12 +1110,30 @@ export const AssetDetailCard: React.FC<Props> = ({
                           : `← ${ref.label} (Impacted)`}
                       </div>
                       <div className="truncate text-xs font-medium text-txt-primary mt-0.5">
-                        <span className="font-mono text-accent mr-1.5">{target.objectKey}</span>
-                        {target.label}
+                        <span className="font-mono text-accent mr-1.5">{displayKey}</span>
+                        {displayLabel}
                       </div>
                     </div>
                     <ArrowRight className="h-3.5 w-3.5 text-txt-muted shrink-0" />
                   </button>
+                ) : (
+                  <div
+                    key={`${ref.targetObjectId}-${idx}`}
+                    className="flex w-full items-center justify-between rounded-xl border border-subtle bg-surface px-3 py-2.5 text-left"
+                  >
+                    <div className="min-w-0 pr-2">
+                      <div className="text-[10px] uppercase tracking-wider text-txt-muted">
+                        {ref.direction === 'outbound'
+                          ? `→ ${ref.label}`
+                          : `← ${ref.label} (Impacted)`}
+                      </div>
+                      <div className="truncate text-xs font-medium text-txt-primary mt-0.5">
+                        <span className="font-mono text-accent mr-1.5">{displayKey}</span>
+                        {displayLabel}
+                      </div>
+                    </div>
+                    <Link2 className="h-3.5 w-3.5 text-txt-muted shrink-0" />
+                  </div>
                 );
               })
             )}
