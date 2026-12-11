@@ -1098,6 +1098,23 @@ export class JiraCloudClient {
     }
   }
 
+  async getAssetsAqlTotalCount(workspaceId: string, qlQuery: string): Promise<number | null> {
+    try {
+      const safeQuery = qlQuery.trim() || 'objectId > 0';
+      const resp = await this.requestAssets<any>(workspaceId, '/object/aql/totalcount', {
+        method: 'POST',
+        body: JSON.stringify({ qlQuery: safeQuery }),
+      });
+      const parsed =
+        typeof resp === 'number'
+          ? resp
+          : Number(resp?.totalCount ?? resp?.total ?? resp?.count);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   async searchAssetsAql(
     workspaceId: string,
     qlQuery: string,
@@ -1107,21 +1124,28 @@ export class JiraCloudClient {
   ): Promise<AssetSearchResponse> {
     const safeStart = Math.max(0, startAt);
     const safeMax = Math.min(Math.max(1, maxResults), 200);
-    const resp = await this.requestAssets<{
-      values?: any[];
-      objectEntries?: any[];
-      objectTypeAttributes?: any[];
-      total?: number;
-      totalFilterCount?: number;
-      isLast?: boolean;
-    }>(
-      workspaceId,
-      `/object/aql?startAt=${safeStart}&maxResults=${safeMax}&includeAttributes=true`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ qlQuery: qlQuery.trim() || 'objectId > 0' }),
-      }
-    );
+    const safeQuery = qlQuery.trim() || 'objectId > 0';
+    const [resp, totalCountEndpoint] = await Promise.all([
+      this.requestAssets<{
+        values?: any[];
+        objectEntries?: any[];
+        objectTypeAttributes?: any[];
+        total?: number;
+        totalFilterCount?: number;
+        isLast?: boolean;
+        last?: boolean;
+      }>(
+        workspaceId,
+        `/object/aql?startAt=${safeStart}&maxResults=${safeMax}&includeAttributes=true`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ qlQuery: safeQuery }),
+        }
+      ),
+      safeStart === 0
+        ? this.getAssetsAqlTotalCount(workspaceId, safeQuery)
+        : Promise.resolve(null),
+    ]);
 
     if (Array.isArray(resp.objectTypeAttributes)) {
       for (const attr of resp.objectTypeAttributes) {
@@ -1137,11 +1161,33 @@ export class JiraCloudClient {
 
     const rows = resp.values ?? resp.objectEntries ?? [];
     const objects = rows.map((entry) => this.normalizeAssetObject(entry, fallbackSchemaId));
-    const total = Number(resp.total ?? resp.totalFilterCount ?? safeStart + objects.length);
-    const isLast =
+    const respTotalRaw = resp.total ?? resp.totalFilterCount;
+    const respTotal =
+      respTotalRaw !== undefined &&
+      respTotalRaw !== null &&
+      Number.isFinite(Number(respTotalRaw))
+        ? Number(respTotalRaw)
+        : null;
+    let resolvedTotal = totalCountEndpoint ?? respTotal;
+    if (resolvedTotal === null && safeStart > 0) {
+      resolvedTotal = await this.getAssetsAqlTotalCount(workspaceId, safeQuery);
+    }
+    const total =
+      resolvedTotal !== null
+        ? Math.max(resolvedTotal, safeStart + objects.length)
+        : safeStart + objects.length;
+    const explicitIsLast =
       typeof resp.isLast === 'boolean'
         ? resp.isLast
-        : safeStart + objects.length >= total || objects.length < safeMax;
+        : typeof resp.last === 'boolean'
+        ? resp.last
+        : null;
+    const isLast =
+      explicitIsLast !== null
+        ? explicitIsLast
+        : resolvedTotal !== null
+        ? safeStart + objects.length >= resolvedTotal
+        : objects.length < safeMax;
 
     return {
       ok: true,
@@ -1280,11 +1326,16 @@ export class JiraCloudClient {
       };
     });
 
-    const statusAttr = attributes.find((a) => a.name.toLowerCase() === 'status')?.value;
-    const status: AssetStatus =
-      statusAttr === 'Degraded' || statusAttr === 'Maintenance' || statusAttr === 'Retired'
-        ? statusAttr
-        : 'Operational';
+    const statusAttr = attributes.find((a) => a.name.toLowerCase() === 'status')?.value ?? '';
+    const status: AssetStatus = /degrad|broken|fault|down|offline|error|critical|damaged|lost/i.test(
+      statusAttr
+    )
+      ? 'Degraded'
+      : /maint|repair|service|pending|ordered/i.test(statusAttr)
+      ? 'Maintenance'
+      : /retir|dispos|decomm|archived|obsolete|inactive|written.?off/i.test(statusAttr)
+      ? 'Retired'
+      : 'Operational';
 
     const serialAttr = attributes.find(
       (a) => /serial|service.?tag|s\/n|imei/i.test(a.name) && a.value.trim().length > 0
@@ -1637,6 +1688,194 @@ export class JiraCloudClient {
     });
   }
 
+  async getServiceDeskQueues(
+    targetDeskId?: string
+  ): Promise<{ serviceDesks: ServiceDesk[]; queues: ServiceQueue[] }> {
+    const serviceDesks: ServiceDesk[] = [];
+    let start = 0;
+    let guard = 0;
+
+    if (!targetDeskId) {
+      let isLast = false;
+      do {
+        const desksResp = await this.requestSite<{
+          values?: any[];
+          isLastPage?: boolean;
+        }>(`/rest/servicedeskapi/servicedesk?start=${start}&limit=50`);
+        const values = desksResp.values ?? [];
+        for (const d of values) {
+          serviceDesks.push({
+            id: String(d.id),
+            projectKey: String(d.projectKey),
+            projectName: String(d.projectName),
+          });
+        }
+        isLast = Boolean(desksResp.isLastPage) || values.length < 50;
+        start += values.length;
+        guard += 1;
+      } while (!isLast && guard < 4);
+    }
+
+    const deskIdsToFetch = targetDeskId
+      ? [targetDeskId]
+      : serviceDesks.map((d) => d.id);
+
+    const queues: ServiceQueue[] = [];
+    const projectByDesk = new Map(serviceDesks.map((d) => [d.id, d.projectKey]));
+
+    await Promise.all(
+      deskIdsToFetch.map(async (deskId) => {
+        let qStart = 0;
+        let qGuard = 0;
+        let qIsLast = false;
+        const fallbackProj = projectByDesk.get(deskId) ?? '';
+        try {
+          do {
+            const qResp = await this.requestSite<{
+              values?: any[];
+              isLastPage?: boolean;
+            }>(
+              `/rest/servicedeskapi/servicedesk/${encodeURIComponent(
+                deskId
+              )}/queue?includeCount=true&start=${qStart}&limit=50`
+            );
+            const qValues = qResp.values ?? [];
+            for (const q of qValues) {
+              queues.push({
+                id: String(q.id),
+                serviceDeskId: String(deskId),
+                name: String(q.name),
+                jql: String(q.jql ?? (fallbackProj ? `project = ${fallbackProj}` : '')),
+                issueCount: Number(q.issueCount ?? 0),
+              });
+            }
+            qIsLast = Boolean(qResp.isLastPage) || qValues.length < 50;
+            qStart += qValues.length;
+            qGuard += 1;
+          } while (!qIsLast && qGuard < 6);
+        } catch {
+          // ignore individual queue load error
+        }
+      })
+    );
+
+    return { serviceDesks, queues };
+  }
+
+  async getQueueIssues(
+    serviceDeskId: string,
+    queueId: string,
+    maxResults = 100
+  ): Promise<{ issues: Issue[]; total: number; isLastPage: boolean }> {
+    if (!this.cachedAccountId) {
+      try {
+        const meRaw = await this.requestSite<any>('/rest/api/3/myself');
+        const me = mapUser(meRaw);
+        if (me?.accountId) {
+          this.cachedAccountId = me.accountId;
+        }
+      } catch {
+        // optional fallback
+      }
+    }
+
+    const safeDesk = encodeURIComponent(serviceDeskId);
+    const safeQueue = encodeURIComponent(queueId);
+
+    const queueMetaPromise = this.requestSite<{ issueCount?: number }>(
+      `/rest/servicedeskapi/servicedesk/${safeDesk}/queue/${safeQueue}?includeCount=true`
+    ).catch(() => null);
+
+    const collected: Issue[] = [];
+    let start = 0;
+    let guard = 0;
+    let isLastPage = true;
+    let reportedTotal: number | undefined;
+
+    do {
+      const limit = Math.min(50, Math.max(1, maxResults - collected.length));
+      const resp = await this.requestSite<{
+        values?: any[];
+        isLastPage?: boolean;
+        total?: number;
+      }>(
+        `/rest/servicedeskapi/servicedesk/${safeDesk}/queue/${safeQueue}/issue?start=${start}&limit=${limit}`
+      );
+      const rows = resp.values ?? [];
+      for (const item of rows) {
+        const normalized = this.normalizeIssue(item, this.cachedAccountId);
+        collected.push({
+          ...normalized,
+          serviceDeskId: String(serviceDeskId),
+          queueIds: Array.from(
+            new Set([...(normalized.queueIds ?? []), String(queueId)])
+          ),
+        });
+      }
+      if (typeof resp.total === 'number' && Number.isFinite(resp.total)) {
+        reportedTotal = resp.total;
+      }
+      isLastPage = Boolean(resp.isLastPage) || rows.length === 0;
+      start += rows.length;
+      guard += 1;
+    } while (!isLastPage && collected.length < maxResults && guard < 4);
+
+    // Enrich SLAs best-effort on up to 15 open issues missing SLAs
+    const needSla = collected
+      .filter((i) => i.status.category !== 'done' && (!i.slas || i.slas.length === 0))
+      .slice(0, 15);
+    await Promise.all(
+      needSla.map(async (issue) => {
+        try {
+          const slaResp = await this.requestSite<{ values?: any[] }>(
+            `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/sla`
+          );
+          if (Array.isArray(slaResp.values)) {
+            issue.slas = slaResp.values.map(
+              (s): SlaMetric => ({
+                id: String(s.id),
+                name: String(s.name),
+                ongoingCycle: s.ongoingCycle
+                  ? {
+                      breached: Boolean(s.ongoingCycle.breached),
+                      paused: Boolean(s.ongoingCycle.paused),
+                      remainingMillis: Number(s.ongoingCycle.remainingTime?.millis ?? 0),
+                      goalMillis: Number(s.ongoingCycle.goalDuration?.millis ?? 0),
+                      elapsedMillis: Number(s.ongoingCycle.elapsedTime?.millis ?? 0),
+                      startedAtMs: Date.now(),
+                    }
+                  : undefined,
+              })
+            );
+          }
+        } catch {
+          // optional SLA enrichment
+        }
+      })
+    );
+
+    const queueMeta = await queueMetaPromise;
+    const metaCount =
+      queueMeta &&
+      typeof queueMeta.issueCount === 'number' &&
+      Number.isFinite(queueMeta.issueCount)
+        ? queueMeta.issueCount
+        : undefined;
+
+    const total =
+      metaCount !== undefined
+        ? Math.max(metaCount, collected.length)
+        : isLastPage
+        ? collected.length
+        : Math.max(collected.length, reportedTotal ?? collected.length);
+
+    return {
+      issues: collected,
+      total,
+      isLastPage,
+    };
+  }
+
   async syncWorkspace(): Promise<LiveWorkspaceSyncResult> {
     const warnings: string[] = [];
     try {
@@ -1887,34 +2126,13 @@ export class JiraCloudClient {
         warnings.push('Agile boards API unavailable.');
       }
 
-      // Service Desks & Queues
-      const serviceDesks: ServiceDesk[] = [];
-      const queues: ServiceQueue[] = [];
+      // Service Desks & Queues (paginated)
+      let serviceDesks: ServiceDesk[] = [];
+      let queues: ServiceQueue[] = [];
       try {
-        const desksResp = await this.requestSite<{ values?: any[] }>('/rest/servicedeskapi/servicedesk');
-        for (const d of desksResp.values ?? []) {
-          serviceDesks.push({
-            id: String(d.id),
-            projectKey: String(d.projectKey),
-            projectName: String(d.projectName),
-          });
-          try {
-            const qResp = await this.requestSite<{ values?: any[] }>(
-              `/rest/servicedeskapi/servicedesk/${d.id}/queue?includeCount=true&limit=100`
-            );
-            for (const q of qResp.values ?? []) {
-              queues.push({
-                id: String(q.id),
-                serviceDeskId: String(d.id),
-                name: String(q.name),
-                jql: String(q.jql ?? `project = ${d.projectKey}`),
-                issueCount: Number(q.issueCount ?? 0),
-              });
-            }
-          } catch {
-            // ignore queue load error
-          }
-        }
+        const sdRes = await this.getServiceDeskQueues();
+        serviceDesks = sdRes.serviceDesks;
+        queues = sdRes.queues;
       } catch {
         warnings.push('JSM Service Desk queues unavailable.');
       }
@@ -1999,10 +2217,18 @@ export class JiraCloudClient {
 
       if (meta.assetsWorkspaceId) {
         try {
-          const schemasResp = await this.requestAssets<{ values?: any[] }>(
-            meta.assetsWorkspaceId,
-            '/objectschema/list'
-          );
+          let schemasResp: { values?: any[] };
+          try {
+            schemasResp = await this.requestAssets<{ values?: any[] }>(
+              meta.assetsWorkspaceId,
+              '/objectschema/list?includeCounts=true&maxResults=100'
+            );
+          } catch {
+            schemasResp = await this.requestAssets<{ values?: any[] }>(
+              meta.assetsWorkspaceId,
+              '/objectschema/list'
+            );
+          }
           const rawSchemas = schemasResp.values ?? [];
 
           await Promise.all(
@@ -2019,10 +2245,18 @@ export class JiraCloudClient {
               await Promise.all([
                 (async () => {
                   try {
-                    const otResp = await this.requestAssets<any>(
-                      meta.assetsWorkspaceId!,
-                      `/objectschema/${sid}/objecttypes/flat`
-                    );
+                    let otResp: any;
+                    try {
+                      otResp = await this.requestAssets<any>(
+                        meta.assetsWorkspaceId!,
+                        `/objectschema/${sid}/objecttypes/flat?includeObjectCounts=true`
+                      );
+                    } catch {
+                      otResp = await this.requestAssets<any>(
+                        meta.assetsWorkspaceId!,
+                        `/objectschema/${sid}/objecttypes/flat`
+                      );
+                    }
                     const otList = Array.isArray(otResp)
                       ? otResp
                       : Array.isArray(otResp?.values)
@@ -2050,6 +2284,46 @@ export class JiraCloudClient {
             })
           );
 
+          // Authoritative safety net when counts are omitted or 0 on schemas/object types
+          for (const sch of assetSchemas) {
+            const schemaTypes = assetObjectTypes.filter((ot) => ot.schemaId === sch.id);
+            if (sch.objectCount === 0) {
+              const summedTypes = schemaTypes.reduce((sum, ot) => sum + ot.objectCount, 0);
+              if (summedTypes > 0) {
+                sch.objectCount = summedTypes;
+              } else {
+                const schemaTotal = await this.getAssetsAqlTotalCount(
+                  meta.assetsWorkspaceId,
+                  `objectSchemaId = ${sch.id}`
+                );
+                if (schemaTotal !== null && schemaTotal > 0) {
+                  sch.objectCount = schemaTotal;
+                }
+              }
+            }
+            if (
+              sch.objectCount > 0 &&
+              schemaTypes.length > 0 &&
+              schemaTypes.every((ot) => ot.objectCount === 0)
+            ) {
+              const subset = schemaTypes.slice(0, 30);
+              for (let i = 0; i < subset.length; i += 6) {
+                const chunk = subset.slice(i, i + 6);
+                await Promise.all(
+                  chunk.map(async (ot) => {
+                    const typeTotal = await this.getAssetsAqlTotalCount(
+                      meta.assetsWorkspaceId!,
+                      `objectTypeId = ${ot.id}`
+                    );
+                    if (typeTotal !== null && typeTotal > 0) {
+                      ot.objectCount = typeTotal;
+                    }
+                  })
+                );
+              }
+            }
+          }
+
           if (assetSchemas.length > 0) {
             const primarySchema = assetSchemas[0];
             try {
@@ -2061,6 +2335,7 @@ export class JiraCloudClient {
                 primarySchema.id
               );
               assetObjects = page.objects;
+              primarySchema.objectCount = Math.max(primarySchema.objectCount, page.total);
               assetsTotalCount = page.total || primarySchema.objectCount;
             } catch {
               try {
@@ -2072,6 +2347,7 @@ export class JiraCloudClient {
                   primarySchema.id
                 );
                 assetObjects = pageByName.objects;
+                primarySchema.objectCount = Math.max(primarySchema.objectCount, pageByName.total);
                 assetsTotalCount = pageByName.total || primarySchema.objectCount;
               } catch (err: any) {
                 warnings.push(`Assets schema "${primarySchema.name}": ${err.message}`);

@@ -12,6 +12,18 @@ export type NavView =
   | 'connections'
   | 'settings';
 
+export type WorkspaceTabKind = 'issue' | 'asset' | 'view';
+
+export interface WorkspaceTab {
+  id: string;
+  kind: WorkspaceTabKind;
+  title: string;
+  subtitle?: string;
+  issueKey?: string;
+  assetId?: string;
+  view?: NavView;
+}
+
 export type StatusCategory = 'todo' | 'indeterminate' | 'done';
 
 export type PriorityName = 'Highest' | 'High' | 'Medium' | 'Low' | 'Lowest';
@@ -659,6 +671,14 @@ export interface JiraDesktopBridge {
       approvalId: string,
       decision: 'approve' | 'decline'
     ) => Promise<{ ok: boolean; error?: string }>;
+    getQueueIssues: (
+      serviceDeskId: string,
+      queueId: string,
+      maxResults?: number
+    ) => Promise<{ ok: boolean; issues: Issue[]; total: number; isLastPage: boolean; error?: string }>;
+    refreshQueues: (
+      serviceDeskId?: string
+    ) => Promise<{ ok: boolean; queues: ServiceQueue[]; error?: string }>;
     moveIssuesToSprint: (sprintId: string, issueKeys: string[]) => Promise<{ ok: boolean; error?: string }>;
     listDashboards: () => Promise<{ ok: boolean; dashboards: JiraDashboardSummary[]; error?: string }>;
     importDashboard: (

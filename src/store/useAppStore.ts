@@ -48,7 +48,19 @@ import type {
   UserRef,
   WorklogEntry,
   WorkspaceMode,
+  WorkspaceTab,
 } from '../shared/types';
+import {
+  WORKSPACE_TAB_ID,
+  closeAllWorkspaceTabs,
+  closeOtherWorkspaceTabs,
+  closeWorkspaceTab,
+  cycleWorkspaceTab,
+  makeAssetTabId,
+  makeIssueTabId,
+  makeViewTabId,
+  upsertWorkspaceTab,
+} from '../utils/workspaceTabs';
 import { formatDuration } from '../utils/formatters';
 import { buildJiraFieldUpdatePayload } from '../shared/issueFieldUtils';
 import {
@@ -86,6 +98,12 @@ interface AppState {
   sprints: Sprint[];
   serviceDesks: ServiceDesk[];
   queues: ServiceQueue[];
+  queueIssuesByQueueId: Record<
+    string,
+    { issueKeys: string[]; total: number; isLastPage: boolean; loadedAt: string }
+  >;
+  queueIssuesLoading: boolean;
+  queuesRefreshing: boolean;
   assetSchemas: AssetSchema[];
   assetObjectTypes: AssetObjectType[];
   assetObjects: AssetObject[];
@@ -109,6 +127,8 @@ interface AppState {
   issueAssignableUsersByKey: Record<string, UserRef[]>;
   selectedAssetId: string | null;
   activeAssetSchemaId: string | null;
+  openTabs: WorkspaceTab[];
+  activeTabId: string;
 
   commandPaletteOpen: boolean;
   createIssueModalOpen: boolean;
@@ -123,6 +143,13 @@ interface AppState {
   setActiveView: (view: NavView) => void;
   openIssue: (issueKey: string | null) => void;
   openAsset: (assetId: string | null, switchToView?: boolean) => void;
+  openAssetTab: (assetId: string) => void;
+  openViewTab: (view: NavView, title?: string) => void;
+  activateTab: (tabId: string) => void;
+  closeTab: (tabId: string) => void;
+  closeOtherTabs: (tabId: string) => void;
+  closeAllTabs: () => void;
+  cycleTab: (delta: 1 | -1) => void;
   setActiveAssetSchemaId: (schemaId: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   openCreateIssueModal: (defaults?: CreateIssueDefaults) => void;
@@ -160,6 +187,8 @@ interface AppState {
     patch: { status?: IssueStatus; priority?: PriorityName; assignee?: UserRef | undefined }
   ) => Promise<void>;
   answerApproval: (issueKey: string, approvalId: string, decision: 'approve' | 'decline') => Promise<void>;
+  loadLiveQueueIssues: (serviceDeskId: string, queueId: string) => Promise<void>;
+  refreshLiveQueues: (serviceDeskId?: string) => Promise<void>;
 
   // Agile sprint actions
   moveIssueToSprint: (issueKey: string, sprintId: string | undefined) => Promise<void>;
@@ -254,6 +283,54 @@ function applyDomPreferences(prefs: AppPreferences): void {
   root.setAttribute('data-theme', prefs.theme);
   root.setAttribute('data-accent', prefs.accent);
   root.setAttribute('data-density', prefs.density);
+}
+
+const DEFAULT_VIEW_TITLES: Record<NavView, string> = {
+  'my-work': 'My Work',
+  dashboard: 'Analytics',
+  explorer: 'JQL Explorer',
+  boards: 'Boards',
+  backlog: 'Backlog & Sprints',
+  timeline: 'Roadmap Timeline',
+  queues: 'Service Queues',
+  assets: 'Assets CMDB',
+  connections: 'Connections',
+  settings: 'Settings',
+};
+
+function syncSelectionForTab(
+  tabs: WorkspaceTab[],
+  activeTabId: string,
+  fallbackSelectedAssetId: string | null
+): {
+  selectedIssueKey: string | null;
+  selectedAssetId: string | null;
+  issueDetailError: string | null;
+  issueDetailLoading: boolean;
+} {
+  const nextTab = tabs.find((t) => t.id === activeTabId);
+  if (nextTab?.kind === 'issue' && nextTab.issueKey) {
+    return {
+      selectedIssueKey: nextTab.issueKey,
+      selectedAssetId: fallbackSelectedAssetId,
+      issueDetailError: null,
+      issueDetailLoading: false,
+    };
+  }
+  if (nextTab?.kind === 'asset' && nextTab.assetId) {
+    return {
+      selectedIssueKey: null,
+      selectedAssetId: nextTab.assetId,
+      issueDetailError: null,
+      issueDetailLoading: false,
+    };
+  }
+  return {
+    selectedIssueKey: null,
+    selectedAssetId: fallbackSelectedAssetId,
+    issueDetailError: null,
+    issueDetailLoading: false,
+  };
 }
 
 function persistIfDemo(state: AppState): void {
@@ -391,6 +468,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   sprints: initialDemo.sprints,
   serviceDesks: initialDemo.serviceDesks,
   queues: initialDemo.queues,
+  queueIssuesByQueueId: {},
+  queueIssuesLoading: false,
+  queuesRefreshing: false,
   assetSchemas: initialDemo.assetSchemas,
   assetObjectTypes: initialDemo.assetObjectTypes,
   assetObjects: initialDemo.assetObjects,
@@ -414,6 +494,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   issueAssignableUsersByKey: {},
   selectedAssetId: initialDemo.assetObjects[8]?.id ?? null,
   activeAssetSchemaId: initialDemo.assetSchemas[0]?.id ?? null,
+  openTabs: [],
+  activeTabId: WORKSPACE_TAB_ID,
 
   commandPaletteOpen: false,
   createIssueModalOpen: false,
@@ -446,6 +528,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       sprints: demo.sprints,
       serviceDesks: demo.serviceDesks,
       queues: recomputeQueueCounts(demo.queues, demo.issues),
+      queueIssuesByQueueId: {},
+      queueIssuesLoading: false,
+      queuesRefreshing: false,
       assetSchemas: demo.assetSchemas,
       assetObjectTypes: demo.assetObjectTypes,
       assetObjects: demo.assetObjects,
@@ -470,29 +555,80 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  setActiveView: (view) => set({ activeView: view }),
+  setActiveView: (view) =>
+    set((s) => {
+      const viewTabId = makeViewTabId(view);
+      const hasPinnedViewTab = s.openTabs.some((t) => t.id === viewTabId);
+      if (hasPinnedViewTab) {
+        return {
+          activeTabId: viewTabId,
+          selectedIssueKey: null,
+          issueDetailError: null,
+          issueDetailLoading: false,
+        };
+      }
+      return {
+        activeView: view,
+        activeTabId: WORKSPACE_TAB_ID,
+        selectedIssueKey: null,
+        issueDetailError: null,
+        issueDetailLoading: false,
+      };
+    }),
 
   openIssue: (issueKey) => {
+    if (!issueKey) {
+      const currentTabId = get().activeTabId;
+      if (currentTabId.startsWith('issue:')) {
+        get().closeTab(currentTabId);
+      } else {
+        set({
+          selectedIssueKey: null,
+          issueDetailError: null,
+          issueDetailLoading: false,
+        });
+      }
+      return;
+    }
+
+    const existing = get().issues.find((i) => i.key === issueKey);
+    const { tabs, activeTabId } = upsertWorkspaceTab(get().openTabs, {
+      id: makeIssueTabId(issueKey),
+      kind: 'issue',
+      issueKey,
+      title: issueKey,
+      subtitle: existing?.summary,
+    });
+
     set({
+      openTabs: tabs,
+      activeTabId,
       selectedIssueKey: issueKey,
       issueDetailError: null,
       issueDetailLoading: false,
     });
-    if (!issueKey) return;
+
     if (get().workspaceMode !== 'live') return;
-    if (get().issues.some((i) => i.key === issueKey)) return;
+    if (existing) return;
 
     set({ issueDetailLoading: true });
     const safeKey = issueKey.replace(/"/g, '');
     void dataService.searchIssuesLive(`key = "${safeKey}"`, 1).then((res) => {
-      if (get().selectedIssueKey !== issueKey) return;
       if (res.ok && res.issues.length > 0) {
+        const loadedIssue = res.issues[0];
+        const issueTabId = makeIssueTabId(issueKey);
         set((s) => ({
           issues: mergeIssuesByKey(s.issues, res.issues),
-          issueDetailLoading: false,
-          issueDetailError: null,
+          openTabs: s.openTabs.map((tab) =>
+            tab.id === issueTabId
+              ? { ...tab, subtitle: loadedIssue?.summary ?? tab.subtitle }
+              : tab
+          ),
+          ...(s.selectedIssueKey === issueKey
+            ? { issueDetailLoading: false, issueDetailError: null }
+            : {}),
         }));
-      } else {
+      } else if (get().selectedIssueKey === issueKey) {
         set({
           issueDetailLoading: false,
           issueDetailError: res.error || `Could not load ${issueKey} from Jira Cloud.`,
@@ -503,11 +639,170 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   openAsset: (assetId, switchToView = false) => {
     const target = get().assetObjects.find((a) => a.id === assetId);
-    set((s) => ({
-      selectedAssetId: assetId,
-      activeAssetSchemaId: target ? target.schemaId : s.activeAssetSchemaId,
-      activeView: switchToView ? 'assets' : s.activeView,
-    }));
+    set((s) => {
+      const assetsTabId = makeViewTabId('assets');
+      const hasAssetsViewTab = s.openTabs.some((t) => t.id === assetsTabId);
+      const nextNavState = switchToView
+        ? hasAssetsViewTab
+          ? {
+              activeTabId: assetsTabId,
+              selectedIssueKey: null,
+              issueDetailError: null,
+              issueDetailLoading: false,
+            }
+          : {
+              activeView: 'assets' as NavView,
+              activeTabId: WORKSPACE_TAB_ID,
+              selectedIssueKey: null,
+              issueDetailError: null,
+              issueDetailLoading: false,
+            }
+        : {};
+
+      return {
+        selectedAssetId: assetId,
+        activeAssetSchemaId: target ? target.schemaId : s.activeAssetSchemaId,
+        ...nextNavState,
+      };
+    });
+  },
+
+  openAssetTab: (assetId) => {
+    const target = get().assetObjects.find((a) => a.id === assetId);
+    set((s) => {
+      const { tabs, activeTabId } = upsertWorkspaceTab(s.openTabs, {
+        id: makeAssetTabId(assetId),
+        kind: 'asset',
+        assetId,
+        title: target?.objectKey ?? assetId,
+        subtitle: target?.label,
+      });
+      return {
+        openTabs: tabs,
+        activeTabId,
+        selectedAssetId: assetId,
+        activeAssetSchemaId: target ? target.schemaId : s.activeAssetSchemaId,
+        selectedIssueKey: null,
+        issueDetailError: null,
+        issueDetailLoading: false,
+      };
+    });
+  },
+
+  openViewTab: (view, title) => {
+    const state = get();
+    if (state.activeView === view) {
+      set({
+        activeTabId: WORKSPACE_TAB_ID,
+        selectedIssueKey: null,
+        issueDetailError: null,
+        issueDetailLoading: false,
+      });
+      return;
+    }
+    const { tabs, activeTabId } = upsertWorkspaceTab(state.openTabs, {
+      id: makeViewTabId(view),
+      kind: 'view',
+      view,
+      title: title ?? DEFAULT_VIEW_TITLES[view] ?? view,
+    });
+    set({
+      openTabs: tabs,
+      activeTabId,
+      selectedIssueKey: null,
+      issueDetailError: null,
+      issueDetailLoading: false,
+    });
+  },
+
+  activateTab: (tabId) => {
+    if (tabId === WORKSPACE_TAB_ID) {
+      set({
+        activeTabId: WORKSPACE_TAB_ID,
+        selectedIssueKey: null,
+        issueDetailError: null,
+        issueDetailLoading: false,
+      });
+      return;
+    }
+
+    const state = get();
+    const tab = state.openTabs.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    if (tab.kind === 'issue' && tab.issueKey) {
+      const issueKey = tab.issueKey;
+      const existing = state.issues.find((i) => i.key === issueKey);
+      set({
+        activeTabId: tab.id,
+        selectedIssueKey: issueKey,
+        issueDetailError: null,
+        issueDetailLoading: false,
+      });
+      if (state.workspaceMode === 'live' && !existing) {
+        get().openIssue(issueKey);
+      }
+      return;
+    }
+
+    if (tab.kind === 'asset' && tab.assetId) {
+      const target = state.assetObjects.find((a) => a.id === tab.assetId);
+      set({
+        activeTabId: tab.id,
+        selectedAssetId: tab.assetId,
+        activeAssetSchemaId: target ? target.schemaId : state.activeAssetSchemaId,
+        selectedIssueKey: null,
+        issueDetailError: null,
+        issueDetailLoading: false,
+      });
+      return;
+    }
+
+    set({
+      activeTabId: tab.id,
+      selectedIssueKey: null,
+      issueDetailError: null,
+      issueDetailLoading: false,
+    });
+  },
+
+  closeTab: (tabId) => {
+    set((s) => {
+      const { tabs, activeTabId } = closeWorkspaceTab(s.openTabs, s.activeTabId, tabId);
+      return {
+        openTabs: tabs,
+        activeTabId,
+        ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
+      };
+    });
+  },
+
+  closeOtherTabs: (tabId) => {
+    set((s) => {
+      const { tabs, activeTabId } = closeOtherWorkspaceTabs(s.openTabs, tabId);
+      return {
+        openTabs: tabs,
+        activeTabId,
+        ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
+      };
+    });
+  },
+
+  closeAllTabs: () => {
+    set((s) => {
+      const { tabs, activeTabId } = closeAllWorkspaceTabs();
+      return {
+        openTabs: tabs,
+        activeTabId,
+        ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
+      };
+    });
+  },
+
+  cycleTab: (delta) => {
+    const state = get();
+    const nextTabId = cycleWorkspaceTab(state.openTabs, state.activeTabId, delta);
+    state.activateTab(nextTabId);
   },
 
   setActiveAssetSchemaId: (schemaId) => set({ activeAssetSchemaId: schemaId }),
@@ -677,6 +972,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           isPollingUpdates: false,
         };
       });
+      if (get().workspaceMode === 'live') {
+        void get().refreshLiveQueues();
+      }
     } else {
       set({
         liveWatchLastCheckedAt: res.checkedAt,
@@ -926,6 +1224,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().pushToast({ type: 'error', title: 'Transition failed', description: res.error });
         return;
       }
+      void get().refreshLiveQueues();
     } else {
       persistIfDemo(get());
     }
@@ -1084,6 +1383,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((s) => ({
         issues: [res.issue!, ...s.issues],
       }));
+      void get().refreshLiveQueues();
       get().pushToast({ type: 'success', title: `Created ${res.issue.key}` });
       return res.issue;
     }
@@ -1403,10 +1703,66 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     });
     persistIfDemo(get());
+    if (get().workspaceMode === 'live') {
+      void get().refreshLiveQueues();
+    }
     get().pushToast({
       type: decision === 'approve' ? 'success' : 'warning',
       title: `${issueKey} ${decision === 'approve' ? 'Approved' : 'Declined'}`,
     });
+  },
+
+  loadLiveQueueIssues: async (serviceDeskId, queueId) => {
+    if (get().workspaceMode !== 'live' || !serviceDeskId || !queueId) return;
+    set({ queueIssuesLoading: true });
+    const res = await dataService.getQueueIssuesLive(serviceDeskId, queueId, 100);
+    if (!res.ok) {
+      set({ queueIssuesLoading: false });
+      get().pushToast({
+        type: 'warning',
+        title: 'Queue load warning',
+        description: res.error || 'Could not load queue issues from Jira Cloud.',
+      });
+      return;
+    }
+
+    const issueKeys = res.issues.map((i) => i.key);
+    const loadedAt = new Date().toISOString();
+    set((s) => ({
+      queueIssuesLoading: false,
+      issues: mergeIssuesByKey(s.issues, res.issues),
+      queueIssuesByQueueId: {
+        ...s.queueIssuesByQueueId,
+        [queueId]: {
+          issueKeys,
+          total: res.total,
+          isLastPage: res.isLastPage,
+          loadedAt,
+        },
+      },
+      queues: s.queues.map((q) =>
+        q.id === queueId ? { ...q, issueCount: res.total } : q
+      ),
+    }));
+  },
+
+  refreshLiveQueues: async (serviceDeskId) => {
+    if (get().workspaceMode !== 'live') return;
+    set({ queuesRefreshing: true });
+    const res = await dataService.refreshQueuesLive(serviceDeskId);
+    if (!res.ok) {
+      set({ queuesRefreshing: false });
+      return;
+    }
+    set((s) => ({
+      queuesRefreshing: false,
+      queues: serviceDeskId
+        ? [
+            ...s.queues.filter((q) => q.serviceDeskId !== serviceDeskId),
+            ...res.queues,
+          ]
+        : res.queues,
+    }));
   },
 
   moveIssueToSprint: async (issueKey, sprintId) => {
@@ -1669,6 +2025,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         assetsIsLast: res.isLast,
         assetsQueryLabel: null,
         selectedAssetId: append ? s.selectedAssetId : merged[0]?.id ?? null,
+        assetObjectTypes:
+          !append && objectTypeId
+            ? s.assetObjectTypes.map((ot) =>
+                ot.id === objectTypeId ? { ...ot, objectCount: res.total } : ot
+              )
+            : s.assetObjectTypes,
+        assetSchemas:
+          !append && !objectTypeId && schemaId
+            ? s.assetSchemas.map((sc) =>
+                sc.id === schemaId ? { ...sc, objectCount: res.total } : sc
+              )
+            : s.assetSchemas,
       };
     });
   },
@@ -2159,6 +2527,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         sprints: demo.sprints,
         serviceDesks: demo.serviceDesks,
         queues: recomputeQueueCounts(demo.queues, demo.issues),
+        queueIssuesByQueueId: {},
+        queueIssuesLoading: false,
+        queuesRefreshing: false,
         assetSchemas: demo.assetSchemas,
         assetObjectTypes: demo.assetObjectTypes,
         assetObjects: demo.assetObjects,
@@ -2170,6 +2541,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         issues: demo.issues,
         savedFilters: demo.savedFilters,
         selectedIssueKey: null,
+        openTabs: [],
+        activeTabId: WORKSPACE_TAB_ID,
         selectedAssetId: demo.assetObjects[0]?.id ?? null,
         activeAssetSchemaId: demo.assetSchemas[0]?.id ?? null,
       });
@@ -2188,7 +2561,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     await dataService.saveWorkspaceMode('live');
-    set({ workspaceMode: 'live' });
+    set({
+      workspaceMode: 'live',
+      openTabs: [],
+      activeTabId: WORKSPACE_TAB_ID,
+      selectedIssueKey: null,
+      queueIssuesByQueueId: {},
+      queueIssuesLoading: false,
+      queuesRefreshing: false,
+    });
     await get().syncLiveWorkspace();
   },
 
@@ -2276,6 +2657,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       sprints: res.sprints,
       serviceDesks: res.serviceDesks,
       queues: res.queues,
+      queueIssuesByQueueId: {},
+      queueIssuesLoading: false,
+      queuesRefreshing: false,
       assetSchemas: res.assetSchemas,
       assetObjectTypes: res.assetObjectTypes,
       assetObjects: res.assetObjects,
@@ -2312,11 +2696,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       sprints: demo.sprints,
       serviceDesks: demo.serviceDesks,
       queues: recomputeQueueCounts(demo.queues, demo.issues),
+      queueIssuesByQueueId: {},
+      queueIssuesLoading: false,
+      queuesRefreshing: false,
       assetSchemas: demo.assetSchemas,
       assetObjectTypes: demo.assetObjectTypes,
       assetObjects: demo.assetObjects,
       issues: demo.issues,
       savedFilters: demo.savedFilters,
+      selectedIssueKey: null,
+      openTabs: [],
+      activeTabId: WORKSPACE_TAB_ID,
     });
     get().pushToast({
       type: 'info',
@@ -2336,12 +2726,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       sprints: fresh.sprints,
       serviceDesks: fresh.serviceDesks,
       queues: recomputeQueueCounts(fresh.queues, fresh.issues),
+      queueIssuesByQueueId: {},
+      queueIssuesLoading: false,
+      queuesRefreshing: false,
       assetSchemas: fresh.assetSchemas,
       assetObjectTypes: fresh.assetObjectTypes,
       assetObjects: fresh.assetObjects,
       issues: fresh.issues,
       savedFilters: fresh.savedFilters,
       selectedIssueKey: null,
+      openTabs: [],
+      activeTabId: WORKSPACE_TAB_ID,
       selectedAssetId: fresh.assetObjects.find((a) => a.status === 'Degraded')?.id ?? null,
       activeAssetSchemaId: fresh.assetSchemas[0]?.id ?? null,
     });

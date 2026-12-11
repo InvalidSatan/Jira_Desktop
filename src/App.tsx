@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { Database, X } from 'lucide-react';
 import { CreateIssueModal } from './components/common/CreateIssueModal';
 import { IssueDetailDrawer } from './components/drawers/IssueDetailDrawer';
 import { CommandPalette } from './components/layout/CommandPalette';
@@ -6,7 +7,9 @@ import { ShortcutsModal } from './components/layout/ShortcutsModal';
 import { Sidebar } from './components/layout/Sidebar';
 import { TitleBar } from './components/layout/TitleBar';
 import { ToastContainer } from './components/layout/ToastContainer';
+import { WorkspaceTabBar } from './components/layout/WorkspaceTabBar';
 import { AssetsView } from './components/views/AssetsView';
+import { AssetDetailCard } from './components/views/assets/AssetDetailCard';
 import { BacklogSprintsView } from './components/views/BacklogSprintsView';
 import { BoardsView } from './components/views/BoardsView';
 import { ConnectionsView } from './components/views/ConnectionsView';
@@ -20,6 +23,7 @@ import { getElectronBridge } from './services/dataService';
 import type { NavView } from './shared/types';
 import { normalizeLiveWatch } from './shared/liveWatchConfig';
 import { useAppStore } from './store/useAppStore';
+import { WORKSPACE_TAB_ID } from './utils/workspaceTabs';
 
 const G_NAV_MAP: Record<string, NavView> = {
   m: 'my-work',
@@ -47,12 +51,18 @@ export const App: React.FC = () => {
   const {
     initialized,
     activeView,
+    openTabs,
+    activeTabId,
+    assetObjects,
     workspaceMode,
     preferences,
     initApp,
     syncLiveWorkspace,
     pollLiveUpdates,
     openIssue,
+    openAsset,
+    openAssetTab,
+    closeTab,
   } = useAppStore();
 
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
@@ -100,6 +110,22 @@ export const App: React.FC = () => {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
+        if (store.activeTabId !== WORKSPACE_TAB_ID) {
+          e.preventDefault();
+          store.closeTab(store.activeTabId);
+          return;
+        }
+      }
+
+      if (e.ctrlKey && e.key === 'Tab') {
+        if (store.openTabs.length > 0) {
+          e.preventDefault();
+          store.cycleTab(e.shiftKey ? -1 : 1);
+          return;
+        }
+      }
+
       if (e.key === 'Escape') {
         if (store.commandPaletteOpen) {
           store.setCommandPaletteOpen(false);
@@ -113,8 +139,8 @@ export const App: React.FC = () => {
           store.closeCreateIssueModal();
           return;
         }
-        if (store.selectedIssueKey) {
-          store.openIssue(null);
+        if (store.activeTabId !== WORKSPACE_TAB_ID) {
+          store.activateTab(WORKSPACE_TAB_ID);
           return;
         }
       }
@@ -161,8 +187,8 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const renderView = () => {
-    switch (activeView) {
+  const renderView = (view: NavView) => {
+    switch (view) {
       case 'my-work':
         return <MyWorkView />;
       case 'dashboard':
@@ -188,6 +214,66 @@ export const App: React.FC = () => {
     }
   };
 
+  const renderActiveContent = () => {
+    const activeTab =
+      activeTabId === WORKSPACE_TAB_ID
+        ? null
+        : openTabs.find((t) => t.id === activeTabId) ?? null;
+
+    if (activeTab?.kind === 'issue') {
+      return <IssueDetailDrawer embedded />;
+    }
+
+    if (activeTab?.kind === 'asset') {
+      const asset = assetObjects.find((a) => a.id === activeTab.assetId);
+      if (asset) {
+        return (
+          <AssetDetailCard
+            asset={asset}
+            embeddedInTab
+            onSelectAsset={(id) => openAssetTab(id)}
+            onOpenInCmdb={() => openAsset(asset.id, true)}
+            onCloseTab={() => closeTab(activeTab.id)}
+          />
+        );
+      }
+      return (
+        <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center bg-sidebar/60">
+          <Database className="h-8 w-8 text-amber-400/80" />
+          <div className="text-sm font-semibold text-txt-primary">
+            Asset {activeTab.title} is not currently loaded
+          </div>
+          <p className="max-w-sm text-xs text-txt-muted">
+            Switch to Assets CMDB to search for or reload this configuration item.
+          </p>
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => openAsset(activeTab.assetId ?? null, true)}
+              className="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover"
+            >
+              Open Assets CMDB
+            </button>
+            <button
+              type="button"
+              onClick={() => closeTab(activeTab.id)}
+              className="inline-flex items-center gap-1 rounded-lg border border-subtle bg-elevated px-3 py-1.5 text-xs font-medium text-txt-secondary hover:text-txt-primary"
+            >
+              <X className="h-3.5 w-3.5" />
+              Close Tab
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (activeTab?.kind === 'view' && activeTab.view) {
+      return renderView(activeTab.view);
+    }
+
+    return renderView(activeView);
+  };
+
   if (!initialized) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-canvas text-xs text-txt-muted">
@@ -201,10 +287,12 @@ export const App: React.FC = () => {
       <TitleBar />
       <div className="flex flex-1 overflow-hidden">
         <Sidebar />
-        <main className="flex-1 overflow-hidden bg-canvas">{renderView()}</main>
+        <div className="flex flex-1 flex-col overflow-hidden min-w-0">
+          <WorkspaceTabBar />
+          <main className="flex-1 overflow-hidden bg-canvas">{renderActiveContent()}</main>
+        </div>
       </div>
 
-      <IssueDetailDrawer />
       <CommandPalette />
       <CreateIssueModal />
       <ShortcutsModal />

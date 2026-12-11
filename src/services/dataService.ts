@@ -20,6 +20,7 @@ import type {
   LiveWatchPollRequest,
   LiveWorkspaceSyncResult,
   SavedAssetSearch,
+  ServiceQueue,
   UserRef,
   WorklogEntry,
   WorkspaceMode,
@@ -344,6 +345,26 @@ export const dataService = {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
     return bridge.jira.answerApproval(issueKey, approvalId, decision);
+  },
+
+  async getQueueIssuesLive(
+    serviceDeskId: string,
+    queueId: string,
+    maxResults = 100
+  ): Promise<{ ok: boolean; issues: Issue[]; total: number; isLastPage: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) {
+      return { ok: false, issues: [], total: 0, isLastPage: true, error: 'Not in Electron runtime.' };
+    }
+    return bridge.jira.getQueueIssues(serviceDeskId, queueId, maxResults);
+  },
+
+  async refreshQueuesLive(
+    serviceDeskId?: string
+  ): Promise<{ ok: boolean; queues: ServiceQueue[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, queues: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.refreshQueues(serviceDeskId);
   },
 
   async moveIssuesToSprintLive(

@@ -12,6 +12,7 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Pin,
   RefreshCw,
   Search,
   Ticket,
@@ -39,11 +40,22 @@ import {
 interface Props {
   asset: AssetObject;
   onSelectAsset: (id: string) => void;
+  embeddedInTab?: boolean;
+  onOpenInTab?: () => void;
+  onOpenInCmdb?: () => void;
+  onCloseTab?: () => void;
 }
 
 type CardTab = 'attributes' | 'references' | 'tickets';
 
-export const AssetDetailCard: React.FC<Props> = ({ asset, onSelectAsset }) => {
+export const AssetDetailCard: React.FC<Props> = ({
+  asset,
+  onSelectAsset,
+  embeddedInTab = false,
+  onOpenInTab,
+  onOpenInCmdb,
+  onCloseTab,
+}) => {
   const {
     workspaceMode,
     connection,
@@ -56,6 +68,7 @@ export const AssetDetailCard: React.FC<Props> = ({ asset, onSelectAsset }) => {
     saveAssetAttributeValue,
     updateAssetObject,
     openIssue,
+    openAssetTab,
     openCreateIssueModal,
   } = useAppStore();
 
@@ -178,9 +191,13 @@ export const AssetDetailCard: React.FC<Props> = ({ asset, onSelectAsset }) => {
 
   return (
     <aside
-      className={`shrink-0 border-l border-subtle bg-sidebar/90 flex flex-col overflow-hidden transition-all duration-200 ${
-        wide ? 'w-[580px] max-w-[48vw]' : 'w-[390px]'
-      }`}
+      className={
+        embeddedInTab
+          ? 'flex h-full w-full flex-col overflow-hidden bg-sidebar/90'
+          : `shrink-0 border-l border-subtle bg-sidebar/90 flex flex-col overflow-hidden transition-all duration-200 ${
+              wide ? 'w-[580px] max-w-[48vw]' : 'w-[390px]'
+            }`
+      }
     >
       {/* Card Header */}
       <div className="border-b border-subtle bg-surface/80 p-4 space-y-3 shrink-0">
@@ -230,14 +247,51 @@ export const AssetDetailCard: React.FC<Props> = ({ asset, onSelectAsset }) => {
                 <ExternalLink className="h-3.5 w-3.5" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setWide((w) => !w)}
-              title={wide ? 'Standard card width' : 'Expand asset card'}
-              className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-muted hover:text-txt-primary"
-            >
-              {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            </button>
+            {embeddedInTab ? (
+              <>
+                {onOpenInCmdb && (
+                  <button
+                    type="button"
+                    onClick={onOpenInCmdb}
+                    title="View this object in Assets CMDB"
+                    className="inline-flex items-center gap-1 rounded-md border border-subtle bg-elevated px-2 py-1 text-[11px] font-medium text-txt-secondary hover:border-accent/40 hover:text-txt-primary"
+                  >
+                    <Database className="h-3 w-3 text-amber-400" />
+                    <span>View in CMDB</span>
+                  </button>
+                )}
+                {onCloseTab && (
+                  <button
+                    type="button"
+                    onClick={onCloseTab}
+                    title="Close tab (Ctrl+W)"
+                    className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-muted hover:text-txt-primary"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => (onOpenInTab ? onOpenInTab() : openAssetTab(asset.id))}
+                  title="Open this asset in its own top tab alongside tickets"
+                  className="inline-flex items-center gap-1 rounded-md border border-subtle bg-elevated px-2 py-1 text-[11px] font-medium text-txt-secondary hover:border-accent/40 hover:text-txt-primary"
+                >
+                  <Pin className="h-3 w-3 text-accent" />
+                  <span>Tab</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWide((w) => !w)}
+                  title={wide ? 'Standard card width' : 'Expand asset card'}
+                  className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-muted hover:text-txt-primary"
+                >
+                  {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -428,13 +482,26 @@ export const AssetDetailCard: React.FC<Props> = ({ asset, onSelectAsset }) => {
                 No attributes match your filter.
               </p>
             ) : (
-              <div className="divide-y divide-white/[0.06] rounded-xl border border-subtle bg-surface overflow-hidden">
+              <div
+                className={
+                  embeddedInTab
+                    ? 'grid grid-cols-1 lg:grid-cols-2 gap-2.5'
+                    : 'divide-y divide-white/[0.06] rounded-xl border border-subtle bg-surface overflow-hidden'
+                }
+              >
                 {visibleRows.map((row) => {
                   const isEditing = editingAttrId === row.def.id;
                   const isSaving = savingAttrId === row.def.id;
 
                   return (
-                    <div key={`${row.def.id}-${row.def.name}`} className="px-3 py-2.5">
+                    <div
+                      key={`${row.def.id}-${row.def.name}`}
+                      className={
+                        embeddedInTab
+                          ? 'rounded-xl border border-subtle bg-surface px-3.5 py-2.5'
+                          : 'px-3 py-2.5'
+                      }
+                    >
                       <div className="flex items-center justify-between gap-2 mb-1">
                         <span className="flex items-center gap-1 text-[11px] font-medium text-txt-muted">
                           <span>{row.def.name}</span>

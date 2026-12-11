@@ -496,6 +496,35 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle(
+    'jira:getQueueIssues',
+    async (_event, serviceDeskId: string, queueId: string, maxResults = 100) => {
+      try {
+        const { client } = getLiveClient();
+        const res = await client.getQueueIssues(serviceDeskId, queueId, maxResults);
+        return { ok: true, ...res };
+      } catch (err: any) {
+        return {
+          ok: false,
+          issues: [],
+          total: 0,
+          isLastPage: true,
+          error: err?.message ?? 'Failed to fetch queue requests.',
+        };
+      }
+    }
+  );
+
+  ipcMain.handle('jira:refreshQueues', async (_event, serviceDeskId?: string) => {
+    try {
+      const { client } = getLiveClient();
+      const res = await client.getServiceDeskQueues(serviceDeskId);
+      return { ok: true, queues: res.queues };
+    } catch (err: any) {
+      return { ok: false, queues: [], error: err?.message ?? 'Failed to refresh service queues.' };
+    }
+  });
+
   ipcMain.handle('jira:moveIssuesToSprint', async (_event, sprintId: string, issueKeys: string[]) => {
     try {
       const { client } = getLiveClient();

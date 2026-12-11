@@ -1,15 +1,18 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
   CheckCircle2,
   Database,
   Headphones,
+  Loader2,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
+import type { Issue } from '../../shared/types';
 import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
 import { useAppStore } from '../../store/useAppStore';
 import { formatRelativeTime } from '../../utils/formatters';
@@ -24,8 +27,12 @@ import {
 
 export const ServiceQueuesView: React.FC = () => {
   const {
+    workspaceMode,
     serviceDesks,
     queues,
+    queueIssuesByQueueId,
+    queueIssuesLoading,
+    queuesRefreshing,
     issues,
     assetObjects,
     currentUser,
@@ -35,6 +42,8 @@ export const ServiceQueuesView: React.FC = () => {
     openCreateIssueModal,
     answerApproval,
     toggleWatchQueue,
+    loadLiveQueueIssues,
+    refreshLiveQueues,
   } = useAppStore();
 
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
@@ -46,21 +55,59 @@ export const ServiceQueuesView: React.FC = () => {
   const [selectedQueueId, setSelectedQueueId] = useState(queues[0]?.id ?? '');
   const [search, setSearch] = useState('');
 
-  const deskQueues = queues.filter((q) => !selectedDeskId || q.serviceDeskId === selectedDeskId);
+  useEffect(() => {
+    if (serviceDesks.length === 0) return;
+    if (!selectedDeskId || !serviceDesks.some((d) => d.id === selectedDeskId)) {
+      setSelectedDeskId(serviceDesks[0].id);
+    }
+  }, [serviceDesks, selectedDeskId]);
+
+  const deskQueues = useMemo(
+    () => queues.filter((q) => !selectedDeskId || q.serviceDeskId === selectedDeskId),
+    [queues, selectedDeskId]
+  );
+
+  useEffect(() => {
+    if (deskQueues.length === 0) return;
+    if (!selectedQueueId || !deskQueues.some((q) => q.id === selectedQueueId)) {
+      setSelectedQueueId(deskQueues[0].id);
+    }
+  }, [deskQueues, selectedQueueId]);
+
   const activeQueue = deskQueues.find((q) => q.id === selectedQueueId) ?? deskQueues[0];
+
+  useEffect(() => {
+    if (workspaceMode !== 'live' || !activeQueue) return;
+    void loadLiveQueueIssues(activeQueue.serviceDeskId, activeQueue.id);
+  }, [workspaceMode, activeQueue?.serviceDeskId, activeQueue?.id, loadLiveQueueIssues]);
+
+  const liveQueueEntry = activeQueue ? queueIssuesByQueueId[activeQueue.id] : undefined;
+  const isWaitingInitialLiveQueue =
+    workspaceMode === 'live' &&
+    Boolean(activeQueue) &&
+    !liveQueueEntry &&
+    queueIssuesLoading;
 
   const queueIssues = useMemo(() => {
     if (!activeQueue) {
       return issues.filter((i) => i.serviceDeskId || i.projectKey === 'ITSD');
     }
 
-    let matched = evaluateJql(issues, activeQueue.jql, currentUser.accountId).results;
-    if (activeQueue.id === 'q-approvals') {
-      matched = issues.filter(
-        (i) =>
-          i.status.category !== 'done' &&
-          i.approvals?.some((a) => a.finalDecision === 'pending')
-      );
+    let matched: Issue[];
+    if (workspaceMode === 'live' && liveQueueEntry) {
+      const issueMap = new Map(issues.map((i) => [i.key, i]));
+      matched = liveQueueEntry.issueKeys
+        .map((k) => issueMap.get(k))
+        .filter((i): i is Issue => Boolean(i));
+    } else {
+      matched = evaluateJql(issues, activeQueue.jql, currentUser.accountId).results;
+      if (activeQueue.id === 'q-approvals') {
+        matched = issues.filter(
+          (i) =>
+            i.status.category !== 'done' &&
+            i.approvals?.some((a) => a.finalDecision === 'pending')
+        );
+      }
     }
 
     const q = search.trim().toLowerCase();
@@ -71,7 +118,15 @@ export const ServiceQueuesView: React.FC = () => {
         i.summary.toLowerCase().includes(q) ||
         (i.requestType?.toLowerCase().includes(q) ?? false)
     );
-  }, [activeQueue, issues, currentUser.accountId, search]);
+  }, [workspaceMode, activeQueue, liveQueueEntry, issues, currentUser.accountId, search]);
+
+  const hasSearchFilter = search.trim().length > 0;
+  const authoritativeQueueTotal =
+    workspaceMode === 'live'
+      ? liveQueueEntry?.total ?? activeQueue?.issueCount ?? queueIssues.length
+      : hasSearchFilter
+      ? activeQueue?.issueCount ?? queueIssues.length
+      : queueIssues.length;
 
   const breachedCount = queueIssues.filter((i) =>
     i.slas?.some((s) => s.ongoingCycle?.breached)
@@ -135,7 +190,7 @@ export const ServiceQueuesView: React.FC = () => {
                           : 'bg-elevated text-txt-muted'
                       }`}
                     >
-                      {q.issueCount}
+                      {q.issueCount.toLocaleString()}
                     </span>
                   </button>
 
@@ -212,6 +267,26 @@ export const ServiceQueuesView: React.FC = () => {
 
             <button
               type="button"
+              onClick={() => {
+                void refreshLiveQueues(selectedDeskId || undefined);
+                if (workspaceMode === 'live' && activeQueue) {
+                  void loadLiveQueueIssues(activeQueue.serviceDeskId, activeQueue.id);
+                }
+              }}
+              disabled={queuesRefreshing || queueIssuesLoading}
+              title="Refresh queue counts and requests"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-xs font-medium text-txt-secondary hover:border-strong hover:text-txt-primary disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${
+                  queuesRefreshing || queueIssuesLoading ? 'animate-spin text-accent' : ''
+                }`}
+              />
+              Refresh
+            </button>
+
+            <button
+              type="button"
               onClick={() =>
                 openCreateIssueModal({
                   projectKey: serviceDesks[0]?.projectKey ?? 'ITSD',
@@ -230,9 +305,18 @@ export const ServiceQueuesView: React.FC = () => {
         <div className="flex flex-wrap items-center gap-x-8 gap-y-2 border-b border-subtle bg-canvas/50 px-6 py-3">
           <div className="flex items-center gap-2.5 text-xs">
             <span className="rounded-lg bg-surface p-2 border border-subtle text-txt-primary font-mono font-semibold tabular-nums">
-              {queueIssues.length}
+              {hasSearchFilter
+                ? `${queueIssues.length} / ${authoritativeQueueTotal.toLocaleString()}`
+                : authoritativeQueueTotal.toLocaleString()}
             </span>
-            <span className="text-txt-secondary">Requests in Queue</span>
+            <div className="flex flex-col">
+              <span className="text-txt-secondary">Requests in Queue</span>
+              {!hasSearchFilter && authoritativeQueueTotal > queueIssues.length && (
+                <span className="text-[10px] text-txt-muted font-mono">
+                  Showing {queueIssues.length} of {authoritativeQueueTotal.toLocaleString()}
+                </span>
+              )}
+            </div>
           </div>
           <div className="flex items-center gap-2.5 text-xs">
             <span className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1.5 border border-rose-500/30 text-rose-400 font-mono font-semibold tabular-nums">
@@ -252,7 +336,12 @@ export const ServiceQueuesView: React.FC = () => {
 
         {/* Queue Table */}
         <div className="flex-1 overflow-auto">
-          {queueIssues.length === 0 ? (
+          {isWaitingInitialLiveQueue ? (
+            <div className="flex items-center justify-center gap-2 py-16 text-xs text-txt-muted">
+              <Loader2 className="h-4 w-4 animate-spin text-accent" />
+              Loading requests for &ldquo;{activeQueue?.name}&rdquo; from Jira Cloud...
+            </div>
+          ) : queueIssues.length === 0 ? (
             <div className="py-16 text-center text-xs text-txt-muted">
               No service requests in this queue.
             </div>

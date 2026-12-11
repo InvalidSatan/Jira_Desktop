@@ -60,6 +60,10 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:addWorklog', issueKey, timeSpentSeconds, comment),
     answerApproval: (issueKey, approvalId, decision) =>
       ipcRenderer.invoke('jira:answerApproval', issueKey, approvalId, decision),
+    getQueueIssues: (serviceDeskId, queueId, maxResults) =>
+      ipcRenderer.invoke('jira:getQueueIssues', serviceDeskId, queueId, maxResults),
+    refreshQueues: (serviceDeskId) =>
+      ipcRenderer.invoke('jira:refreshQueues', serviceDeskId),
     moveIssuesToSprint: (sprintId, issueKeys) =>
       ipcRenderer.invoke('jira:moveIssuesToSprint', sprintId, issueKeys),
     listDashboards: () => ipcRenderer.invoke('jira:listDashboards'),

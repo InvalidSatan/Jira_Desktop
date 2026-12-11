@@ -16,6 +16,13 @@ import {
 } from 'lucide-react';
 import type { NavView } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import {
+  computeAssetsSidebarBadge,
+  computeMyWorkOpenCount,
+  computeServiceQueuesBadge,
+  formatCompactCount,
+} from '../../utils/workspaceCounts';
+import { WORKSPACE_TAB_ID, makeViewTabId } from '../../utils/workspaceTabs';
 import { DemoModeChip, UserAvatar } from '../common/Badges';
 
 interface NavItem {
@@ -25,14 +32,20 @@ interface NavItem {
   shortcut?: string;
   badge?: number;
   badgeTone?: 'default' | 'alert';
+  badgeTooltip?: string;
 }
 
 export const Sidebar: React.FC = () => {
   const {
     activeView,
+    activeTabId,
     setActiveView,
     issues,
+    serviceDesks,
+    queues,
+    assetSchemas,
     assetObjects,
+    assetsTotalCount,
     currentUser,
     preferences,
     updatePreferences,
@@ -42,19 +55,19 @@ export const Sidebar: React.FC = () => {
 
   const collapsed = preferences.sidebarCollapsed;
 
-  const myOpenCount = issues.filter(
-    (i) => i.assignee?.accountId === currentUser.accountId && i.status.category !== 'done'
-  ).length;
-
-  const jsmUrgentCount = issues.filter(
-    (i) =>
-      i.projectKey === 'ITSD' &&
-      i.status.category !== 'done' &&
-      (i.approvals?.some((a) => a.finalDecision === 'pending') ||
-        i.slas?.some((s) => s.ongoingCycle?.breached))
-  ).length;
-
-  const degradedAssetCount = assetObjects.filter((a) => a.status === 'Degraded').length;
+  const myOpenCount = computeMyWorkOpenCount(issues, currentUser.accountId);
+  const queuesBadge = computeServiceQueuesBadge({
+    issues,
+    serviceDesks,
+    queues,
+    workspaceMode,
+  });
+  const assetsBadge = computeAssetsSidebarBadge({
+    assetSchemas,
+    assetObjects,
+    assetsTotalCount,
+    workspaceMode,
+  });
 
   const groups: Array<{ title: string; items: NavItem[] }> = [
     {
@@ -66,6 +79,7 @@ export const Sidebar: React.FC = () => {
           icon: <Inbox className="h-4 w-4" />,
           shortcut: 'G M',
           badge: myOpenCount,
+          badgeTooltip: `${myOpenCount.toLocaleString()} open issues assigned to you`,
         },
         {
           id: 'dashboard',
@@ -112,16 +126,18 @@ export const Sidebar: React.FC = () => {
           label: 'Service Queues',
           icon: <Headphones className="h-4 w-4" />,
           shortcut: 'G Q',
-          badge: jsmUrgentCount > 0 ? jsmUrgentCount : undefined,
-          badgeTone: 'alert',
+          badge: queuesBadge.count,
+          badgeTone: queuesBadge.tone,
+          badgeTooltip: queuesBadge.tooltip,
         },
         {
           id: 'assets',
           label: 'Assets CMDB',
           icon: <Database className="h-4 w-4" />,
           shortcut: 'G A',
-          badge: degradedAssetCount > 0 ? degradedAssetCount : assetObjects.length,
-          badgeTone: degradedAssetCount > 0 ? 'alert' : 'default',
+          badge: assetsBadge.count,
+          badgeTone: assetsBadge.tone,
+          badgeTooltip: assetsBadge.tooltip,
         },
       ],
     },
@@ -158,16 +174,25 @@ export const Sidebar: React.FC = () => {
             )}
             <div className="space-y-0.5">
               {group.items.map((item) => {
-                const isActive = activeView === item.id;
+                const isDirectViewTab = activeTabId === makeViewTabId(item.id);
+                const isActive =
+                  (activeTabId === WORKSPACE_TAB_ID && activeView === item.id) ||
+                  isDirectViewTab;
+                const isUnderlyingWorkspace =
+                  activeTabId !== WORKSPACE_TAB_ID &&
+                  !activeTabId.startsWith('view:') &&
+                  activeView === item.id;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => setActiveView(item.id)}
-                    title={collapsed ? item.label : undefined}
+                    title={collapsed ? item.badgeTooltip ?? item.label : item.badgeTooltip}
                     className={`group relative flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors ${
                       isActive
                         ? 'bg-accent-subtle text-txt-primary'
+                        : isUnderlyingWorkspace
+                        ? 'bg-elevated/60 text-txt-primary'
                         : 'text-txt-secondary hover:bg-hover hover:text-txt-primary'
                     }`}
                   >
@@ -185,13 +210,14 @@ export const Sidebar: React.FC = () => {
                       <span className="flex items-center gap-1.5 shrink-0">
                         {item.badge !== undefined && (
                           <span
+                            title={item.badgeTooltip}
                             className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono font-semibold tabular-nums ${
                               item.badgeTone === 'alert'
                                 ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                                 : 'bg-elevated text-txt-secondary border border-subtle'
                             }`}
                           >
-                            {item.badge}
+                            {formatCompactCount(item.badge)}
                           </span>
                         )}
                       </span>

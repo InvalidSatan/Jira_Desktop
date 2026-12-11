@@ -13,8 +13,10 @@ const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
   { keys: ['G', 'T'], label: 'Go to Roadmap Timeline' },
   { keys: ['G', 'Q'], label: 'Go to Service Queues' },
   { keys: ['G', 'A'], label: 'Go to Assets CMDB' },
+  { keys: ['Ctrl', 'Tab'], label: 'Switch to Next Open Tab' },
+  { keys: ['Ctrl', 'W'], label: 'Close Active Ticket / Asset Tab' },
   { keys: ['?'], label: 'Show Keyboard Shortcuts' },
-  { keys: ['Esc'], label: 'Close Drawer / Modal' },
+  { keys: ['Esc'], label: 'Close Modal / Return to Workspace Tab' },
 ];
 
 export const ShortcutsModal: React.FC = () => {

@@ -16,6 +16,7 @@ import {
   LayoutGrid,
   Loader2,
   Network,
+  Pin,
   Play,
   Plus,
   Search,
@@ -39,6 +40,7 @@ import {
 } from '../../utils/assetUtils';
 import { exportToCsv, exportToJson } from '../../utils/formatters';
 import { evaluateAql } from '../../utils/queryEngine';
+import { resolveAuthoritativeAssetScopeTotal } from '../../utils/workspaceCounts';
 import {
   AssetStatusBadge,
   CriticalityBadge,
@@ -95,6 +97,7 @@ export const AssetsView: React.FC = () => {
     activeAssetSchemaId,
     workspaceMode,
     openAsset,
+    openAssetTab,
     setActiveAssetSchemaId,
     updateAssetObject,
     loadLiveAssetsScope,
@@ -371,20 +374,19 @@ export const AssetsView: React.FC = () => {
   };
 
   const selectedTypeObj = schemaTypes.find((t) => t.id === selectedTypeId);
-  const authoritativeTotal =
-    workspaceMode === 'live'
-      ? assetsQueryLabel
-        ? assetsTotalCount
-        : selectedTypeObj
-        ? selectedTypeObj.objectCount
-        : currentSchema?.objectCount ?? assetsTotalCount
-      : displayedObjects.length;
-
   const isSearchActive = Boolean(
     assetsQueryLabel ||
       (searchMode === 'serial' && appliedSerial.trim()) ||
       (searchMode === 'aql' && appliedAql.trim())
   );
+  const authoritativeTotal = resolveAuthoritativeAssetScopeTotal({
+    workspaceMode,
+    isSearchActive,
+    assetsTotalCount,
+    displayedCount: displayedObjects.length,
+    selectedTypeObjectCount: selectedTypeObj?.objectCount,
+    currentSchemaObjectCount: currentSchema?.objectCount,
+  });
 
   const currentQueryDraft = searchMode === 'serial' ? serialInput.trim() : aqlInput.trim();
 
@@ -413,7 +415,7 @@ export const AssetsView: React.FC = () => {
           >
             {assetSchemas.map((sc) => (
               <option key={sc.id} value={sc.id}>
-                {sc.name} ({sc.key}) · {sc.objectCount}
+                {sc.name} ({sc.key}) · {sc.objectCount.toLocaleString()}
               </option>
             ))}
           </select>
@@ -435,8 +437,13 @@ export const AssetsView: React.FC = () => {
             </span>
             <span className="font-mono text-[10px] text-txt-muted tabular-nums">
               {workspaceMode === 'live'
-                ? currentSchema?.objectCount ?? assetObjects.length
-                : assetObjects.filter((o) => !currentSchema || o.schemaId === currentSchema.id).length}
+                ? Math.max(
+                    currentSchema?.objectCount ?? assetsTotalCount,
+                    !selectedTypeId && !isSearchActive ? displayedObjects.length : 0
+                  ).toLocaleString()
+                : assetObjects
+                    .filter((o) => !currentSchema || o.schemaId === currentSchema.id)
+                    .length.toLocaleString()}
             </span>
           </button>
 
@@ -464,7 +471,7 @@ export const AssetsView: React.FC = () => {
                   <span className="truncate">{ot.name}</span>
                 </span>
                 <span className="font-mono text-[10px] text-txt-muted tabular-nums">
-                  {displayCount}
+                  {displayCount.toLocaleString()}
                 </span>
               </button>
             );
@@ -545,22 +552,36 @@ export const AssetsView: React.FC = () => {
           </div>
           <div className="flex justify-between text-txt-secondary">
             <span>Operational</span>
-            <span className="font-mono text-emerald-400">
-              {assetObjects.filter((o) => o.status === 'Operational').length}
+            <span className="font-mono text-emerald-400 tabular-nums">
+              {assetObjects.filter((o) => o.status === 'Operational').length.toLocaleString()}
             </span>
           </div>
           <div className="flex justify-between text-txt-secondary">
             <span>Degraded</span>
-            <span className="font-mono text-rose-400">
-              {assetObjects.filter((o) => o.status === 'Degraded').length}
+            <span className="font-mono text-rose-400 tabular-nums">
+              {assetObjects.filter((o) => o.status === 'Degraded').length.toLocaleString()}
             </span>
           </div>
           <div className="flex justify-between text-txt-secondary">
             <span>Maintenance</span>
-            <span className="font-mono text-amber-400">
-              {assetObjects.filter((o) => o.status === 'Maintenance').length}
+            <span className="font-mono text-amber-400 tabular-nums">
+              {assetObjects.filter((o) => o.status === 'Maintenance').length.toLocaleString()}
             </span>
           </div>
+          <div className="flex justify-between text-txt-secondary">
+            <span>Retired</span>
+            <span className="font-mono text-txt-muted tabular-nums">
+              {assetObjects.filter((o) => o.status === 'Retired').length.toLocaleString()}
+            </span>
+          </div>
+          {workspaceMode === 'live' && (
+            <div className="pt-1 mt-1 border-t border-subtle/60 flex justify-between text-[10px] text-txt-muted">
+              <span>Loaded page</span>
+              <span className="font-mono tabular-nums">
+                {assetObjects.length.toLocaleString()} of {authoritativeTotal.toLocaleString()}
+              </span>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -961,8 +982,8 @@ export const AssetsView: React.FC = () => {
             <div className="flex items-center gap-2">
               <span className="font-mono text-[11px] text-txt-muted tabular-nums">
                 {workspaceMode === 'live'
-                  ? `Showing ${displayedObjects.length} of ${authoritativeTotal} objects`
-                  : `${displayedObjects.length} objects`}
+                  ? `Showing ${displayedObjects.length.toLocaleString()} of ${authoritativeTotal.toLocaleString()} objects`
+                  : `${displayedObjects.length.toLocaleString()} objects`}
               </span>
               {workspaceMode === 'live' && !assetsIsLast && !isSearchActive && (
                 <button
@@ -1026,7 +1047,9 @@ export const AssetsView: React.FC = () => {
                         <tr
                           key={obj.id}
                           onClick={() => handleSelectAsset(obj.id)}
-                          className={`cursor-pointer transition-colors ${
+                          onDoubleClick={() => openAssetTab(obj.id)}
+                          title="Click to inspect · Double-click to open in top tab"
+                          className={`group cursor-pointer transition-colors ${
                             isSel ? 'bg-accent-subtle/60' : 'hover:bg-hover/60'
                           }`}
                         >
@@ -1062,7 +1085,21 @@ export const AssetsView: React.FC = () => {
                             );
                           })}
                           <td className="px-4 density-row text-right font-mono text-txt-muted">
-                            {obj.connectedIssueKeys.length}
+                            <span className="inline-flex items-center justify-end gap-2">
+                              <span>{obj.connectedIssueKeys.length}</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openAssetTab(obj.id);
+                                }}
+                                title="Open in top tab"
+                                aria-label={`Open ${obj.objectKey} in top tab`}
+                                className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-elevated hover:text-accent transition-opacity"
+                              >
+                                <Pin className="h-3 w-3" />
+                              </button>
+                            </span>
                           </td>
                         </tr>
                       );
@@ -1082,6 +1119,8 @@ export const AssetsView: React.FC = () => {
                   <div
                     key={obj.id}
                     onClick={() => handleSelectAsset(obj.id)}
+                    onDoubleClick={() => openAssetTab(obj.id)}
+                    title="Click to inspect · Double-click to open in top tab"
                     className={`cursor-pointer rounded-xl border p-3.5 text-left transition-all ${
                       isSel
                         ? 'border-accent bg-accent-subtle/40'
@@ -1136,7 +1175,11 @@ export const AssetsView: React.FC = () => {
 
       {/* Right Pane: Expandable Inline-Editable Asset Detail Card */}
       {selectedAsset && (
-        <AssetDetailCard asset={selectedAsset} onSelectAsset={handleSelectAsset} />
+        <AssetDetailCard
+          asset={selectedAsset}
+          onSelectAsset={handleSelectAsset}
+          onOpenInTab={() => openAssetTab(selectedAsset.id)}
+        />
       )}
 
       <AssetObjectModal

@@ -369,7 +369,16 @@ const DynamicIssueFieldRow: React.FC<DynamicIssueFieldRowProps> = ({
   );
 };
 
-export const IssueDetailDrawer: React.FC = () => {
+interface IssueDetailDrawerProps {
+  embedded?: boolean;
+}
+
+// Preserves unsaved comment drafts and internal/public toggle across tab switches.
+const commentDraftCache = new Map<string, { text: string; isInternal: boolean }>();
+
+export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
+  embedded = false,
+}) => {
   const {
     selectedIssueKey,
     issueDetailLoading,
@@ -399,7 +408,7 @@ export const IssueDetailDrawer: React.FC = () => {
     answerApproval,
     linkAssetToIssue,
     unlinkAssetFromIssue,
-    openAsset,
+    openAssetTab,
     startTimer,
     pauseTimer,
     resumeTimer,
@@ -445,7 +454,9 @@ export const IssueDetailDrawer: React.FC = () => {
         issue.requestType ||
         projects.find((p) => p.key === issue.projectKey)?.projectTypeKey === 'service_desk'
     );
-    setIsInternalNote(defaultInternal);
+    const cachedDraft = commentDraftCache.get(issue.key);
+    setCommentDraft(cachedDraft?.text ?? '');
+    setIsInternalNote(cachedDraft ? cachedDraft.isInternal : defaultInternal);
     setShowEmptyFields(false);
     setAssetPickerOpen(false);
     setLiveTransitions([]);
@@ -476,74 +487,90 @@ export const IssueDetailDrawer: React.FC = () => {
   if (!issue) {
     if (!selectedIssueKey) return null;
     if (issueDetailLoading) {
+      const loadingPanel = (
+        <div
+          className={
+            embedded
+              ? 'flex h-full w-full flex-col bg-sidebar overflow-hidden'
+              : 'flex h-full w-[540px] max-w-[94vw] flex-col border-l border-strong bg-sidebar shadow-2xl'
+          }
+          onClick={embedded ? undefined : (e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between border-b border-subtle bg-surface px-5 py-3">
+            <span className="font-mono text-xs font-semibold text-accent">{selectedIssueKey}</span>
+            <button
+              type="button"
+              onClick={() => openIssue(null)}
+              title={embedded ? 'Close tab (Ctrl+W)' : 'Close (Esc)'}
+              className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+            <Loader2 className="h-6 w-6 animate-spin text-accent" />
+            <div className="text-sm font-medium text-txt-primary">
+              Loading {selectedIssueKey} from Jira Cloud...
+            </div>
+            <div className="text-xs text-txt-muted">Fetching full Epic & issue details</div>
+          </div>
+        </div>
+      );
+      if (embedded) return loadingPanel;
       return (
         <div
           className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[2px]"
           onClick={() => openIssue(null)}
         >
-          <div
-            className="flex h-full w-[540px] max-w-[94vw] flex-col border-l border-strong bg-sidebar shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-subtle bg-surface px-5 py-3">
-              <span className="font-mono text-xs font-semibold text-accent">{selectedIssueKey}</span>
-              <button
-                type="button"
-                onClick={() => openIssue(null)}
-                title="Close (Esc)"
-                className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-              <Loader2 className="h-6 w-6 animate-spin text-accent" />
-              <div className="text-sm font-medium text-txt-primary">
-                Loading {selectedIssueKey} from Jira Cloud...
-              </div>
-              <div className="text-xs text-txt-muted">Fetching full Epic & issue details</div>
-            </div>
-          </div>
+          {loadingPanel}
         </div>
       );
     }
 
     if (issueDetailError) {
+      const errorPanel = (
+        <div
+          className={
+            embedded
+              ? 'flex h-full w-full flex-col bg-sidebar overflow-hidden'
+              : 'flex h-full w-[540px] max-w-[94vw] flex-col border-l border-strong bg-sidebar shadow-2xl'
+          }
+          onClick={embedded ? undefined : (e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between border-b border-subtle bg-surface px-5 py-3">
+            <span className="font-mono text-xs font-semibold text-accent">{selectedIssueKey}</span>
+            <button
+              type="button"
+              onClick={() => openIssue(null)}
+              title={embedded ? 'Close tab (Ctrl+W)' : 'Close (Esc)'}
+              className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+            <AlertCircle className="h-6 w-6 text-rose-400" />
+            <div className="text-sm font-semibold text-txt-primary">
+              Unable to load {selectedIssueKey}
+            </div>
+            <p className="max-w-sm text-xs text-txt-muted">{issueDetailError}</p>
+            <button
+              type="button"
+              onClick={() => openIssue(null)}
+              className="mt-2 rounded-lg border border-subtle bg-elevated px-3 py-1.5 text-xs font-medium text-txt-primary hover:bg-hover"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      );
+      if (embedded) return errorPanel;
       return (
         <div
           className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[2px]"
           onClick={() => openIssue(null)}
         >
-          <div
-            className="flex h-full w-[540px] max-w-[94vw] flex-col border-l border-strong bg-sidebar shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-subtle bg-surface px-5 py-3">
-              <span className="font-mono text-xs font-semibold text-accent">{selectedIssueKey}</span>
-              <button
-                type="button"
-                onClick={() => openIssue(null)}
-                title="Close (Esc)"
-                className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-              <AlertCircle className="h-6 w-6 text-rose-400" />
-              <div className="text-sm font-semibold text-txt-primary">
-                Unable to load {selectedIssueKey}
-              </div>
-              <p className="max-w-sm text-xs text-txt-muted">{issueDetailError}</p>
-              <button
-                type="button"
-                onClick={() => openIssue(null)}
-                className="mt-2 rounded-lg border border-subtle bg-elevated px-3 py-1.5 text-xs font-medium text-txt-primary hover:bg-hover"
-              >
-                Close
-              </button>
-            </div>
-          </div>
+          {errorPanel}
         </div>
       );
     }
@@ -587,6 +614,7 @@ export const IssueDetailDrawer: React.FC = () => {
     if (!commentDraft.trim()) return;
     const text = commentDraft;
     setCommentDraft('');
+    commentDraftCache.delete(issue.key);
     const internalArg = isJsmIssue ? isInternalNote : isInternalNote ? true : undefined;
     await addComment(issue.key, text, internalArg);
   };
@@ -617,14 +645,17 @@ export const IssueDetailDrawer: React.FC = () => {
     setNewLabel('');
   };
 
-  return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[2px]" onClick={() => openIssue(null)}>
-      <div
-        className={`flex h-full flex-col border-l border-strong bg-sidebar shadow-2xl animate-slide-in-right transition-all duration-200 ${
-          wide ? 'w-[1060px] max-w-[96vw]' : 'w-[820px] max-w-[94vw]'
-        }`}
-        onClick={(e) => e.stopPropagation()}
-      >
+  const panel = (
+    <div
+      className={
+        embedded
+          ? 'flex h-full w-full flex-col bg-sidebar overflow-hidden'
+          : `flex h-full flex-col border-l border-strong bg-sidebar shadow-2xl animate-slide-in-right transition-all duration-200 ${
+              wide ? 'w-[1060px] max-w-[96vw]' : 'w-[820px] max-w-[94vw]'
+            }`
+      }
+      onClick={embedded ? undefined : (e) => e.stopPropagation()}
+    >
         {/* Top Drawer Toolbar */}
         <div className="flex items-center justify-between border-b border-subtle bg-surface px-5 py-3">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -736,19 +767,21 @@ export const IssueDetailDrawer: React.FC = () => {
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setWide((w) => !w)}
-              title={wide ? 'Standard width' : 'Expand drawer'}
-              className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
-            >
-              {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            </button>
+            {!embedded && (
+              <button
+                type="button"
+                onClick={() => setWide((w) => !w)}
+                title={wide ? 'Standard width' : 'Expand drawer'}
+                className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
+              >
+                {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              </button>
+            )}
 
             <button
               type="button"
               onClick={() => openIssue(null)}
-              title="Close (Esc)"
+              title={embedded ? 'Close tab (Ctrl+W)' : 'Close (Esc)'}
               className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
             >
               <X className="h-3.5 w-3.5" />
@@ -967,7 +1000,7 @@ export const IssueDetailDrawer: React.FC = () => {
               {linkedAssets.length === 0 ? (
                 <p className="text-xs text-txt-muted">No CMDB configuration items linked to this issue.</p>
               ) : (
-                <div className={`grid gap-2 ${wide ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
+                <div className={`grid gap-2 ${embedded || wide ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
                   {linkedAssets.map((asset) => (
                     <div
                       key={asset.id}
@@ -975,10 +1008,8 @@ export const IssueDetailDrawer: React.FC = () => {
                     >
                       <button
                         type="button"
-                        onClick={() => {
-                          openAsset(asset.id, true);
-                          openIssue(null);
-                        }}
+                        onClick={() => openAssetTab(asset.id)}
+                        title="Open asset in a tab alongside this ticket"
                         className="min-w-0 flex-1 text-left"
                       >
                         <div className="flex items-center gap-2">
@@ -1270,7 +1301,13 @@ export const IssueDetailDrawer: React.FC = () => {
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => setIsInternalNote(true)}
+                          onClick={() => {
+                            setIsInternalNote(true);
+                            commentDraftCache.set(issue.key, {
+                              text: commentDraft,
+                              isInternal: true,
+                            });
+                          }}
                           className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium border transition-colors ${
                             isInternalNote
                               ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
@@ -1282,7 +1319,13 @@ export const IssueDetailDrawer: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => setIsInternalNote(false)}
+                          onClick={() => {
+                            setIsInternalNote(false);
+                            commentDraftCache.set(issue.key, {
+                              text: commentDraft,
+                              isInternal: false,
+                            });
+                          }}
                           className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium border transition-colors ${
                             !isInternalNote
                               ? 'border-accent/45 bg-accent-subtle text-accent'
@@ -1304,7 +1347,14 @@ export const IssueDetailDrawer: React.FC = () => {
                     <textarea
                       rows={3}
                       value={commentDraft}
-                      onChange={(e) => setCommentDraft(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setCommentDraft(val);
+                        commentDraftCache.set(issue.key, {
+                          text: val,
+                          isInternal: isInternalNote,
+                        });
+                      }}
                       placeholder={
                         isInternalNote
                           ? 'Add an internal note (visible to team only, hidden from customer)...'
@@ -1813,6 +1863,15 @@ export const IssueDetailDrawer: React.FC = () => {
           </aside>
         </div>
       </div>
+  );
+
+  if (embedded) return panel;
+  return (
+    <div
+      className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[2px]"
+      onClick={() => openIssue(null)}
+    >
+      {panel}
     </div>
   );
 };
