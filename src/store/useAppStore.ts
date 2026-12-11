@@ -34,6 +34,7 @@ import type {
   IssueStatus,
   JiraConnectionConfig,
   JiraDashboardSummary,
+  LiveWatchSettings,
   NavView,
   PriorityName,
   Project,
@@ -48,6 +49,12 @@ import type {
   WorkspaceMode,
 } from '../shared/types';
 import { formatDuration } from '../utils/formatters';
+import {
+  DEFAULT_LIVE_WATCH,
+  detectLiveWatchAlerts,
+  normalizeLiveWatch,
+  type LiveWatchAlert,
+} from '../utils/liveWatch';
 
 export interface CreateIssueDefaults {
   projectKey?: string;
@@ -63,6 +70,8 @@ interface AppState {
   connection: JiraConnectionConfig | null;
   dpapiAvailable: boolean;
   isSyncing: boolean;
+  isPollingUpdates: boolean;
+  liveWatchLastCheckedAt: string | null;
   lastSyncedAt: string | null;
   lastSyncError: string | null;
   lastSyncWarnings: string[];
@@ -120,6 +129,11 @@ interface AppState {
   dismissToast: (id: string) => void;
 
   updatePreferences: (patch: Partial<AppPreferences>) => void;
+  updateLiveWatch: (patch: Partial<LiveWatchSettings>) => void;
+  dispatchLiveWatchAlerts: (alerts: LiveWatchAlert[]) => void;
+  pollLiveUpdates: () => Promise<void>;
+  triggerTestNotification: () => void;
+  simulateIncomingTicket: () => Issue;
 
   // Issue actions
   transitionIssueStatus: (issueKey: string, nextStatus: IssueStatus, liveTransitionId?: string) => Promise<void>;
@@ -219,6 +233,7 @@ const DEFAULT_PREFS: AppPreferences = {
   density: 'comfortable',
   autoRefreshMinutes: 5,
   sidebarCollapsed: false,
+  liveWatch: { ...DEFAULT_LIVE_WATCH },
 };
 
 function applyDomPreferences(prefs: AppPreferences): void {
@@ -330,6 +345,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   connection: null,
   dpapiAvailable: false,
   isSyncing: false,
+  isPollingUpdates: false,
+  liveWatchLastCheckedAt: null,
   lastSyncedAt: null,
   lastSyncError: null,
   lastSyncWarnings: [],
@@ -380,7 +397,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set({
       initialized: true,
-      preferences: cfg.preferences,
+      preferences: {
+        ...DEFAULT_PREFS,
+        ...cfg.preferences,
+        liveWatch: normalizeLiveWatch(cfg.preferences?.liveWatch),
+      },
       connection: cfg.connection,
       dpapiAvailable: cfg.dpapiAvailable,
       workspaceMode: cfg.workspaceMode,
@@ -469,18 +490,244 @@ export const useAppStore = create<AppState>((set, get) => ({
   pushToast: (toast) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     set((s) => ({ toasts: [...s.toasts, { ...toast, id }] }));
+    const ttl = toast.durationMs ?? (toast.issueKey ? 8500 : 4200);
     setTimeout(() => {
       get().dismissToast(id);
-    }, 4200);
+    }, ttl);
   },
 
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
   updatePreferences: (patch) => {
-    const next = { ...get().preferences, ...patch };
+    const prev = get().preferences;
+    const next: AppPreferences = {
+      ...prev,
+      ...patch,
+      liveWatch: normalizeLiveWatch(patch.liveWatch ?? prev.liveWatch),
+    };
     applyDomPreferences(next);
     set({ preferences: next });
     void dataService.savePreferences(next);
+  },
+
+  updateLiveWatch: (patch) => {
+    const current = normalizeLiveWatch(get().preferences.liveWatch);
+    get().updatePreferences({
+      liveWatch: normalizeLiveWatch({ ...current, ...patch }),
+    });
+  },
+
+  dispatchLiveWatchAlerts: (alerts) => {
+    if (alerts.length === 0) return;
+    const lw = normalizeLiveWatch(get().preferences.liveWatch);
+    if (lw.muted) return;
+
+    if (lw.inAppToasts) {
+      alerts.slice(0, 3).forEach((alert) => {
+        get().pushToast({
+          type:
+            alert.kind === 'mention' || alert.priority === 'Highest'
+              ? 'warning'
+              : 'info',
+          title: alert.title,
+          description: alert.description,
+          issueKey: alert.issueKey,
+          badge: alert.badge,
+          actionLabel: 'Open',
+          durationMs: 9000,
+        });
+      });
+
+      if (alerts.length > 3) {
+        get().pushToast({
+          type: 'info',
+          title: `+${alerts.length - 3} more Jira updates arrived`,
+          description: 'Open My Work → Notifications & Comments to review all updates.',
+          durationMs: 7000,
+        });
+      }
+    }
+
+    if (lw.desktopNotifications) {
+      alerts.slice(0, 3).forEach((alert) => {
+        void dataService.showDesktopNotification({
+          title: alert.title,
+          body: alert.description,
+          issueKey: alert.issueKey,
+        });
+      });
+    }
+  },
+
+  pollLiveUpdates: async () => {
+    const state = get();
+    const lw = normalizeLiveWatch(state.preferences.liveWatch);
+    if (
+      state.workspaceMode !== 'live' ||
+      !lw.enabled ||
+      state.isSyncing ||
+      state.isPollingUpdates
+    ) {
+      return;
+    }
+
+    const sinceIso =
+      state.liveWatchLastCheckedAt ||
+      state.lastSyncedAt ||
+      new Date(Date.now() - lw.intervalSeconds * 1000).toISOString();
+
+    set({ isPollingUpdates: true });
+    const res = await dataService.pollUpdatesLive(sinceIso, lw.watchedProjectKeys);
+    if (!res.ok) {
+      set({ isPollingUpdates: false });
+      return;
+    }
+
+    const currentState = get();
+    const alerts = detectLiveWatchAlerts(
+      currentState.issues,
+      res.issues,
+      currentState.currentUser,
+      lw
+    );
+
+    if (res.issues.length > 0) {
+      set((s) => {
+        const mergedIssues = mergeIssuesByKey(s.issues, res.issues);
+        return {
+          issues: mergedIssues,
+          queues: recomputeQueueCounts(s.queues, mergedIssues),
+          liveWatchLastCheckedAt: res.checkedAt,
+          isPollingUpdates: false,
+        };
+      });
+    } else {
+      set({
+        liveWatchLastCheckedAt: res.checkedAt,
+        isPollingUpdates: false,
+      });
+    }
+
+    if (alerts.length > 0) {
+      get().dispatchLiveWatchAlerts(alerts);
+    }
+  },
+
+  triggerTestNotification: () => {
+    const s = get();
+    const sample =
+      s.issues.find((i) => i.status.category !== 'done' && i.priority === 'Highest') ??
+      s.issues[0];
+    const issueKey = sample?.key ?? 'PLAT-103';
+    const title = `Live Watch Active · ${issueKey}`;
+    const body =
+      sample?.summary ??
+      'Desktop notifications & clickable issue alerts are enabled.';
+
+    get().pushToast({
+      type: 'info',
+      title,
+      description: body,
+      issueKey,
+      badge: 'Test Alert',
+      actionLabel: 'Open',
+      durationMs: 9000,
+    });
+
+    if (normalizeLiveWatch(s.preferences.liveWatch).desktopNotifications) {
+      void dataService.showDesktopNotification({
+        title,
+        body,
+        issueKey,
+      });
+    }
+  },
+
+  simulateIncomingTicket: () => {
+    const s = get();
+    const lw = normalizeLiveWatch(s.preferences.liveWatch);
+    const preferredProject =
+      (lw.watchedProjectKeys.length > 0
+        ? s.projects.find((p) => lw.watchedProjectKeys.includes(p.key))
+        : s.projects.find((p) => p.projectTypeKey === 'service_desk')) ??
+      s.projects[0];
+    const projectKey = preferredProject?.key ?? 'ITSD';
+    const existingNums = s.issues
+      .filter((i) => i.projectKey === projectKey)
+      .map((i) => Number(i.key.split('-')[1] ?? 0))
+      .filter((n) => !Number.isNaN(n));
+    const nextNum = (existingNums.length > 0 ? Math.max(...existingNums) : 300) + 1;
+    const key = `${projectKey}-${nextNum}`;
+    const reporter =
+      s.users.find((u) => u.accountId !== s.currentUser.accountId) ??
+      ({
+        accountId: 'usr-incoming',
+        displayName: 'Marcus Chen',
+        avatarColor: '#10B981',
+      } satisfies UserRef);
+    const nowIso = new Date().toISOString();
+
+    const newIssue: Issue = {
+      id: `iss-sim-${Date.now()}`,
+      key,
+      projectKey,
+      summary: `Incoming live ticket: elevated checkout gateway 502 rate on edge-us-east`,
+      descriptionText:
+        'Simulated real-time ticket arrival triggered from Live Watch to preview in-app notification cards & native desktop alerts.',
+      descriptionAdf: textToAdf(
+        'Simulated real-time ticket arrival triggered from Live Watch to preview in-app notification cards & native desktop alerts.'
+      ),
+      status:
+        preferredProject?.projectTypeKey === 'service_desk'
+          ? STATUS_CATALOG.waitingSupport
+          : STATUS_CATALOG.todo,
+      priority: 'High',
+      issueType: preferredProject?.projectTypeKey === 'service_desk' ? 'Incident' : 'Bug',
+      reporter,
+      labels: ['live-watch', 'triage'],
+      created: nowIso,
+      updated: nowIso,
+      linkedAssetIds: [],
+      comments: [],
+      worklogs: [],
+      subtasks: [],
+      issueLinks: [],
+      history: [],
+      serviceDeskId:
+        preferredProject?.projectTypeKey === 'service_desk' ? 'sd-1' : undefined,
+      queueIds:
+        preferredProject?.projectTypeKey === 'service_desk'
+          ? ['q-all', 'q-unassigned', 'q-incidents']
+          : undefined,
+      requestType:
+        preferredProject?.projectTypeKey === 'service_desk'
+          ? 'Report a System Problem'
+          : undefined,
+    };
+
+    const alerts = detectLiveWatchAlerts(s.issues, [newIssue], s.currentUser, lw);
+    const updatedIssues = [newIssue, ...s.issues];
+    set({
+      issues: updatedIssues,
+      queues: recomputeQueueCounts(s.queues, updatedIssues),
+      liveWatchLastCheckedAt: nowIso,
+    });
+    persistIfDemo(get());
+
+    if (alerts.length > 0) {
+      get().dispatchLiveWatchAlerts(alerts);
+    } else {
+      get().pushToast({
+        type: 'info',
+        title: `New ticket · ${newIssue.key}`,
+        description: newIssue.summary,
+        issueKey: newIssue.key,
+        badge: 'New Ticket',
+        actionLabel: 'Open',
+        durationMs: 9000,
+      });
+    }
+    return newIssue;
   },
 
   transitionIssueStatus: async (issueKey, nextStatus, liveTransitionId) => {
@@ -1766,6 +2013,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({
       isSyncing: false,
       lastSyncedAt: nowIso,
+      liveWatchLastCheckedAt: nowIso,
       lastSyncError: null,
       lastSyncWarnings: res.warnings ?? [],
       currentUser: res.user ?? s.currentUser,

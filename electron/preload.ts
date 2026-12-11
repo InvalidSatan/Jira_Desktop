@@ -19,6 +19,14 @@ const bridge: JiraDesktopBridge = {
   app: {
     openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
     getVersion: () => ipcRenderer.invoke('app:getVersion'),
+    showNotification: (payload) => ipcRenderer.invoke('app:showNotification', payload),
+    onNotificationClick: (cb) => {
+      const listener = (_event: unknown, issueKey: string) => cb(issueKey);
+      ipcRenderer.on('app:notification-clicked', listener);
+      return () => {
+        ipcRenderer.removeListener('app:notification-clicked', listener);
+      };
+    },
   },
   config: {
     get: () => ipcRenderer.invoke('config:get'),
@@ -34,6 +42,8 @@ const bridge: JiraDesktopBridge = {
   jira: {
     testConnection: (input) => ipcRenderer.invoke('jira:testConnection', input),
     syncWorkspace: () => ipcRenderer.invoke('jira:syncWorkspace'),
+    pollUpdates: (sinceIso, watchedProjectKeys) =>
+      ipcRenderer.invoke('jira:pollUpdates', sinceIso, watchedProjectKeys),
     searchIssues: (jql, maxResults) => ipcRenderer.invoke('jira:searchIssues', jql, maxResults),
     getTransitions: (issueKey) => ipcRenderer.invoke('jira:getTransitions', issueKey),
     transitionIssue: (issueKey, transitionId) =>

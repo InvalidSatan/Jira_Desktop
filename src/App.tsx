@@ -16,7 +16,9 @@ import { MyWorkView } from './components/views/MyWorkView';
 import { ServiceQueuesView } from './components/views/ServiceQueuesView';
 import { SettingsView } from './components/views/SettingsView';
 import { TimelineView } from './components/views/TimelineView';
+import { getElectronBridge } from './services/dataService';
 import type { NavView } from './shared/types';
+import { normalizeLiveWatch } from './shared/liveWatchConfig';
 import { useAppStore } from './store/useAppStore';
 
 const G_NAV_MAP: Record<string, NavView> = {
@@ -49,7 +51,11 @@ export const App: React.FC = () => {
     preferences,
     initApp,
     syncLiveWorkspace,
+    pollLiveUpdates,
+    openIssue,
   } = useAppStore();
+
+  const liveWatch = normalizeLiveWatch(preferences.liveWatch);
 
   const gChordTimerRef = useRef<number | null>(null);
   const gChordActiveRef = useRef(false);
@@ -66,6 +72,23 @@ export const App: React.FC = () => {
     }, ms);
     return () => window.clearInterval(id);
   }, [workspaceMode, preferences.autoRefreshMinutes, syncLiveWorkspace]);
+
+  useEffect(() => {
+    if (workspaceMode !== 'live' || !liveWatch.enabled) return;
+    const ms = liveWatch.intervalSeconds * 1000;
+    const id = window.setInterval(() => {
+      void pollLiveUpdates();
+    }, ms);
+    return () => window.clearInterval(id);
+  }, [workspaceMode, liveWatch.enabled, liveWatch.intervalSeconds, pollLiveUpdates]);
+
+  useEffect(() => {
+    const bridge = getElectronBridge();
+    if (!bridge) return;
+    return bridge.app.onNotificationClick((issueKey) => {
+      openIssue(issueKey);
+    });
+  }, [openIssue]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

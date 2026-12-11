@@ -390,12 +390,31 @@ export type ThemeMode = 'dark' | 'light';
 export type AccentPalette = 'cobalt' | 'indigo' | 'emerald' | 'amber' | 'rose';
 export type DensityMode = 'compact' | 'comfortable' | 'spacious';
 
+export interface LiveWatchSettings {
+  enabled: boolean;
+  intervalSeconds: number;
+  desktopNotifications: boolean;
+  inAppToasts: boolean;
+  muted: boolean;
+  watchedProjectKeys: string[];
+  notifyNewTickets: boolean;
+  notifyAssignedToMe: boolean;
+  notifyCommentsAndMentions: boolean;
+}
+
+export interface DesktopNotificationPayload {
+  title: string;
+  body: string;
+  issueKey?: string;
+}
+
 export interface AppPreferences {
   theme: ThemeMode;
   accent: AccentPalette;
   density: DensityMode;
   autoRefreshMinutes: number;
   sidebarCollapsed: boolean;
+  liveWatch?: LiveWatchSettings;
 }
 
 export interface JiraConnectionConfig {
@@ -477,6 +496,10 @@ export interface ToastMessage {
   type: 'success' | 'error' | 'info' | 'warning';
   title: string;
   description?: string;
+  issueKey?: string;
+  badge?: string;
+  actionLabel?: string;
+  durationMs?: number;
 }
 
 export interface AppConfigSnapshot {
@@ -500,6 +523,8 @@ export interface JiraDesktopBridge {
   app: {
     openExternal: (url: string) => Promise<void>;
     getVersion: () => Promise<string>;
+    showNotification: (payload: DesktopNotificationPayload) => Promise<boolean>;
+    onNotificationClick: (cb: (issueKey: string) => void) => () => void;
   };
   config: {
     get: () => Promise<AppConfigSnapshot>;
@@ -525,6 +550,10 @@ export interface JiraDesktopBridge {
       assetsWorkspaceId?: string;
     }) => Promise<ConnectionTestResult>;
     syncWorkspace: () => Promise<LiveWorkspaceSyncResult>;
+    pollUpdates: (
+      sinceIso: string,
+      watchedProjectKeys?: string[]
+    ) => Promise<{ ok: boolean; issues: Issue[]; checkedAt: string; error?: string }>;
     searchIssues: (jql: string, maxResults?: number) => Promise<{ ok: boolean; issues: Issue[]; error?: string }>;
     getTransitions: (issueKey: string) => Promise<{ ok: boolean; transitions: IssueTransitionOption[]; error?: string }>;
     transitionIssue: (issueKey: string, transitionId: string) => Promise<{ ok: boolean; error?: string }>;

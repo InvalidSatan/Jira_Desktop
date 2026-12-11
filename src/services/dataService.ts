@@ -1,4 +1,5 @@
 import { createDemoDataset, type DemoDataset } from '../data/demoData';
+import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../shared/liveWatchConfig';
 import type {
   AppConfigSnapshot,
   AppPreferences,
@@ -8,6 +9,7 @@ import type {
   ConnectionTestResult,
   CreateAssetInput,
   CreateIssueInput,
+  DesktopNotificationPayload,
   ImportedDashboard,
   Issue,
   IssueComment,
@@ -33,6 +35,7 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   density: 'comfortable',
   autoRefreshMinutes: 5,
   sidebarCollapsed: false,
+  liveWatch: { ...DEFAULT_LIVE_WATCH },
 };
 
 export function getElectronBridge(): JiraDesktopBridge | null {
@@ -89,7 +92,12 @@ export const dataService = {
     }
     try {
       const rawPrefs = localStorage.getItem(BROWSER_PREFS_KEY);
-      const prefs = rawPrefs ? { ...DEFAULT_PREFERENCES, ...JSON.parse(rawPrefs) } : DEFAULT_PREFERENCES;
+      const rawParsed = rawPrefs ? JSON.parse(rawPrefs) : {};
+      const prefs: AppPreferences = {
+        ...DEFAULT_PREFERENCES,
+        ...rawParsed,
+        liveWatch: normalizeLiveWatch(rawParsed?.liveWatch),
+      };
       const rawDash = localStorage.getItem(BROWSER_DASHBOARDS_KEY);
       const importedDashboards = rawDash ? (JSON.parse(rawDash) as ImportedDashboard[]) : [];
       const rawSearches = localStorage.getItem(BROWSER_ASSET_SEARCHES_KEY);
@@ -226,6 +234,34 @@ export const dataService = {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, issues: [], error: 'Not in Electron runtime.' };
     return bridge.jira.searchIssues(jql, maxResults);
+  },
+
+  async pollUpdatesLive(
+    sinceIso: string,
+    watchedProjectKeys?: string[]
+  ): Promise<{ ok: boolean; issues: Issue[]; checkedAt: string; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) {
+      return {
+        ok: false,
+        issues: [],
+        checkedAt: new Date().toISOString(),
+        error: 'Not in Electron runtime.',
+      };
+    }
+    return bridge.jira.pollUpdates(sinceIso, watchedProjectKeys);
+  },
+
+  async showDesktopNotification(payload: DesktopNotificationPayload): Promise<boolean> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      return bridge.app.showNotification(payload);
+    }
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      new Notification(payload.title, { body: payload.body });
+      return true;
+    }
+    return false;
   },
 
   async getTransitions(issueKey: string): Promise<IssueTransitionOption[]> {

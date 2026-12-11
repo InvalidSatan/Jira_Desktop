@@ -1,12 +1,14 @@
-import { app, BrowserWindow, ipcMain, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Notification, safeStorage, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { JiraCloudClient, normalizeSiteUrl } from './jiraCloudClient';
+import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../src/shared/liveWatchConfig';
 import type {
   AppConfigSnapshot,
   AppPreferences,
   CreateAssetInput,
   CreateIssueInput,
+  DesktopNotificationPayload,
   ImportedDashboard,
   Issue,
   JiraConnectionConfig,
@@ -35,6 +37,7 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   density: 'comfortable',
   autoRefreshMinutes: 5,
   sidebarCollapsed: false,
+  liveWatch: { ...DEFAULT_LIVE_WATCH },
 };
 
 let mainWindow: BrowserWindow | null = null;
@@ -52,7 +55,11 @@ function readConfigFile(): StoredConfigFile {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoredConfigFile>;
     return {
-      preferences: { ...DEFAULT_PREFERENCES, ...(parsed.preferences ?? {}) },
+      preferences: {
+        ...DEFAULT_PREFERENCES,
+        ...(parsed.preferences ?? {}),
+        liveWatch: normalizeLiveWatch(parsed.preferences?.liveWatch),
+      },
       connection: parsed.connection ?? null,
       workspaceMode: parsed.workspaceMode === 'live' ? 'live' : 'demo',
       importedDashboards: Array.isArray(parsed.importedDashboards) ? parsed.importedDashboards : [],
@@ -201,6 +208,34 @@ function registerIpcHandlers(): void {
     return app.getVersion();
   });
 
+  ipcMain.handle(
+    'app:showNotification',
+    (_event, payload: DesktopNotificationPayload): boolean => {
+      try {
+        if (!Notification.isSupported()) return false;
+        const notif = new Notification({
+          title: payload.title,
+          body: payload.body,
+          silent: false,
+        });
+        notif.on('click', () => {
+          if (mainWindow) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+            if (payload.issueKey) {
+              mainWindow.webContents.send('app:notification-clicked', payload.issueKey);
+            }
+          }
+        });
+        notif.show();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  );
+
   ipcMain.handle('config:get', (): AppConfigSnapshot => {
     const cfg = readConfigFile();
     const hasToken = Boolean(readEncryptedToken());
@@ -216,7 +251,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('config:savePreferences', (_event, prefs: AppPreferences) => {
     const cfg = readConfigFile();
-    cfg.preferences = { ...DEFAULT_PREFERENCES, ...prefs };
+    cfg.preferences = {
+      ...DEFAULT_PREFERENCES,
+      ...prefs,
+      liveWatch: normalizeLiveWatch(prefs?.liveWatch),
+    };
     writeAtomicJson(getConfigPath(), cfg);
   });
 
@@ -630,6 +669,28 @@ function registerIpcHandlers(): void {
       }
     }
   );
+
+  ipcMain.handle(
+    'jira:pollUpdates',
+    async (_event, sinceIso: string, watchedProjectKeys?: string[]) => {
+      try {
+        const { client } = getLiveClient();
+        const res = await client.pollUpdates(sinceIso, watchedProjectKeys);
+        return { ok: true, issues: res.issues, checkedAt: res.checkedAt };
+      } catch (err: any) {
+        return {
+          ok: false,
+          issues: [],
+          checkedAt: new Date().toISOString(),
+          error: err?.message ?? 'Live update check failed.',
+        };
+      }
+    }
+  );
+}
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.jiradesktop.app');
 }
 
 const gotLock = app.requestSingleInstanceLock();

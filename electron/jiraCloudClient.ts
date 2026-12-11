@@ -1,4 +1,5 @@
 import { adfToPlainText, textToAdf } from '../src/shared/adf';
+import { buildDeltaPollJql } from '../src/shared/liveWatchConfig';
 import type {
   ApprovalItem,
   AssetAttributeKind,
@@ -359,6 +360,7 @@ export class JiraCloudClient {
   private allSerialAttrNames = new Set<string>();
   private statusTypesCache: Array<{ id: string; name: string }> | null = null;
   private objectTypeAttrsCache = new Map<string, AssetTypeAttributeDef[]>();
+  private cachedAccountId?: string;
 
   constructor(creds: JiraClientCredentials) {
     this.siteUrl = normalizeSiteUrl(creds.siteUrl);
@@ -442,6 +444,9 @@ export class JiraCloudClient {
     try {
       const meRaw = await this.requestSite<any>('/rest/api/3/myself');
       const user = mapUser(meRaw);
+      if (user?.accountId) {
+        this.cachedAccountId = user.accountId;
+      }
       const meta = await this.discoverMetadata();
 
       let projectCount = 0;
@@ -1405,6 +1410,9 @@ export class JiraCloudClient {
     try {
       const meRaw = await this.requestSite<any>('/rest/api/3/myself');
       const user = mapUser(meRaw);
+      if (user?.accountId) {
+        this.cachedAccountId = user.accountId;
+      }
       const meta = await this.discoverMetadata();
 
       // Status ID -> Name catalog for resolving Agile board columns
@@ -1891,5 +1899,27 @@ export class JiraCloudClient {
         error: err?.message ?? 'Workspace sync failed.',
       };
     }
+  }
+
+  async pollUpdates(
+    sinceIso: string,
+    watchedProjectKeys: string[] = []
+  ): Promise<{ issues: Issue[]; checkedAt: string }> {
+    if (!this.cachedAccountId) {
+      try {
+        const meRaw = await this.requestSite<any>('/rest/api/3/myself');
+        const me = mapUser(meRaw);
+        if (me?.accountId) {
+          this.cachedAccountId = me.accountId;
+        }
+      } catch {
+        // optional fallback
+      }
+    }
+
+    const checkedAt = new Date().toISOString();
+    const jql = buildDeltaPollJql(sinceIso, watchedProjectKeys);
+    const issues = await this.searchIssues(jql, 40, this.cachedAccountId);
+    return { issues, checkedAt };
   }
 }

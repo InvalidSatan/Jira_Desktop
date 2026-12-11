@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bell,
+  BellOff,
   Check,
   ChevronDown,
   Clock,
@@ -10,21 +12,30 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Square,
   X,
 } from 'lucide-react';
 import { getElectronBridge } from '../../services/dataService';
+import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
 import { useAppStore } from '../../store/useAppStore';
-import { formatClockTimer } from '../../utils/formatters';
+import { formatClockTimer, formatRelativeTime } from '../../utils/formatters';
 
 export const TitleBar: React.FC = () => {
   const {
     workspaceMode,
     connection,
     isSyncing,
+    isPollingUpdates,
+    liveWatchLastCheckedAt,
+    preferences,
     activeTimer,
     switchWorkspaceMode,
     syncLiveWorkspace,
+    pollLiveUpdates,
+    updateLiveWatch,
+    triggerTestNotification,
+    simulateIncomingTicket,
     setCommandPaletteOpen,
     openCreateIssueModal,
     openIssue,
@@ -36,8 +47,10 @@ export const TitleBar: React.FC = () => {
 
   const [isMaximized, setIsMaximized] = useState(false);
   const [wsMenuOpen, setWsMenuOpen] = useState(false);
+  const [liveMenuOpen, setLiveMenuOpen] = useState(false);
   const [tickNow, setTickNow] = useState(() => Date.now());
   const bridge = getElectronBridge();
+  const liveWatch = normalizeLiveWatch(preferences.liveWatch);
 
   useEffect(() => {
     if (!bridge) return;
@@ -226,6 +239,140 @@ export const TitleBar: React.FC = () => {
         >
           <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin text-accent' : ''}`} />
         </button>
+
+        {/* Live Watch Pill & Popover */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setLiveMenuOpen((o) => !o)}
+            title="Live Watch notifications & polling"
+            className="inline-flex items-center gap-1.5 rounded-md border border-subtle bg-surface px-2 py-1 text-[11px] font-medium text-txt-secondary hover:border-strong hover:text-txt-primary transition-colors"
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                !liveWatch.enabled
+                  ? 'bg-slate-500'
+                  : liveWatch.muted
+                  ? 'bg-amber-400'
+                  : 'bg-emerald-400 animate-pulse'
+              }`}
+            />
+            <span>
+              {!liveWatch.enabled ? 'Watch Off' : liveWatch.muted ? 'Muted' : 'Live'}
+            </span>
+          </button>
+
+          {liveMenuOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={() => setLiveMenuOpen(false)} />
+              <div className="absolute right-0 top-8 z-50 w-72 rounded-xl border border-strong bg-elevated p-3 shadow-2xl animate-fade-scale space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-txt-primary">
+                    {liveWatch.muted ? (
+                      <BellOff className="h-3.5 w-3.5 text-amber-400" />
+                    ) : (
+                      <Bell className="h-3.5 w-3.5 text-emerald-400" />
+                    )}
+                    <span>Live Watch</span>
+                  </div>
+                  <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10px] text-txt-muted">
+                    {liveWatch.enabled ? `Every ${liveWatch.intervalSeconds}s` : 'Disabled'}
+                  </span>
+                </div>
+
+                <div className="rounded-lg border border-subtle bg-canvas/60 px-2.5 py-2 text-[11px] text-txt-secondary space-y-0.5">
+                  <div>
+                    Status:{' '}
+                    <span className="font-medium text-txt-primary">
+                      {!liveWatch.enabled
+                        ? 'Paused'
+                        : liveWatch.muted
+                        ? 'Polling quietly (alerts muted)'
+                        : workspaceMode === 'live'
+                        ? 'Monitoring Jira Cloud deltas'
+                        : 'Demo mode (simulation ready)'}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-txt-muted">
+                    Last check:{' '}
+                    {liveWatchLastCheckedAt
+                      ? formatRelativeTime(liveWatchLastCheckedAt)
+                      : 'Not checked yet'}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {workspaceMode === 'live' ? (
+                    <button
+                      type="button"
+                      onClick={() => void pollLiveUpdates()}
+                      disabled={isPollingUpdates}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-subtle bg-surface px-2 py-1.5 text-[11px] font-medium text-txt-primary hover:bg-hover disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${isPollingUpdates ? 'animate-spin text-accent' : ''}`}
+                      />
+                      Check Now
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLiveMenuOpen(false);
+                        simulateIncomingTicket();
+                      }}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-accent/40 bg-accent-subtle px-2 py-1.5 text-[11px] font-medium text-accent hover:brightness-110"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      Simulate
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => updateLiveWatch({ muted: !liveWatch.muted })}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-subtle bg-surface px-2 py-1.5 text-[11px] font-medium text-txt-primary hover:bg-hover"
+                  >
+                    {liveWatch.muted ? (
+                      <>
+                        <Bell className="h-3 w-3 text-emerald-400" />
+                        Unmute Alerts
+                      </>
+                    ) : (
+                      <>
+                        <BellOff className="h-3 w-3 text-amber-400" />
+                        Mute Alerts
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between pt-1 border-t border-subtle">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLiveMenuOpen(false);
+                      triggerTestNotification();
+                    }}
+                    className="text-[11px] font-medium text-txt-secondary hover:text-txt-primary"
+                  >
+                    Send Test Alert
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLiveMenuOpen(false);
+                      setActiveView('settings');
+                    }}
+                    className="text-[11px] font-medium text-accent hover:underline"
+                  >
+                    Configure Live Watch →
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
 
         {bridge && (
           <div className="ml-1 flex items-center border-l border-subtle pl-1.5">
