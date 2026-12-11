@@ -141,6 +141,49 @@ export interface IssueHistoryItem {
   created: string;
 }
 
+export type IssueFieldKind =
+  | 'text'
+  | 'textarea'
+  | 'number'
+  | 'date'
+  | 'datetime'
+  | 'select'
+  | 'multiselect'
+  | 'user'
+  | 'users'
+  | 'components'
+  | 'labels'
+  | 'url'
+  | 'readonly';
+
+export interface IssueFieldOption {
+  id: string;
+  label: string;
+  value?: string;
+}
+
+export interface IssueDetailField {
+  key: string;
+  name: string;
+  kind: IssueFieldKind;
+  editable: boolean;
+  required: boolean;
+  displayValue: string;
+  rawValue?: unknown;
+  allowedValues?: IssueFieldOption[];
+  schemaCustom?: string;
+}
+
+export interface IssueAttachment {
+  id: string;
+  filename: string;
+  size: number;
+  mimeType?: string;
+  created: string;
+  authorName?: string;
+  contentUrl?: string;
+}
+
 export interface Issue {
   id: string;
   key: string;
@@ -172,6 +215,16 @@ export interface Issue {
   serviceDeskId?: string;
   queueIds?: string[];
   requestType?: string;
+  components?: string[];
+  resolution?: string;
+  environment?: string;
+  attachments?: IssueAttachment[];
+  originalEstimateSeconds?: number;
+  remainingEstimateSeconds?: number;
+  customFields?: IssueDetailField[];
+  hasSprintField?: boolean;
+  hasStoryPointsField?: boolean;
+  detailsLoaded?: boolean;
   watching?: boolean;
   mentionedMe?: boolean;
 }
@@ -575,6 +628,18 @@ export interface JiraDesktopBridge {
       req: LiveWatchPollRequest
     ) => Promise<{ ok: boolean; issues: Issue[]; checkedAt: string; error?: string }>;
     searchIssues: (jql: string, maxResults?: number) => Promise<{ ok: boolean; issues: Issue[]; error?: string }>;
+    getIssueFull: (
+      issueKey: string
+    ) => Promise<{ ok: boolean; issue?: Issue; assignableUsers?: UserRef[]; error?: string }>;
+    updateIssueField: (
+      issueKey: string,
+      fieldKey: string,
+      value: unknown
+    ) => Promise<{ ok: boolean; issue?: Issue; error?: string }>;
+    searchAssignableUsers: (
+      issueKey: string,
+      query?: string
+    ) => Promise<{ ok: boolean; users: UserRef[]; error?: string }>;
     getTransitions: (issueKey: string) => Promise<{ ok: boolean; transitions: IssueTransitionOption[]; error?: string }>;
     transitionIssue: (issueKey: string, transitionId: string) => Promise<{ ok: boolean; error?: string }>;
     createIssue: (input: CreateIssueInput) => Promise<{ ok: boolean; issue?: Issue; error?: string }>;

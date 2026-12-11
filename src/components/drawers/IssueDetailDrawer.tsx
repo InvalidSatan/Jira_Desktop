@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -15,6 +15,7 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
+  Paperclip,
   Pause,
   Play,
   Plus,
@@ -23,6 +24,7 @@ import {
   Square,
   Tag,
   Trash2,
+  UserPlus,
   X,
   XCircle,
   Zap,
@@ -30,9 +32,11 @@ import {
 import { STATUS_CATALOG } from '../../data/demoData';
 import { dataService } from '../../services/dataService';
 import type {
+  IssueDetailField,
   IssueStatus,
   IssueTransitionOption,
   PriorityName,
+  UserRef,
 } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
 import {
@@ -53,16 +57,333 @@ import {
 const DEMO_STATUS_OPTIONS: IssueStatus[] = Object.values(STATUS_CATALOG);
 const PRIORITIES: PriorityName[] = ['Highest', 'High', 'Medium', 'Low', 'Lowest'];
 
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getInitialSelectedIds(field: IssueDetailField): string[] {
+  if (Array.isArray(field.rawValue)) {
+    return field.rawValue
+      .map((item: any) =>
+        typeof item === 'string'
+          ? item
+          : String(item?.id ?? item?.accountId ?? item?.name ?? item?.value ?? '')
+      )
+      .filter(Boolean);
+  }
+  return field.displayValue
+    ? field.displayValue
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+}
+
+function getInitialSelectId(field: IssueDetailField): string {
+  const rv = field.rawValue as any;
+  if (rv && typeof rv === 'object' && !Array.isArray(rv)) {
+    return String(rv.id ?? rv.accountId ?? rv.value ?? rv.name ?? '');
+  }
+  if (typeof rv === 'string' || typeof rv === 'number') return String(rv);
+  return field.displayValue ?? '';
+}
+
+interface DynamicIssueFieldRowProps {
+  field: IssueDetailField;
+  users: UserRef[];
+  onSave: (
+    field: IssueDetailField,
+    nextValue: unknown,
+    displayValue: string
+  ) => Promise<boolean>;
+}
+
+const DynamicIssueFieldRow: React.FC<DynamicIssueFieldRowProps> = ({
+  field,
+  users,
+  onSave,
+}) => {
+  const [editing, setEditing] = useState(false);
+  const [textDraft, setTextDraft] = useState(field.displayValue);
+  const [multiDraft, setMultiDraft] = useState<string[]>(() => getInitialSelectedIds(field));
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setEditing(false);
+    setTextDraft(field.displayValue);
+    setMultiDraft(getInitialSelectedIds(field));
+  }, [field.key, field.displayValue]);
+
+  const commitSave = async (nextVal: unknown, nextDisplay: string) => {
+    setSaving(true);
+    try {
+      const ok = await onSave(field, nextVal, nextDisplay);
+      if (ok) setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (field.kind === 'select' && field.editable && field.allowedValues?.length) {
+    const selectedId = getInitialSelectId(field);
+    return (
+      <div>
+        <label className="block text-[11px] text-txt-muted mb-1">
+          {field.name}
+          {field.required && <span className="ml-0.5 text-rose-400">*</span>}
+        </label>
+        <select
+          value={selectedId}
+          disabled={saving}
+          onChange={(e) => {
+            const val = e.target.value;
+            const opt = field.allowedValues?.find((o) => o.id === val || o.value === val);
+            void commitSave(val || null, opt?.label ?? val);
+          }}
+          className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none disabled:opacity-50"
+        >
+          {!field.required && <option value="">Unset</option>}
+          {selectedId &&
+            !field.allowedValues.some(
+              (o) => o.id === selectedId || o.value === selectedId
+            ) && <option value={selectedId}>{field.displayValue || selectedId}</option>}
+          {field.allowedValues.map((opt) => (
+            <option key={opt.id} value={opt.id}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    );
+  }
+
+  if (field.kind === 'user' && field.editable) {
+    const userOpts = field.allowedValues?.length
+      ? field.allowedValues
+      : users.map((u) => ({ id: u.accountId, label: u.displayName }));
+    const selectedId = getInitialSelectId(field);
+    return (
+      <div>
+        <label className="block text-[11px] text-txt-muted mb-1">
+          {field.name}
+          {field.required && <span className="ml-0.5 text-rose-400">*</span>}
+        </label>
+        <select
+          value={selectedId}
+          disabled={saving}
+          onChange={(e) => {
+            const val = e.target.value;
+            const opt = userOpts.find((o) => o.id === val);
+            void commitSave(val || null, opt?.label ?? '');
+          }}
+          className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none disabled:opacity-50"
+        >
+          <option value="">Unassigned</option>
+          {userOpts.map((u) => (
+            <option key={u.id} value={u.id}>
+              {u.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    );
+  }
+
+  if (!field.editable || field.kind === 'readonly') {
+    return (
+      <div>
+        <div className="text-[11px] text-txt-muted mb-0.5">{field.name}</div>
+        <div className="text-xs text-txt-primary break-words">
+          {field.displayValue || <span className="italic text-txt-muted">Unset</span>}
+        </div>
+      </div>
+    );
+  }
+
+  const multiOptions =
+    field.kind === 'users'
+      ? users.map((u) => ({ id: u.accountId, label: u.displayName }))
+      : field.allowedValues ?? [];
+
+  if (
+    (field.kind === 'multiselect' || field.kind === 'components' || field.kind === 'users') &&
+    multiOptions.length > 0
+  ) {
+    return (
+      <div>
+        <div className="flex items-center justify-between mb-1">
+          <label className="text-[11px] text-txt-muted">
+            {field.name}
+            {field.required && <span className="ml-0.5 text-rose-400">*</span>}
+          </label>
+          <button
+            type="button"
+            onClick={() => {
+              setMultiDraft(getInitialSelectedIds(field));
+              setEditing((prev) => !prev);
+            }}
+            className="text-[10px] font-medium text-accent hover:underline"
+          >
+            {editing ? 'Cancel' : 'Edit'}
+          </button>
+        </div>
+
+        {editing ? (
+          <div className="rounded-lg border border-accent/40 bg-canvas p-2 space-y-1.5">
+            <div className="max-h-32 overflow-y-auto space-y-1">
+              {multiOptions.map((opt) => {
+                const checked = multiDraft.includes(opt.id) || multiDraft.includes(opt.label);
+                return (
+                  <label
+                    key={opt.id}
+                    className="flex items-center gap-1.5 text-[11px] text-txt-primary cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setMultiDraft((prev) =>
+                          checked
+                            ? prev.filter((x) => x !== opt.id && x !== opt.label)
+                            : [...prev, opt.id]
+                        )
+                      }
+                      className="rounded border-subtle accent-[var(--accent)]"
+                    />
+                    <span className="truncate">{opt.label}</span>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="flex justify-end gap-1 pt-1 border-t border-subtle">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  const labels = multiDraft.map(
+                    (id) => multiOptions.find((o) => o.id === id || o.label === id)?.label ?? id
+                  );
+                  void commitSave(multiDraft, labels.join(', '));
+                }}
+                className="rounded bg-accent px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+              >
+                {saving ? 'Saving...' : 'Save'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setEditing(true)}
+            className="w-full rounded-lg border border-subtle bg-canvas/50 px-2.5 py-1.5 text-left text-xs text-txt-primary hover:border-strong transition-colors"
+          >
+            {field.displayValue || <span className="italic text-txt-muted">Add value...</span>}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <label className="block text-[11px] text-txt-muted mb-1">
+        {field.name}
+        {field.required && <span className="ml-0.5 text-rose-400">*</span>}
+      </label>
+      {editing ? (
+        <div className="space-y-1.5">
+          {field.kind === 'textarea' ? (
+            <textarea
+              rows={2}
+              autoFocus
+              value={textDraft}
+              onChange={(e) => setTextDraft(e.target.value)}
+              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none"
+            />
+          ) : (
+            <input
+              type={
+                field.kind === 'number'
+                  ? 'number'
+                  : field.kind === 'date'
+                  ? 'date'
+                  : field.kind === 'datetime'
+                  ? 'datetime-local'
+                  : field.kind === 'url'
+                  ? 'url'
+                  : 'text'
+              }
+              autoFocus
+              value={textDraft}
+              onChange={(e) => setTextDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitSave(textDraft, textDraft.trim());
+                }
+                if (e.key === 'Escape') setEditing(false);
+              }}
+              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none"
+            />
+          )}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void commitSave(textDraft, textDraft.trim())}
+              className="rounded bg-accent px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+            >
+              {saving ? 'Saving...' : 'Save'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTextDraft(field.displayValue);
+                setEditing(false);
+              }}
+              className="rounded border border-subtle px-2 py-1 text-[10px] text-txt-secondary hover:text-txt-primary"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => {
+            setTextDraft(field.displayValue);
+            setEditing(true);
+          }}
+          className="group/fld flex w-full items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas/50 px-2.5 py-1.5 text-left text-xs text-txt-primary hover:border-strong transition-colors"
+        >
+          <span className={`truncate ${field.displayValue ? '' : 'italic text-txt-muted'}`}>
+            {field.displayValue || 'Add value...'}
+          </span>
+          <Edit3 className="h-3 w-3 shrink-0 text-txt-muted opacity-0 group-hover/fld:opacity-100" />
+        </button>
+      )}
+    </div>
+  );
+};
+
 export const IssueDetailDrawer: React.FC = () => {
   const {
     selectedIssueKey,
     issueDetailLoading,
+    issueFullHydrating,
     issueDetailError,
+    issueAssignableUsersByKey,
     openIssue,
     openCreateIssueModal,
     loadEpicChildrenLive,
+    loadIssueFull,
     issues,
+    projects,
     users,
+    currentUser,
     sprints,
     assetObjects,
     workspaceMode,
@@ -70,6 +391,7 @@ export const IssueDetailDrawer: React.FC = () => {
     activeTimer,
     transitionIssueStatus,
     updateIssue,
+    updateIssueCustomField,
     addComment,
     addWorklog,
     toggleSubtask,
@@ -100,8 +422,17 @@ export const IssueDetailDrawer: React.FC = () => {
   const [worklogComment, setWorklogComment] = useState('');
   const [newSubtask, setNewSubtask] = useState('');
   const [newLabel, setNewLabel] = useState('');
+  const [showEmptyFields, setShowEmptyFields] = useState(false);
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [liveTransitions, setLiveTransitions] = useState<IssueTransitionOption[]>([]);
+
+  const issueProject = projects.find((p) => p.key === issue?.projectKey);
+  const isJsmIssue = Boolean(
+    issue &&
+      (issue.serviceDeskId ||
+        issue.requestType ||
+        issueProject?.projectTypeKey === 'service_desk')
+  );
 
   useEffect(() => {
     if (!issue) return;
@@ -109,17 +440,38 @@ export const IssueDetailDrawer: React.FC = () => {
     setDescDraft(issue.descriptionText);
     setEditingSummary(false);
     setEditingDesc(false);
-    setIsInternalNote(issue.projectKey === 'ITSD');
+    const defaultInternal = Boolean(
+      issue.serviceDeskId ||
+        issue.requestType ||
+        projects.find((p) => p.key === issue.projectKey)?.projectTypeKey === 'service_desk'
+    );
+    setIsInternalNote(defaultInternal);
+    setShowEmptyFields(false);
     setAssetPickerOpen(false);
     setLiveTransitions([]);
 
     if (workspaceMode === 'live') {
       void dataService.getTransitions(issue.key).then(setLiveTransitions);
+      void loadIssueFull(issue.key);
       if (issue.issueType === 'Epic') {
         void loadEpicChildrenLive(issue.key);
       }
     }
-  }, [issue?.key, issue?.issueType, workspaceMode, loadEpicChildrenLive]);
+  }, [issue?.key, issue?.issueType, workspaceMode, loadEpicChildrenLive, loadIssueFull]);
+
+  const assignablePool = useMemo(() => {
+    const map = new Map<string, UserRef>();
+    if (issue?.key) {
+      for (const u of issueAssignableUsersByKey[issue.key] ?? []) {
+        map.set(u.accountId, u);
+      }
+    }
+    for (const u of users) map.set(u.accountId, u);
+    if (currentUser?.accountId) map.set(currentUser.accountId, currentUser);
+    if (issue?.assignee?.accountId) map.set(issue.assignee.accountId, issue.assignee);
+    if (issue?.reporter?.accountId) map.set(issue.reporter.accountId, issue.reporter);
+    return Array.from(map.values()).sort((a, b) => a.displayName.localeCompare(b.displayName));
+  }, [issue?.key, issue?.assignee, issue?.reporter, issueAssignableUsersByKey, users, currentUser]);
 
   if (!issue) {
     if (!selectedIssueKey) return null;
@@ -235,7 +587,8 @@ export const IssueDetailDrawer: React.FC = () => {
     if (!commentDraft.trim()) return;
     const text = commentDraft;
     setCommentDraft('');
-    await addComment(issue.key, text, issue.serviceDeskId ? isInternalNote : undefined);
+    const internalArg = isJsmIssue ? isInternalNote : isInternalNote ? true : undefined;
+    await addComment(issue.key, text, internalArg);
   };
 
   const handleLogWork = async (e: React.FormEvent) => {
@@ -726,6 +1079,46 @@ export const IssueDetailDrawer: React.FC = () => {
               </div>
             )}
 
+            {/* Attachments */}
+            {issue.attachments && issue.attachments.length > 0 && (
+              <div className="rounded-xl border border-subtle bg-surface p-4 space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <Paperclip className="h-3.5 w-3.5 text-sky-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-txt-muted">
+                    Attachments ({issue.attachments.length})
+                  </h3>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {issue.attachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas/50 px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium text-txt-primary">
+                          {att.filename}
+                        </div>
+                        <div className="text-[10px] text-txt-muted">
+                          {formatFileSize(att.size)}
+                          {att.authorName ? ` · ${att.authorName}` : ''}
+                        </div>
+                      </div>
+                      {att.contentUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void dataService.openExternal(att.contentUrl!)}
+                          title="Open attachment"
+                          className="rounded p-1 text-txt-muted hover:bg-hover hover:text-accent shrink-0"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Subtasks */}
             <div className="rounded-xl border border-subtle bg-surface p-4 space-y-2.5">
               <div className="flex items-center justify-between">
@@ -873,15 +1266,15 @@ export const IssueDetailDrawer: React.FC = () => {
               {activityTab === 'comments' && (
                 <div className="space-y-4">
                   <form onSubmit={(e) => void handlePostComment(e)} className="space-y-2">
-                    {issue.serviceDeskId && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={() => setIsInternalNote(true)}
-                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium border ${
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium border transition-colors ${
                             isInternalNote
-                              ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                              : 'border-subtle bg-canvas text-txt-muted'
+                              ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                              : 'border-subtle bg-canvas text-txt-muted hover:text-txt-primary'
                           }`}
                         >
                           <Lock className="h-3 w-3" />
@@ -890,27 +1283,37 @@ export const IssueDetailDrawer: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setIsInternalNote(false)}
-                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium border ${
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium border transition-colors ${
                             !isInternalNote
-                              ? 'border-accent/40 bg-accent-subtle text-accent'
-                              : 'border-subtle bg-canvas text-txt-muted'
+                              ? 'border-accent/45 bg-accent-subtle text-accent'
+                              : 'border-subtle bg-canvas text-txt-muted hover:text-txt-primary'
                           }`}
                         >
-                          Reply to Customer
+                          <MessageSquare className="h-3 w-3" />
+                          {isJsmIssue ? 'Reply to Customer' : 'Public Comment'}
                         </button>
                       </div>
-                    )}
+                      <span className="text-[10px] text-txt-muted">
+                        {isInternalNote
+                          ? 'Visible to internal team only'
+                          : isJsmIssue
+                          ? 'Visible to customer on portal'
+                          : 'Visible on issue'}
+                      </span>
+                    </div>
                     <textarea
                       rows={3}
                       value={commentDraft}
                       onChange={(e) => setCommentDraft(e.target.value)}
                       placeholder={
-                        issue.serviceDeskId && isInternalNote
-                          ? 'Add an internal engineering note (hidden from customer)...'
+                        isInternalNote
+                          ? 'Add an internal note (visible to team only, hidden from customer)...'
+                          : isJsmIssue
+                          ? 'Write a public reply to the customer...'
                           : 'Write a comment or update...'
                       }
                       className={`w-full rounded-lg border px-3 py-2 text-xs text-txt-primary placeholder:text-txt-muted focus:outline-none ${
-                        issue.serviceDeskId && isInternalNote
+                        isInternalNote
                           ? 'border-amber-500/35 bg-amber-500/5 focus:border-amber-400'
                           : 'border-subtle bg-canvas focus:border-accent'
                       }`}
@@ -919,10 +1322,18 @@ export const IssueDetailDrawer: React.FC = () => {
                       <button
                         type="submit"
                         disabled={!commentDraft.trim()}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover disabled:opacity-40"
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40 transition-colors ${
+                          isInternalNote
+                            ? 'bg-amber-600 hover:bg-amber-500'
+                            : 'bg-accent hover:bg-accent-hover'
+                        }`}
                       >
                         <Send className="h-3 w-3" />
-                        {issue.serviceDeskId && isInternalNote ? 'Post Internal Note' : 'Post Comment'}
+                        {isInternalNote
+                          ? 'Post Internal Note'
+                          : isJsmIssue
+                          ? 'Reply to Customer'
+                          : 'Post Comment'}
                       </button>
                     </div>
                   </form>
@@ -1046,24 +1457,62 @@ export const IssueDetailDrawer: React.FC = () => {
           </div>
 
           {/* Right Metadata Inspector */}
-          <aside className="w-[270px] shrink-0 overflow-y-auto border-l border-subtle bg-surface/60 p-4 space-y-4">
-            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
-              Details
-            </h3>
+          <aside className="w-[320px] shrink-0 overflow-y-auto border-l border-subtle bg-surface/60 p-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
+                Details
+              </h3>
+              {issueFullHydrating && (
+                <span className="inline-flex items-center gap-1 text-[10px] text-txt-muted">
+                  <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                  Syncing fields
+                </span>
+              )}
+            </div>
 
             <div className="space-y-3 text-xs">
               <div>
-                <label className="block text-[11px] text-txt-muted mb-1">Assignee</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-txt-muted">Assignee</label>
+                  {issue.assignee?.accountId !== currentUser.accountId && (
+                    <button
+                      type="button"
+                      onClick={() => void updateIssue(issue.key, { assignee: currentUser })}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                    >
+                      <UserPlus className="h-3 w-3" />
+                      Assign to me
+                    </button>
+                  )}
+                </div>
                 <select
                   value={issue.assignee?.accountId ?? ''}
                   onChange={(e) => {
-                    const user = users.find((u) => u.accountId === e.target.value);
+                    const user = assignablePool.find((u) => u.accountId === e.target.value);
                     void updateIssue(issue.key, { assignee: user });
                   }}
                   className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
                 >
                   <option value="">Unassigned</option>
-                  {users.map((u) => (
+                  {assignablePool.map((u) => (
+                    <option key={u.accountId} value={u.accountId}>
+                      {u.displayName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-txt-muted mb-1">Reporter</label>
+                <select
+                  value={issue.reporter.accountId}
+                  onChange={(e) => {
+                    const user = assignablePool.find((u) => u.accountId === e.target.value);
+                    if (user) void updateIssue(issue.key, { reporter: user });
+                  }}
+                  className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                >
+                  {assignablePool.map((u) => (
                     <option key={u.accountId} value={u.accountId}>
                       {u.displayName}
                     </option>
@@ -1091,79 +1540,151 @@ export const IssueDetailDrawer: React.FC = () => {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-[11px] text-txt-muted mb-1">Sprint</label>
-                <select
-                  value={issue.sprintId ?? ''}
-                  onChange={(e) =>
-                    void updateIssue(issue.key, { sprintId: e.target.value || undefined })
-                  }
-                  className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
-                >
-                  <option value="">Backlog / None</option>
-                  {sprints.map((sp) => (
-                    <option key={sp.id} value={sp.id}>
-                      {sp.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {issue.issueType !== 'Epic' && (
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="block text-[11px] text-txt-muted">Parent Epic</label>
-                    {issue.epicKey && (
-                      <button
-                        type="button"
-                        onClick={() => openIssue(issue.epicKey!)}
-                        className="text-[11px] font-medium text-violet-300 hover:text-violet-200 hover:underline"
-                      >
-                        Open →
-                      </button>
-                    )}
-                  </div>
-                  <select
-                    value={issue.epicKey ?? ''}
-                    onChange={(e) =>
-                      void updateIssue(issue.key, { epicKey: e.target.value || undefined })
-                    }
-                    className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
-                  >
-                    <option value="">None</option>
-                    {issue.epicKey && !epics.some((ep) => ep.key === issue.epicKey) && (
-                      <option value={issue.epicKey}>{issue.epicKey}</option>
-                    )}
-                    {epics.map((ep) => (
-                      <option key={ep.key} value={ep.key}>
-                        {ep.key} — {ep.summary.slice(0, 24)}
-                      </option>
-                    ))}
-                  </select>
+              {(issue.requestType || issue.resolution) && (
+                <div className="grid grid-cols-1 gap-2 rounded-lg border border-subtle bg-canvas/40 p-2.5">
+                  {issue.requestType && (
+                    <div>
+                      <span className="block text-[10px] uppercase tracking-wider text-txt-muted">
+                        Request Type
+                      </span>
+                      <span className="text-xs font-medium text-txt-primary">
+                        {issue.requestType}
+                      </span>
+                    </div>
+                  )}
+                  {issue.resolution && (
+                    <div>
+                      <span className="block text-[10px] uppercase tracking-wider text-txt-muted">
+                        Resolution
+                      </span>
+                      <span className="text-xs font-medium text-emerald-300">
+                        {issue.resolution}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-2">
+              {issue.components && issue.components.length > 0 && (
                 <div>
-                  <label className="block text-[11px] text-txt-muted mb-1">Story Points</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={issue.storyPoints ?? ''}
-                    onChange={(e) =>
-                      void updateIssue(issue.key, {
-                        storyPoints: e.target.value === '' ? undefined : Number(e.target.value),
-                      })
-                    }
-                    placeholder="—"
-                    className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
-                  />
+                  <span className="block text-[11px] text-txt-muted mb-1">Components</span>
+                  <div className="flex flex-wrap gap-1">
+                    {issue.components.map((comp) => (
+                      <span
+                        key={comp}
+                        className="rounded-md border border-subtle bg-elevated px-2 py-0.5 text-[11px] text-txt-primary"
+                      >
+                        {comp}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[11px] text-txt-muted mb-1">Time Logged</label>
+              )}
+
+              {(issueProject?.projectTypeKey !== 'service_desk' ||
+                issue.hasSprintField ||
+                issue.sprintId ||
+                issue.epicKey) && (
+                <>
+                  {(issueProject?.projectTypeKey !== 'service_desk' ||
+                    issue.hasSprintField ||
+                    issue.sprintId) && (
+                    <div>
+                      <label className="block text-[11px] text-txt-muted mb-1">Sprint</label>
+                      <select
+                        value={issue.sprintId ?? ''}
+                        onChange={(e) =>
+                          void updateIssue(issue.key, {
+                            sprintId: e.target.value || undefined,
+                          })
+                        }
+                        className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                      >
+                        <option value="">Backlog / None</option>
+                        {sprints.map((sp) => (
+                          <option key={sp.id} value={sp.id}>
+                            {sp.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {issue.issueType !== 'Epic' &&
+                    (issueProject?.projectTypeKey !== 'service_desk' || issue.epicKey) && (
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-[11px] text-txt-muted">Parent Epic</label>
+                          {issue.epicKey && (
+                            <button
+                              type="button"
+                              onClick={() => openIssue(issue.epicKey!)}
+                              className="text-[11px] font-medium text-violet-300 hover:text-violet-200 hover:underline"
+                            >
+                              Open →
+                            </button>
+                          )}
+                        </div>
+                        <select
+                          value={issue.epicKey ?? ''}
+                          onChange={(e) =>
+                            void updateIssue(issue.key, {
+                              epicKey: e.target.value || undefined,
+                            })
+                          }
+                          className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                        >
+                          <option value="">None</option>
+                          {issue.epicKey && !epics.some((ep) => ep.key === issue.epicKey) && (
+                            <option value={issue.epicKey}>{issue.epicKey}</option>
+                          )}
+                          {epics.map((ep) => (
+                            <option key={ep.key} value={ep.key}>
+                              {ep.key} — {ep.summary.slice(0, 24)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                </>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                {(issueProject?.projectTypeKey !== 'service_desk' ||
+                  issue.hasStoryPointsField ||
+                  issue.storyPoints !== undefined) && (
+                  <div>
+                    <label className="block text-[11px] text-txt-muted mb-1">Story Points</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={issue.storyPoints ?? ''}
+                      onChange={(e) =>
+                        void updateIssue(issue.key, {
+                          storyPoints: e.target.value === '' ? undefined : Number(e.target.value),
+                        })
+                      }
+                      placeholder="—"
+                      className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                )}
+                <div
+                  className={
+                    issueProject?.projectTypeKey !== 'service_desk' ||
+                    issue.hasStoryPointsField ||
+                    issue.storyPoints !== undefined
+                      ? ''
+                      : 'col-span-2'
+                  }
+                >
+                  <label className="block text-[11px] text-txt-muted mb-1">Time Tracking</label>
                   <div className="rounded-lg border border-subtle bg-canvas px-2.5 py-1.5 font-mono text-xs text-txt-secondary tabular-nums">
-                    {totalLoggedSeconds > 0 ? formatDuration(totalLoggedSeconds) : '0m'}
+                    {totalLoggedSeconds > 0 ? formatDuration(totalLoggedSeconds) : '0m'} logged
+                    {issue.originalEstimateSeconds
+                      ? ` / ${formatDuration(issue.originalEstimateSeconds)}`
+                      : ''}
                   </div>
                 </div>
               </div>
@@ -1223,17 +1744,62 @@ export const IssueDetailDrawer: React.FC = () => {
                 </form>
               </div>
 
-              <div className="border-t border-subtle pt-3 space-y-2">
-                <div>
-                  <span className="block text-[11px] text-txt-muted mb-1">Reporter</span>
-                  <UserAvatar user={issue.reporter} size="xs" showName />
-                </div>
-                {issue.requestType && (
-                  <div>
-                    <span className="block text-[11px] text-txt-muted">Request Type</span>
-                    <span className="text-xs text-txt-primary">{issue.requestType}</span>
+              {/* Dynamic Jira Screen Fields */}
+              {(() => {
+                const allFields = (issue.customFields ?? []).filter(
+                  (f) => f.name.toLowerCase() !== 'request type'
+                );
+                if (allFields.length === 0) return null;
+                const populatedCount = allFields.filter(
+                  (f) => f.displayValue.trim().length > 0
+                ).length;
+                const emptyCount = allFields.length - populatedCount;
+                const visibleFields = showEmptyFields
+                  ? allFields
+                  : allFields.filter((f) => f.displayValue.trim().length > 0);
+
+                return (
+                  <div className="border-t border-subtle pt-3 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
+                        Ticket Fields ({populatedCount}/{allFields.length})
+                      </span>
+                      {emptyCount > 0 && (
+                        <label className="inline-flex items-center gap-1 text-[10px] text-txt-secondary cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={showEmptyFields}
+                            onChange={(e) => setShowEmptyFields(e.target.checked)}
+                            className="rounded border-subtle accent-[var(--accent)]"
+                          />
+                          Show empty ({emptyCount})
+                        </label>
+                      )}
+                    </div>
+
+                    {visibleFields.length === 0 ? (
+                      <p className="text-[11px] italic text-txt-muted">
+                        All additional fields are empty. Toggle &ldquo;Show empty&rdquo; to set them.
+                      </p>
+                    ) : (
+                      <div className="space-y-3">
+                        {visibleFields.map((field) => (
+                          <DynamicIssueFieldRow
+                            key={field.key}
+                            field={field}
+                            users={assignablePool}
+                            onSave={(fld, nextVal, nextDisplay) =>
+                              updateIssueCustomField(issue.key, fld, nextVal, nextDisplay)
+                            }
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
-                )}
+                );
+              })()}
+
+              <div className="border-t border-subtle pt-3 space-y-1.5">
                 <div className="flex justify-between text-[11px] text-txt-muted">
                   <span>Created</span>
                   <span>{formatRelativeTime(issue.created)}</span>

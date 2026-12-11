@@ -1,4 +1,5 @@
 import { adfToPlainText, textToAdf } from '../src/shared/adf';
+import { extractIssueDetailFields } from '../src/shared/issueFieldUtils';
 import {
   buildDeltaPollJql,
   buildPersonalDeltaJql,
@@ -23,7 +24,9 @@ import type {
   ImportedDashboard,
   ImportedDashboardGadget,
   Issue,
+  IssueAttachment,
   IssueComment,
+  IssueHistoryItem,
   IssueLink,
   IssueStatus,
   IssueTransitionOption,
@@ -537,7 +540,13 @@ export class JiraCloudClient {
       bodyAdf: c.body,
       bodyText: adfToPlainText(c.body),
       created: String(c.created ?? new Date().toISOString()),
-      isInternal: c.jsdPublic === false,
+      isInternal:
+        c.jsdPublic === false ||
+        c.public === false ||
+        (Array.isArray(c.properties) &&
+          c.properties.some(
+            (p: any) => p?.key === 'sd.public.comment' && p?.value?.internal === true
+          )),
     }));
 
     const worklogsRaw: any[] = fields.worklog?.worklogs ?? [];
@@ -604,6 +613,55 @@ export class JiraCloudClient {
         commentsRaw.some((c) => adfContainsMention(c.body, currentAccountId))
       : false;
 
+    const components = Array.isArray(fields.components)
+      ? fields.components.map((c: any) => String(c.name ?? c.id)).filter(Boolean)
+      : undefined;
+
+    const resolution = fields.resolution?.name ? String(fields.resolution.name) : undefined;
+    const environment = fields.environment
+      ? adfToPlainText(fields.environment) ||
+        (typeof fields.environment === 'string' ? fields.environment : undefined)
+      : undefined;
+
+    const attachments: IssueAttachment[] | undefined = Array.isArray(fields.attachment)
+      ? fields.attachment.map((att: any) => ({
+          id: String(att.id),
+          filename: String(att.filename ?? 'attachment'),
+          size: Number(att.size ?? 0),
+          mimeType: att.mimeType ? String(att.mimeType) : undefined,
+          created: String(att.created ?? ''),
+          authorName: att.author?.displayName ? String(att.author.displayName) : undefined,
+          contentUrl: att.content ? String(att.content) : undefined,
+        }))
+      : undefined;
+
+    let requestType: string | undefined;
+    let serviceDeskId: string | undefined;
+    const jsmReq = fields.customfield_10010?.requestType
+      ? fields.customfield_10010
+      : Object.values(fields).find(
+          (v: any) => v && typeof v === 'object' && v.requestType?.name
+        );
+    if (jsmReq && typeof jsmReq === 'object') {
+      if ((jsmReq as any).requestType?.name) {
+        requestType = String((jsmReq as any).requestType.name);
+      }
+      if ((jsmReq as any).requestType?.serviceDeskId) {
+        serviceDeskId = String((jsmReq as any).requestType.serviceDeskId);
+      } else if ((jsmReq as any).serviceDeskId) {
+        serviceDeskId = String((jsmReq as any).serviceDeskId);
+      }
+    }
+
+    const originalEstimateSeconds =
+      typeof fields.timetracking?.originalEstimateSeconds === 'number'
+        ? fields.timetracking.originalEstimateSeconds
+        : undefined;
+    const remainingEstimateSeconds =
+      typeof fields.timetracking?.remainingEstimateSeconds === 'number'
+        ? fields.timetracking.remainingEstimateSeconds
+        : undefined;
+
     return {
       id: String(raw.id),
       key: String(raw.key),
@@ -630,6 +688,14 @@ export class JiraCloudClient {
       subtasks,
       issueLinks,
       history: [],
+      serviceDeskId,
+      requestType,
+      components: components && components.length > 0 ? components : undefined,
+      resolution,
+      environment: environment || undefined,
+      attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      originalEstimateSeconds,
+      remainingEstimateSeconds,
       watching: Boolean(fields.watches?.isWatching),
       mentionedMe,
     };
@@ -664,6 +730,12 @@ export class JiraCloudClient {
           'issuelinks',
           'parent',
           'watches',
+          'components',
+          'resolution',
+          'attachment',
+          'timetracking',
+          'environment',
+          'customfield_10010',
           'customfield_10014',
           'customfield_10015',
           'customfield_10016',
@@ -754,8 +826,20 @@ export class JiraCloudClient {
     if ('assignee' in patch) {
       fields.assignee = patch.assignee ? { accountId: patch.assignee.accountId } : null;
     }
+    if ('reporter' in patch && patch.reporter) {
+      fields.reporter = { accountId: patch.reporter.accountId };
+    }
     if ('epicKey' in patch) {
       fields.parent = patch.epicKey ? { key: patch.epicKey } : null;
+    }
+    if ('storyPoints' in patch) {
+      fields.customfield_10016 = patch.storyPoints ?? null;
+    }
+    if ('startDate' in patch) {
+      fields.customfield_10015 = patch.startDate || null;
+    }
+    if ('environment' in patch) {
+      fields.environment = patch.environment ? textToAdf(patch.environment) : null;
     }
 
     if (Object.keys(fields).length > 0) {
@@ -787,16 +871,26 @@ export class JiraCloudClient {
           isInternal: jsdComment.public === false || isInternal,
         };
       } catch {
-        // Fallback to standard Jira v3 comment endpoint if ticket is not a JSM request
+        // Fallback to Jira REST v3 comment with JSM sd.public.comment property
       }
     }
 
     const bodyAdf = textToAdf(bodyText);
+    const payload: Record<string, unknown> = { body: bodyAdf };
+    if (isInternal !== undefined) {
+      payload.properties = [
+        {
+          key: 'sd.public.comment',
+          value: { internal: isInternal },
+        },
+      ];
+    }
+
     const created = await this.requestSite<any>(
       `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment`,
       {
         method: 'POST',
-        body: JSON.stringify({ body: bodyAdf }),
+        body: JSON.stringify(payload),
       }
     );
 
@@ -806,8 +900,136 @@ export class JiraCloudClient {
       bodyAdf: created.body ?? bodyAdf,
       bodyText: adfToPlainText(created.body) || bodyText,
       created: String(created.created ?? new Date().toISOString()),
-      isInternal: false,
+      isInternal: created.jsdPublic === false || Boolean(isInternal),
     };
+  }
+
+  async searchAssignableUsers(issueKey: string, query = ''): Promise<UserRef[]> {
+    const qParam = query.trim() ? `&query=${encodeURIComponent(query.trim())}` : '';
+    const raw = await this.requestSite<any[]>(
+      `/rest/api/3/user/assignable/search?issueKey=${encodeURIComponent(issueKey)}&maxResults=50${qParam}`
+    );
+    return (Array.isArray(raw) ? raw : [])
+      .map(mapUser)
+      .filter((u): u is UserRef => u !== undefined);
+  }
+
+  async getIssueFull(issueKey: string): Promise<{ issue: Issue; assignableUsers: UserRef[] }> {
+    if (!this.cachedAccountId) {
+      try {
+        const meRaw = await this.requestSite<any>('/rest/api/3/myself');
+        const me = mapUser(meRaw);
+        if (me?.accountId) this.cachedAccountId = me.accountId;
+      } catch {
+        // optional
+      }
+    }
+
+    const encodedKey = encodeURIComponent(issueKey);
+    const [raw, assignableRes, jsdCommentsRes, slaRes, appRes] = await Promise.all([
+      this.requestSite<any>(`/rest/api/3/issue/${encodedKey}?expand=names,editmeta,changelog`),
+      this.searchAssignableUsers(issueKey).catch(() => [] as UserRef[]),
+      this.requestSite<{ values?: any[] }>(
+        `/rest/servicedeskapi/request/${encodedKey}/comment?limit=100`
+      ).catch(() => null),
+      this.requestSite<{ values?: any[] }>(
+        `/rest/servicedeskapi/request/${encodedKey}/sla`
+      ).catch(() => null),
+      this.requestSite<{ values?: any[] }>(
+        `/rest/servicedeskapi/request/${encodedKey}/approval`
+      ).catch(() => null),
+    ]);
+
+    const issue = this.normalizeIssue(raw, this.cachedAccountId);
+    issue.customFields = extractIssueDetailFields(
+      raw.fields ?? {},
+      raw.names ?? {},
+      raw.editmeta?.fields ?? {}
+    );
+    issue.hasSprintField = Boolean(raw.editmeta?.fields?.customfield_10020);
+    issue.hasStoryPointsField = Boolean(raw.editmeta?.fields?.customfield_10016);
+    issue.detailsLoaded = true;
+
+    const historiesRaw: any[] = raw.changelog?.histories ?? [];
+    if (Array.isArray(historiesRaw) && historiesRaw.length > 0) {
+      const parsedHistory: IssueHistoryItem[] = [];
+      for (const h of [...historiesRaw].reverse().slice(0, 30)) {
+        const author = mapUser(h.author) ?? { accountId: 'system', displayName: 'Jira User' };
+        const items: any[] = Array.isArray(h.items) ? h.items : [];
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx];
+          parsedHistory.push({
+            id: `${h.id}-${idx}`,
+            author,
+            field: String(item.field ?? 'Field'),
+            fromValue: item.fromString ? String(item.fromString) : undefined,
+            toValue: String(item.toString ?? item.to ?? ''),
+            created: String(h.created ?? ''),
+          });
+        }
+      }
+      issue.history = parsedHistory;
+    }
+
+    if (jsdCommentsRes && Array.isArray(jsdCommentsRes.values)) {
+      issue.serviceDeskId = issue.serviceDeskId || 'jsd';
+      const internalById = new Map<string, boolean>();
+      for (const jc of jsdCommentsRes.values) {
+        if (jc?.id !== undefined) {
+          internalById.set(String(jc.id), jc.public === false);
+        }
+      }
+      issue.comments = issue.comments.map((c) =>
+        internalById.has(c.id) ? { ...c, isInternal: internalById.get(c.id) } : c
+      );
+    }
+
+    if (slaRes && Array.isArray(slaRes.values)) {
+      issue.slas = slaRes.values.map(
+        (s): SlaMetric => ({
+          id: String(s.id),
+          name: String(s.name),
+          ongoingCycle: s.ongoingCycle
+            ? {
+                breached: Boolean(s.ongoingCycle.breached),
+                paused: Boolean(s.ongoingCycle.paused),
+                remainingMillis: Number(s.ongoingCycle.remainingTime?.millis ?? 0),
+                goalMillis: Number(s.ongoingCycle.goalDuration?.millis ?? 0),
+                elapsedMillis: Number(s.ongoingCycle.elapsedTime?.millis ?? 0),
+                startedAtMs: Date.now(),
+              }
+            : undefined,
+        })
+      );
+    }
+
+    if (appRes && Array.isArray(appRes.values) && appRes.values.length > 0) {
+      issue.approvals = appRes.values.map(
+        (a): ApprovalItem => ({
+          id: String(a.id),
+          name: String(a.name),
+          finalDecision: a.finalDecision ?? 'pending',
+          canAnswerApproval: Boolean(a.canAnswerApproval),
+          approvers: Array.isArray(a.approvers)
+            ? a.approvers.map((ap: any) => ({
+                user: mapUser(ap.approver) ?? { accountId: 'approver', displayName: 'Approver' },
+                decision: ap.approverDecision ?? 'pending',
+              }))
+            : [],
+        })
+      );
+    }
+
+    return { issue, assignableUsers: assignableRes };
+  }
+
+  async updateIssueField(issueKey: string, fieldKey: string, value: unknown): Promise<Issue> {
+    await this.requestSite(`/rest/api/3/issue/${encodeURIComponent(issueKey)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ fields: { [fieldKey]: value } }),
+    });
+    const full = await this.getIssueFull(issueKey);
+    return full.issue;
   }
 
   async addWorklog(issueKey: string, timeSpentSeconds: number, comment: string): Promise<WorklogEntry> {
@@ -1697,7 +1919,15 @@ export class JiraCloudClient {
         warnings.push('JSM Service Desk queues unavailable.');
       }
 
-      // Enrich JSM issues with SLA & Approvals (prioritizing current user's assigned JSM items first)
+      // Tag issues belonging to a discovered JSM Service Desk with serviceDeskId & enrich SLAs/Approvals
+      const deskIdByProject = new Map(serviceDesks.map((d) => [d.projectKey, d.id]));
+      for (const issue of issues) {
+        if (!issue.serviceDeskId) {
+          const did = deskIdByProject.get(issue.projectKey);
+          if (did) issue.serviceDeskId = did;
+        }
+      }
+
       const sdKeys = new Set(serviceDesks.map((d) => d.projectKey));
       const jsmIssues = issues
         .filter((i) => sdKeys.has(i.projectKey))

@@ -31,6 +31,7 @@ import type {
   ImportedDashboard,
   Issue,
   IssueComment,
+  IssueDetailField,
   IssueStatus,
   JiraConnectionConfig,
   JiraDashboardSummary,
@@ -49,6 +50,7 @@ import type {
   WorkspaceMode,
 } from '../shared/types';
 import { formatDuration } from '../utils/formatters';
+import { buildJiraFieldUpdatePayload } from '../shared/issueFieldUtils';
 import {
   DEFAULT_LIVE_WATCH,
   detectLiveWatchAlerts,
@@ -102,7 +104,9 @@ interface AppState {
 
   selectedIssueKey: string | null;
   issueDetailLoading: boolean;
+  issueFullHydrating: boolean;
   issueDetailError: string | null;
+  issueAssignableUsersByKey: Record<string, UserRef[]>;
   selectedAssetId: string | null;
   activeAssetSchemaId: string | null;
 
@@ -139,6 +143,13 @@ interface AppState {
   // Issue actions
   transitionIssueStatus: (issueKey: string, nextStatus: IssueStatus, liveTransitionId?: string) => Promise<void>;
   updateIssue: (issueKey: string, patch: Partial<Issue>) => Promise<void>;
+  loadIssueFull: (issueKey: string) => Promise<void>;
+  updateIssueCustomField: (
+    issueKey: string,
+    field: IssueDetailField,
+    nextValue: unknown,
+    displayValue: string
+  ) => Promise<boolean>;
   createIssue: (input: CreateIssueInput) => Promise<Issue | null>;
   addComment: (issueKey: string, bodyText: string, isInternal?: boolean) => Promise<void>;
   addWorklog: (issueKey: string, timeSpentSeconds: number, comment: string) => Promise<void>;
@@ -332,9 +343,23 @@ function mergeIssuesByKey(existing: Issue[], incoming: Issue[]): Issue[] {
     const mergedQueueIds = Array.from(
       new Set([...(item.queueIds ?? []), ...(replacement.queueIds ?? [])])
     );
-    return mergedQueueIds.length > 0
-      ? { ...replacement, queueIds: mergedQueueIds }
-      : replacement;
+    const keepHydrated = Boolean(item.detailsLoaded && !replacement.detailsLoaded);
+    return {
+      ...replacement,
+      linkedAssetIds:
+        replacement.linkedAssetIds.length > 0 ? replacement.linkedAssetIds : item.linkedAssetIds,
+      serviceDeskId: replacement.serviceDeskId ?? item.serviceDeskId,
+      queueIds: mergedQueueIds.length > 0 ? mergedQueueIds : undefined,
+      customFields: keepHydrated ? item.customFields : replacement.customFields,
+      attachments: keepHydrated ? item.attachments : replacement.attachments,
+      history:
+        replacement.history.length > 0 ? replacement.history : item.history,
+      hasSprintField: keepHydrated ? item.hasSprintField : replacement.hasSprintField,
+      hasStoryPointsField: keepHydrated
+        ? item.hasStoryPointsField
+        : replacement.hasStoryPointsField,
+      detailsLoaded: keepHydrated ? true : replacement.detailsLoaded,
+    };
   });
   for (const item of incoming) {
     if (!seen.has(item.key)) {
@@ -384,7 +409,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   selectedIssueKey: null,
   issueDetailLoading: false,
+  issueFullHydrating: false,
   issueDetailError: null,
+  issueAssignableUsersByKey: {},
   selectedAssetId: initialDemo.assetObjects[8]?.id ?? null,
   activeAssetSchemaId: initialDemo.assetSchemas[0]?.id ?? null,
 
@@ -943,6 +970,110 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  loadIssueFull: async (issueKey) => {
+    if (get().workspaceMode !== 'live' || !issueKey) return;
+    set({ issueFullHydrating: true });
+    const res = await dataService.getIssueFullLive(issueKey);
+    if (!res.ok || !res.issue) {
+      set({ issueFullHydrating: false });
+      return;
+    }
+
+    const hydrated = res.issue;
+    const assignable = res.assignableUsers ?? [];
+
+    set((s) => {
+      const mergedUsersMap = new Map(s.users.map((u) => [u.accountId, u]));
+      for (const u of assignable) {
+        mergedUsersMap.set(u.accountId, u);
+      }
+      return {
+        issueFullHydrating: false,
+        users: Array.from(mergedUsersMap.values()),
+        issueAssignableUsersByKey: {
+          ...s.issueAssignableUsersByKey,
+          [issueKey]: assignable,
+        },
+        issues: mergeIssuesByKey(s.issues, [hydrated]),
+      };
+    });
+  },
+
+  updateIssueCustomField: async (issueKey, field, nextValue, displayValue) => {
+    const prev = get().issues;
+    const nowIso = new Date().toISOString();
+    const user = get().currentUser;
+
+    set((s) => ({
+      issues: s.issues.map((iss) => {
+        if (iss.key !== issueKey) return iss;
+        const prevFields = iss.customFields ?? [];
+        const exists = prevFields.some((f) => f.key === field.key);
+        const updatedField: IssueDetailField = {
+          ...field,
+          displayValue,
+          rawValue: nextValue,
+        };
+        const nextFields = exists
+          ? prevFields.map((f) => (f.key === field.key ? updatedField : f))
+          : [...prevFields, updatedField];
+
+        return {
+          ...iss,
+          updated: nowIso,
+          components:
+            field.key === 'components'
+              ? displayValue
+                  .split(',')
+                  .map((x) => x.trim())
+                  .filter(Boolean)
+              : iss.components,
+          environment: field.key === 'environment' ? displayValue || undefined : iss.environment,
+          customFields: nextFields,
+          history: [
+            {
+              id: `hist-${Date.now()}`,
+              author: user,
+              field: field.name,
+              fromValue: field.displayValue || undefined,
+              toValue: displayValue || '(cleared)',
+              created: nowIso,
+            },
+            ...iss.history,
+          ],
+        };
+      }),
+    }));
+
+    if (get().workspaceMode === 'live') {
+      const payload = buildJiraFieldUpdatePayload(field, nextValue);
+      const res = await dataService.updateIssueFieldLive(issueKey, field.key, payload);
+      if (!res.ok) {
+        set({ issues: prev });
+        get().pushToast({
+          type: 'error',
+          title: `Failed to update ${field.name}`,
+          description: res.error,
+        });
+        return false;
+      }
+      if (res.issue) {
+        set((s) => ({
+          issues: mergeIssuesByKey(s.issues, [res.issue!]),
+        }));
+      }
+    } else {
+      persistIfDemo(get());
+    }
+
+    get().pushToast({
+      type: 'success',
+      title: `Updated ${field.name}`,
+      description: displayValue ? `${issueKey} · ${displayValue}` : `${issueKey} · cleared`,
+    });
+    return true;
+  },
+
   createIssue: async (input) => {
     if (get().workspaceMode === 'live') {
       const res = await dataService.createIssueLive(input);
@@ -1060,13 +1191,22 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().pushToast({ type: 'error', title: 'Comment failed', description: res.error });
         return;
       }
+      const savedComment: IssueComment = {
+        ...res.comment,
+        isInternal: res.comment.isInternal ?? isInternal,
+      };
       set((s) => ({
         issues: s.issues.map((i) =>
           i.key === issueKey
-            ? { ...i, comments: [...i.comments, res.comment!], updated: new Date().toISOString() }
+            ? { ...i, comments: [...i.comments, savedComment], updated: new Date().toISOString() }
             : i
         ),
       }));
+      get().pushToast({
+        type: 'success',
+        title: savedComment.isInternal ? 'Internal note added' : 'Comment posted',
+        description: issueKey,
+      });
       return;
     }
 

@@ -381,6 +381,42 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('jira:getIssueFull', async (_event, issueKey: string) => {
+    try {
+      const { client } = getLiveClient();
+      const res = await client.getIssueFull(issueKey);
+      return { ok: true, issue: res.issue, assignableUsers: res.assignableUsers };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? 'Failed to load issue details.' };
+    }
+  });
+
+  ipcMain.handle(
+    'jira:updateIssueField',
+    async (_event, issueKey: string, fieldKey: string, value: unknown) => {
+      try {
+        const { client } = getLiveClient();
+        const issue = await client.updateIssueField(issueKey, fieldKey, value);
+        return { ok: true, issue };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Failed to update issue field.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:searchAssignableUsers',
+    async (_event, issueKey: string, query?: string) => {
+      try {
+        const { client } = getLiveClient();
+        const users = await client.searchAssignableUsers(issueKey, query);
+        return { ok: true, users };
+      } catch (err: any) {
+        return { ok: false, users: [], error: err?.message ?? 'Failed to load assignable users.' };
+      }
+    }
+  );
+
   ipcMain.handle('jira:getTransitions', async (_event, issueKey: string) => {
     try {
       const { client } = getLiveClient();

@@ -271,6 +271,33 @@ export const dataService = {
     return res.ok ? res.transitions : [];
   },
 
+  async getIssueFullLive(
+    issueKey: string
+  ): Promise<{ ok: boolean; issue?: Issue; assignableUsers?: UserRef[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.getIssueFull(issueKey);
+  },
+
+  async updateIssueFieldLive(
+    issueKey: string,
+    fieldKey: string,
+    value: unknown
+  ): Promise<{ ok: boolean; issue?: Issue; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.updateIssueField(issueKey, fieldKey, value);
+  },
+
+  async searchAssignableUsersLive(
+    issueKey: string,
+    query?: string
+  ): Promise<{ ok: boolean; users: UserRef[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, users: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.searchAssignableUsers(issueKey, query);
+  },
+
   async transitionIssueLive(issueKey: string, transitionId: string): Promise<{ ok: boolean; error?: string }> {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
