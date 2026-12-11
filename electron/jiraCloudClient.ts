@@ -1,0 +1,1895 @@
+import { adfToPlainText, textToAdf } from '../src/shared/adf';
+import type {
+  ApprovalItem,
+  AssetAttributeKind,
+  AssetAttributeValue,
+  AssetObject,
+  AssetObjectType,
+  AssetSchema,
+  AssetSearchResponse,
+  AssetStatus,
+  AssetTypeAttributeDef,
+  Board,
+  ConnectionTestResult,
+  CreateAssetInput,
+  CreateIssueInput,
+  GadgetKind,
+  ImportedDashboard,
+  ImportedDashboardGadget,
+  Issue,
+  IssueComment,
+  IssueLink,
+  IssueStatus,
+  IssueTransitionOption,
+  IssueTypeName,
+  JiraDashboardSummary,
+  LiveWorkspaceSyncResult,
+  PriorityName,
+  Project,
+  SavedFilter,
+  ServiceDesk,
+  ServiceQueue,
+  SlaMetric,
+  Sprint,
+  StatusCategory,
+  SubtaskRef,
+  UserRef,
+  WorklogEntry,
+} from '../src/shared/types';
+
+export interface JiraClientCredentials {
+  siteUrl: string;
+  email: string;
+  apiToken: string;
+  assetsWorkspaceId?: string;
+  cloudId?: string;
+}
+
+const AVATAR_PALETTE = ['#3B82F6', '#8B5CF6', '#10B981', '#F59E0B', '#EC4899', '#06B6D4'];
+
+function pickAvatarColor(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return AVATAR_PALETTE[hash % AVATAR_PALETTE.length];
+}
+
+export function normalizeSiteUrl(raw: string): string {
+  let trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+    trimmed = `https://${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
+export function ensureBoundedJql(jql: string, fallbackProjectKeys?: string[]): string {
+  const trimmed = jql.trim();
+  const orderOnlyMatch = /^(ORDER\s+BY\s+.+)$/i.exec(trimmed);
+  if (!trimmed || orderOnlyMatch) {
+    const orderClause = orderOnlyMatch ? orderOnlyMatch[1] : 'ORDER BY updated DESC';
+    if (fallbackProjectKeys && fallbackProjectKeys.length > 0) {
+      const quoted = fallbackProjectKeys
+        .slice(0, 25)
+        .map((k) => `"${k.replace(/"/g, '')}"`)
+        .join(', ');
+      return `project IN (${quoted}) AND updated >= -180d ${orderClause}`;
+    }
+    return `updated >= -180d ${orderClause}`;
+  }
+  return trimmed;
+}
+
+function mapStatusCategory(key?: string): StatusCategory {
+  if (key === 'done') return 'done';
+  if (key === 'indeterminate') return 'indeterminate';
+  return 'todo';
+}
+
+function mapPriority(name?: string): PriorityName {
+  if (name === 'Highest' || name === 'High' || name === 'Medium' || name === 'Low' || name === 'Lowest') {
+    return name;
+  }
+  if (name === 'Critical' || name === 'Blocker') return 'Highest';
+  if (name === 'Major') return 'High';
+  if (name === 'Minor') return 'Low';
+  if (name === 'Trivial') return 'Lowest';
+  return 'Medium';
+}
+
+export function mapIssueType(name?: string): IssueTypeName {
+  const valid: IssueTypeName[] = [
+    'Epic',
+    'Story',
+    'Task',
+    'Bug',
+    'Incident',
+    'Service Request',
+    'Change',
+    'Subtask',
+  ];
+  if (name && valid.includes(name as IssueTypeName)) {
+    return name as IssueTypeName;
+  }
+  if (name?.toLowerCase().includes('epic')) return 'Epic';
+  if (name?.toLowerCase().includes('sub')) return 'Subtask';
+  if (name?.toLowerCase().includes('incident')) return 'Incident';
+  if (name?.toLowerCase().includes('service')) return 'Service Request';
+  if (name?.toLowerCase().includes('change')) return 'Change';
+  return 'Task';
+}
+
+function mapUser(raw: any): UserRef | undefined {
+  if (!raw || !raw.accountId) return undefined;
+  return {
+    accountId: String(raw.accountId),
+    displayName: String(raw.displayName ?? raw.emailAddress ?? 'Unknown User'),
+    emailAddress: raw.emailAddress ? String(raw.emailAddress) : undefined,
+    avatarUrl: raw.avatarUrls?.['48x48'] ?? raw.avatarUrls?.['32x32'],
+    avatarColor: pickAvatarColor(String(raw.accountId)),
+  };
+}
+
+function extractErrorMessage(status: number, bodyText: string, endpointLabel?: string): string {
+  const ctx = endpointLabel ? ` (${endpointLabel})` : '';
+  try {
+    const parsed = JSON.parse(bodyText);
+    if (Array.isArray(parsed.errorMessages) && parsed.errorMessages.length > 0) {
+      return `HTTP ${status}${ctx}: ${parsed.errorMessages.join('; ')}`;
+    }
+    if (parsed.message) {
+      return `HTTP ${status}${ctx}: ${parsed.message}`;
+    }
+    if (parsed.errors && typeof parsed.errors === 'object') {
+      const vals = Object.entries(parsed.errors).map(([k, v]) => `${k}: ${v}`);
+      if (vals.length > 0) return `HTTP ${status}${ctx}: ${vals.join('; ')}`;
+    }
+  } catch {
+    // ignore JSON parse failure
+  }
+  if (status === 401) {
+    return `Authentication failed (HTTP 401${ctx}). Verify your email and Atlassian API token.`;
+  }
+  if (status === 403) {
+    return `Access denied (HTTP 403${ctx}). Your account lacks permission for this Jira resource.`;
+  }
+  if (status === 404) {
+    return `Endpoint or resource not found (HTTP 404${ctx}). Check your Jira site URL.`;
+  }
+  if (status === 429) {
+    return `Jira Cloud rate limit reached (HTTP 429${ctx}). Please retry in a moment.`;
+  }
+  return `Jira API request failed (HTTP ${status}${ctx}): ${bodyText.slice(0, 200)}`;
+}
+
+const SERIAL_ATTR_REGEX = /serial|service.?tag|s\/n|asset.?tag|imei|barcode/i;
+
+export function buildSerialAqlCandidates(
+  query: string,
+  discoveredAttrNames: string[],
+  schemaId?: string
+): string[] {
+  const safe = query.trim().replace(/"/g, '\\"');
+  if (!safe) return [];
+
+  const prefix = schemaId ? `objectSchemaId = ${schemaId} AND ` : '';
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+
+  const push = (ql: string) => {
+    if (!seen.has(ql)) {
+      seen.add(ql);
+      candidates.push(ql);
+    }
+  };
+
+  for (const attrName of discoveredAttrNames) {
+    const cleanAttr = attrName.replace(/"/g, '\\"');
+    push(`${prefix}"${cleanAttr}" LIKE "${safe}"`);
+  }
+
+  for (const common of ['Serial Number', 'Serial', 'SerialNumber', 'Service Tag', 'Asset Tag']) {
+    if (!discoveredAttrNames.some((n) => n.toLowerCase() === common.toLowerCase())) {
+      push(`${prefix}"${common}" LIKE "${safe}"`);
+    }
+  }
+
+  if (/^[A-Za-z][A-Za-z0-9]*-\d+$/.test(safe)) {
+    push(`${prefix}Key = "${safe.toUpperCase()}"`);
+  }
+
+  push(`${prefix}Name LIKE "${safe}"`);
+  push(`${prefix}anyAttribute LIKE "${safe}"`);
+
+  return candidates;
+}
+
+export function classifyGadgetKind(
+  moduleKey?: string,
+  uri?: string,
+  title?: string,
+  config?: Record<string, unknown>
+): GadgetKind {
+  const hay = `${moduleKey ?? ''} ${uri ?? ''} ${title ?? ''}`.toLowerCase();
+  if (hay.includes('two-dimensional') || hay.includes('2d') || config?.xstattype || config?.ystattype) {
+    return 'two-dimensional';
+  }
+  if (hay.includes('pie-chart') || hay.includes('piechart') || hay.includes('pie chart')) {
+    return 'pie-chart';
+  }
+  if (hay.includes('created-vs-resolved') || hay.includes('createdvsresolved')) {
+    return 'created-vs-resolved';
+  }
+  if (hay.includes('assigned-to-me') || hay.includes('assignedtome') || hay.includes('assigned to me')) {
+    return 'assigned-to-me';
+  }
+  if (hay.includes('in-progress') || hay.includes('inprogress')) {
+    return 'in-progress';
+  }
+  if (hay.includes('issue-statistics') || hay.includes('stats-gadget') || hay.includes('statistics')) {
+    return 'issue-stats';
+  }
+  if (hay.includes('filter-results') || hay.includes('filterresults') || config?.filterId) {
+    return 'filter-results';
+  }
+  if (hay.includes('text') || hay.includes('rich-text') || hay.includes('introduction')) {
+    return 'text';
+  }
+  return 'generic';
+}
+
+function adfContainsMention(node: unknown, accountId?: string): boolean {
+  if (!accountId || !node || typeof node !== 'object') return false;
+  const candidate = node as { type?: unknown; attrs?: { id?: unknown }; content?: unknown[] };
+  if (candidate.type === 'mention' && String(candidate.attrs?.id ?? '') === accountId) {
+    return true;
+  }
+  if (Array.isArray(candidate.content)) {
+    return candidate.content.some((child) => adfContainsMention(child, accountId));
+  }
+  return false;
+}
+
+export function mergeDeduplicatedIssues(groups: Issue[][]): Issue[] {
+  const byKey = new Map<string, Issue>();
+  for (const group of groups) {
+    for (const issue of group) {
+      const existing = byKey.get(issue.key);
+      if (!existing) {
+        byKey.set(issue.key, issue);
+      } else {
+        byKey.set(issue.key, {
+          ...existing,
+          watching: Boolean(existing.watching || issue.watching),
+          mentionedMe: Boolean(existing.mentionedMe || issue.mentionedMe),
+        });
+      }
+    }
+  }
+  return Array.from(byKey.values()).sort(
+    (a, b) => new Date(b.updated).getTime() - new Date(a.updated).getTime()
+  );
+}
+
+export function mapJiraAttributeDef(
+  raw: any,
+  objectTypeId: string,
+  statusTypes: Array<{ id: string; name: string }> = []
+): AssetTypeAttributeDef {
+  const name = String(raw.name ?? `Attribute ${raw.id ?? ''}`);
+  const rawType = Number(raw.type ?? 0);
+  const defaultTypeId = Number(raw.defaultType?.id ?? raw.defaultTypeId ?? 0);
+
+  let kind: AssetAttributeKind = 'text';
+  if (rawType === 1) kind = 'reference';
+  else if (rawType === 2) kind = 'user';
+  else if (rawType === 7) kind = 'status';
+  else if (rawType === 0) {
+    if (defaultTypeId === 1 || defaultTypeId === 3) kind = 'number';
+    else if (defaultTypeId === 2) kind = 'boolean';
+    else if (defaultTypeId === 4 || defaultTypeId === 5 || defaultTypeId === 6) kind = 'date';
+    else if (defaultTypeId === 7) kind = 'url';
+    else if (defaultTypeId === 8) kind = 'email';
+    else if (defaultTypeId === 9) kind = 'textarea';
+    else if (defaultTypeId === 10) kind = 'select';
+  }
+
+  const systemReadOnlyNames = ['key', 'created', 'updated'];
+  const editable =
+    raw.editable !== false &&
+    raw.system !== true &&
+    !systemReadOnlyNames.includes(name.toLowerCase());
+
+  const options =
+    typeof raw.options === 'string' && raw.options.trim().length > 0
+      ? raw.options
+          .split(',')
+          .map((s: string) => s.trim())
+          .filter(Boolean)
+      : Array.isArray(raw.options)
+      ? raw.options.map(String)
+      : undefined;
+
+  let statusOptions: Array<{ id: string; name: string }> | undefined;
+  if (kind === 'status' && statusTypes.length > 0) {
+    const allowedIds = Array.isArray(raw.typeValueMulti)
+      ? raw.typeValueMulti.map(String)
+      : undefined;
+    statusOptions =
+      allowedIds && allowedIds.length > 0
+        ? statusTypes.filter((st) => allowedIds.includes(st.id))
+        : statusTypes;
+    if (statusOptions.length === 0) statusOptions = statusTypes;
+  }
+
+  const maxCardinality = Number(raw.maximumCardinality ?? 1);
+
+  return {
+    id: String(raw.id),
+    objectTypeId: String(raw.objectType?.id ?? objectTypeId),
+    name,
+    description: raw.description ? String(raw.description) : undefined,
+    kind,
+    editable,
+    required: Number(raw.minimumCardinality ?? 0) >= 1,
+    multiValue: maxCardinality === -1 || maxCardinality > 1,
+    options,
+    statusOptions,
+    referenceObjectTypeId: raw.referenceObjectTypeId
+      ? String(raw.referenceObjectTypeId)
+      : raw.typeValue
+      ? String(raw.typeValue)
+      : undefined,
+  };
+}
+
+export class JiraCloudClient {
+  private readonly siteUrl: string;
+  private readonly authHeader: string;
+  private cloudId?: string;
+  private assetsWorkspaceId?: string;
+  private attributeNameById = new Map<string, string>();
+  private serialAttrNamesBySchema = new Map<string, string[]>();
+  private allSerialAttrNames = new Set<string>();
+  private statusTypesCache: Array<{ id: string; name: string }> | null = null;
+  private objectTypeAttrsCache = new Map<string, AssetTypeAttributeDef[]>();
+
+  constructor(creds: JiraClientCredentials) {
+    this.siteUrl = normalizeSiteUrl(creds.siteUrl);
+    const tokenB64 = Buffer.from(`${creds.email.trim()}:${creds.apiToken}`, 'utf8').toString('base64');
+    this.authHeader = `Basic ${tokenB64}`;
+    this.cloudId = creds.cloudId;
+    this.assetsWorkspaceId = creds.assetsWorkspaceId;
+  }
+
+  private async requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
+    let endpointLabel = url;
+    try {
+      endpointLabel = new URL(url).pathname;
+    } catch {
+      // keep raw
+    }
+
+    const res = await fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(30000),
+      headers: {
+        Authorization: this.authHeader,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        ...(init.headers ?? {}),
+      },
+    });
+
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(extractErrorMessage(res.status, text, endpointLabel));
+    }
+    if (!text) return {} as T;
+    return JSON.parse(text) as T;
+  }
+
+  private async requestSite<T>(path: string, init: RequestInit = {}): Promise<T> {
+    return this.requestJson<T>(`${this.siteUrl}${path}`, init);
+  }
+
+  private async discoverMetadata(): Promise<{ cloudId?: string; assetsWorkspaceId?: string }> {
+    if (!this.cloudId) {
+      try {
+        const tenant = await this.requestSite<{ cloudId?: string }>('/_edge/tenant_info');
+        if (tenant?.cloudId) this.cloudId = tenant.cloudId;
+      } catch {
+        // Optional endpoint
+      }
+    }
+
+    if (!this.assetsWorkspaceId) {
+      try {
+        const wsResp = await this.requestSite<{ values?: Array<{ workspaceId: string }> }>(
+          '/rest/servicedeskapi/assets/workspace'
+        );
+        const firstId = wsResp?.values?.[0]?.workspaceId;
+        if (firstId) this.assetsWorkspaceId = firstId;
+      } catch {
+        // JSM Assets may not be enabled on all sites
+      }
+    }
+
+    return { cloudId: this.cloudId, assetsWorkspaceId: this.assetsWorkspaceId };
+  }
+
+  private async requestAssets<T>(workspaceId: string, path: string, init: RequestInit = {}): Promise<T> {
+    const primaryUrl = `https://api.atlassian.com/jsm/assets/workspace/${workspaceId}/v1${path}`;
+    try {
+      return await this.requestJson<T>(primaryUrl, init);
+    } catch (err) {
+      if (this.cloudId) {
+        const fallbackUrl = `https://api.atlassian.com/ex/jira/${this.cloudId}/jsm/assets/workspace/${workspaceId}/v1${path}`;
+        return await this.requestJson<T>(fallbackUrl, init);
+      }
+      throw err;
+    }
+  }
+
+  async testConnection(): Promise<ConnectionTestResult> {
+    const warnings: string[] = [];
+    try {
+      const meRaw = await this.requestSite<any>('/rest/api/3/myself');
+      const user = mapUser(meRaw);
+      const meta = await this.discoverMetadata();
+
+      let projectCount = 0;
+      let boardCount = 0;
+      let serviceDeskCount = 0;
+      let assetSchemaCount = 0;
+
+      try {
+        const proj = await this.requestSite<any>('/rest/api/3/project/search?maxResults=50');
+        projectCount = Array.isArray(proj.values) ? proj.values.length : 0;
+      } catch (e: any) {
+        warnings.push(`Projects check: ${e.message}`);
+      }
+
+      try {
+        const boards = await this.requestSite<any>('/rest/agile/1.0/board?maxResults=50');
+        boardCount = Array.isArray(boards.values) ? boards.values.length : 0;
+      } catch {
+        warnings.push('Jira Software Agile API unavailable or no boards found.');
+      }
+
+      try {
+        const desks = await this.requestSite<any>('/rest/servicedeskapi/servicedesk');
+        serviceDeskCount = Array.isArray(desks.values) ? desks.values.length : 0;
+      } catch {
+        warnings.push('JSM Service Desk API unavailable on this site.');
+      }
+
+      if (meta.assetsWorkspaceId) {
+        try {
+          const schemas = await this.requestAssets<any>(meta.assetsWorkspaceId, '/objectschema/list');
+          assetSchemaCount = Array.isArray(schemas.values) ? schemas.values.length : 0;
+        } catch (e: any) {
+          warnings.push(`Assets schema discovery warning: ${e.message}`);
+        }
+      } else {
+        warnings.push('No JSM Assets workspace detected (Assets module optional).');
+      }
+
+      return {
+        ok: true,
+        user,
+        cloudId: meta.cloudId,
+        assetsWorkspaceId: meta.assetsWorkspaceId,
+        projectCount,
+        boardCount,
+        serviceDeskCount,
+        assetSchemaCount,
+        warnings,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err?.message ?? 'Failed to connect to Jira Cloud.',
+      };
+    }
+  }
+
+  private normalizeIssue(raw: any, currentAccountId?: string): Issue {
+    const fields = raw.fields ?? {};
+    const statusRaw = fields.status ?? {};
+    const status: IssueStatus = {
+      id: String(statusRaw.id ?? '1'),
+      name: String(statusRaw.name ?? 'To Do'),
+      category: mapStatusCategory(statusRaw.statusCategory?.key),
+    };
+
+    const reporter = mapUser(fields.reporter) ?? {
+      accountId: 'unknown',
+      displayName: 'System',
+      avatarColor: '#64748B',
+    };
+
+    const commentsRaw: any[] = fields.comment?.comments ?? [];
+    const comments: IssueComment[] = commentsRaw.map((c) => ({
+      id: String(c.id),
+      author: mapUser(c.author) ?? reporter,
+      bodyAdf: c.body,
+      bodyText: adfToPlainText(c.body),
+      created: String(c.created ?? new Date().toISOString()),
+      isInternal: c.jsdPublic === false,
+    }));
+
+    const worklogsRaw: any[] = fields.worklog?.worklogs ?? [];
+    const worklogs: WorklogEntry[] = worklogsRaw.map((w) => ({
+      id: String(w.id),
+      author: mapUser(w.author) ?? reporter,
+      timeSpentSeconds: Number(w.timeSpentSeconds ?? 0),
+      timeSpentLabel: String(w.timeSpent ?? `${Math.round((w.timeSpentSeconds ?? 0) / 60)}m`),
+      started: String(w.started ?? w.created ?? new Date().toISOString()),
+      comment: adfToPlainText(w.comment) || 'Logged time',
+    }));
+
+    const subtasksRaw: any[] = fields.subtasks ?? [];
+    const subtasks: SubtaskRef[] = subtasksRaw.map((s) => ({
+      id: String(s.id),
+      key: String(s.key),
+      summary: String(s.fields?.summary ?? ''),
+      status: {
+        id: String(s.fields?.status?.id ?? '1'),
+        name: String(s.fields?.status?.name ?? 'To Do'),
+        category: mapStatusCategory(s.fields?.status?.statusCategory?.key),
+      },
+      assignee: mapUser(s.fields?.assignee),
+    }));
+
+    const issueLinksRaw: any[] = fields.issuelinks ?? [];
+    const issueLinks: IssueLink[] = issueLinksRaw
+      .map((link) => {
+        const isOutward = Boolean(link.outwardIssue);
+        const target = isOutward ? link.outwardIssue : link.inwardIssue;
+        if (!target) return null;
+        return {
+          id: String(link.id),
+          type: String(isOutward ? link.type?.outward ?? 'relates to' : link.type?.inward ?? 'relates to'),
+          direction: isOutward ? 'outward' : 'inward',
+          issueKey: String(target.key),
+          summary: String(target.fields?.summary ?? ''),
+          status: {
+            id: String(target.fields?.status?.id ?? '1'),
+            name: String(target.fields?.status?.name ?? 'To Do'),
+            category: mapStatusCategory(target.fields?.status?.statusCategory?.key),
+          },
+        } satisfies IssueLink;
+      })
+      .filter((x): x is IssueLink => x !== null);
+
+    const activeSprintRaw = Array.isArray(fields.customfield_10020)
+      ? fields.customfield_10020.find((sp: any) => sp.state === 'active') ?? fields.customfield_10020[0]
+      : undefined;
+
+    const epicKey =
+      typeof fields.parent?.key === 'string' &&
+      (fields.parent?.fields?.issuetype?.hierarchyLevel === 1 ||
+        String(fields.parent?.fields?.issuetype?.name ?? '')
+          .toLowerCase()
+          .includes('epic'))
+        ? fields.parent.key
+        : typeof fields.customfield_10014 === 'string'
+        ? fields.customfield_10014
+        : undefined;
+
+    const mentionedMe = currentAccountId
+      ? adfContainsMention(fields.description, currentAccountId) ||
+        commentsRaw.some((c) => adfContainsMention(c.body, currentAccountId))
+      : false;
+
+    return {
+      id: String(raw.id),
+      key: String(raw.key),
+      projectKey: String(fields.project?.key ?? String(raw.key).split('-')[0]),
+      summary: String(fields.summary ?? ''),
+      descriptionAdf: fields.description,
+      descriptionText: adfToPlainText(fields.description),
+      status,
+      priority: mapPriority(fields.priority?.name),
+      issueType: mapIssueType(fields.issuetype?.name),
+      assignee: mapUser(fields.assignee),
+      reporter,
+      labels: Array.isArray(fields.labels) ? fields.labels.map(String) : [],
+      created: String(fields.created ?? new Date().toISOString()),
+      updated: String(fields.updated ?? new Date().toISOString()),
+      startDate: fields.customfield_10015 ? String(fields.customfield_10015) : undefined,
+      dueDate: fields.duedate ? String(fields.duedate) : undefined,
+      storyPoints: typeof fields.customfield_10016 === 'number' ? fields.customfield_10016 : undefined,
+      sprintId: activeSprintRaw?.id ? String(activeSprintRaw.id) : undefined,
+      epicKey,
+      linkedAssetIds: [],
+      comments,
+      worklogs,
+      subtasks,
+      issueLinks,
+      history: [],
+      watching: Boolean(fields.watches?.isWatching),
+      mentionedMe,
+    };
+  }
+
+  async searchIssues(jql: string, maxResults = 100, currentAccountId?: string): Promise<Issue[]> {
+    const collected: Issue[] = [];
+    let nextPageToken: string | undefined;
+    let guard = 0;
+    const boundedJql = ensureBoundedJql(jql);
+
+    do {
+      const body: Record<string, unknown> = {
+        jql: boundedJql,
+        maxResults: Math.min(maxResults - collected.length, 100),
+        fields: [
+          'summary',
+          'description',
+          'status',
+          'priority',
+          'issuetype',
+          'assignee',
+          'reporter',
+          'project',
+          'labels',
+          'created',
+          'updated',
+          'duedate',
+          'comment',
+          'worklog',
+          'subtasks',
+          'issuelinks',
+          'parent',
+          'watches',
+          'customfield_10014',
+          'customfield_10015',
+          'customfield_10016',
+          'customfield_10020',
+        ],
+      };
+      if (nextPageToken) body.nextPageToken = nextPageToken;
+
+      const resp = await this.requestSite<{
+        issues?: any[];
+        nextPageToken?: string;
+        isLast?: boolean;
+      }>('/rest/api/3/search/jql', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+
+      const batch = Array.isArray(resp.issues)
+        ? resp.issues.map((item) => this.normalizeIssue(item, currentAccountId))
+        : [];
+      collected.push(...batch);
+      nextPageToken = resp.isLast ? undefined : resp.nextPageToken;
+      guard++;
+    } while (nextPageToken && collected.length < maxResults && guard < 6);
+
+    return collected;
+  }
+
+  async getTransitions(issueKey: string): Promise<IssueTransitionOption[]> {
+    const resp = await this.requestSite<{ transitions?: any[] }>(
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/transitions`
+    );
+    return (resp.transitions ?? []).map((t) => ({
+      id: String(t.id),
+      name: String(t.name),
+      toStatus: {
+        id: String(t.to?.id ?? t.id),
+        name: String(t.to?.name ?? t.name),
+        category: mapStatusCategory(t.to?.statusCategory?.key),
+      },
+    }));
+  }
+
+  async transitionIssue(issueKey: string, transitionId: string): Promise<void> {
+    await this.requestSite(`/rest/api/3/issue/${encodeURIComponent(issueKey)}/transitions`, {
+      method: 'POST',
+      body: JSON.stringify({ transition: { id: transitionId } }),
+    });
+  }
+
+  async createIssue(input: CreateIssueInput): Promise<Issue> {
+    const fields: Record<string, unknown> = {
+      project: { key: input.projectKey },
+      issuetype: { name: input.issueType },
+      summary: input.summary,
+      description: textToAdf(input.descriptionText),
+      priority: { name: input.priority },
+      labels: input.labels,
+    };
+    if (input.assigneeAccountId) {
+      fields.assignee = { accountId: input.assigneeAccountId };
+    }
+    if (input.dueDate) {
+      fields.duedate = input.dueDate;
+    }
+    if (input.epicKey) {
+      fields.parent = { key: input.epicKey };
+    }
+
+    const created = await this.requestSite<{ id: string; key: string }>('/rest/api/3/issue', {
+      method: 'POST',
+      body: JSON.stringify({ fields }),
+    });
+
+    const fetched = await this.searchIssues(`key = "${created.key}"`, 1);
+    if (fetched.length > 0) return fetched[0];
+
+    throw new Error(`Issue ${created.key} created but could not be reloaded.`);
+  }
+
+  async updateIssue(issueKey: string, patch: Partial<Issue>): Promise<void> {
+    const fields: Record<string, unknown> = {};
+    if (patch.summary !== undefined) fields.summary = patch.summary;
+    if (patch.descriptionText !== undefined) fields.description = textToAdf(patch.descriptionText);
+    if (patch.priority !== undefined) fields.priority = { name: patch.priority };
+    if (patch.labels !== undefined) fields.labels = patch.labels;
+    if (patch.dueDate !== undefined) fields.duedate = patch.dueDate || null;
+    if ('assignee' in patch) {
+      fields.assignee = patch.assignee ? { accountId: patch.assignee.accountId } : null;
+    }
+    if ('epicKey' in patch) {
+      fields.parent = patch.epicKey ? { key: patch.epicKey } : null;
+    }
+
+    if (Object.keys(fields).length > 0) {
+      await this.requestSite(`/rest/api/3/issue/${encodeURIComponent(issueKey)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ fields }),
+      });
+    }
+  }
+
+  async addComment(issueKey: string, bodyText: string, isInternal?: boolean): Promise<IssueComment> {
+    if (isInternal !== undefined) {
+      try {
+        const jsdComment = await this.requestSite<any>(
+          `/rest/servicedeskapi/request/${encodeURIComponent(issueKey)}/comment`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              body: bodyText,
+              public: !isInternal,
+            }),
+          }
+        );
+        return {
+          id: String(jsdComment.id ?? Date.now()),
+          author: mapUser(jsdComment.author) ?? { accountId: 'me', displayName: 'You' },
+          bodyText: String(jsdComment.body ?? bodyText),
+          created: String(jsdComment.created?.iso8601 ?? new Date().toISOString()),
+          isInternal: jsdComment.public === false || isInternal,
+        };
+      } catch {
+        // Fallback to standard Jira v3 comment endpoint if ticket is not a JSM request
+      }
+    }
+
+    const bodyAdf = textToAdf(bodyText);
+    const created = await this.requestSite<any>(
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ body: bodyAdf }),
+      }
+    );
+
+    return {
+      id: String(created.id ?? Date.now()),
+      author: mapUser(created.author) ?? { accountId: 'me', displayName: 'You' },
+      bodyAdf: created.body ?? bodyAdf,
+      bodyText: adfToPlainText(created.body) || bodyText,
+      created: String(created.created ?? new Date().toISOString()),
+      isInternal: false,
+    };
+  }
+
+  async addWorklog(issueKey: string, timeSpentSeconds: number, comment: string): Promise<WorklogEntry> {
+    const created = await this.requestSite<any>(
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/worklog`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          timeSpentSeconds: Math.max(60, Math.round(timeSpentSeconds)),
+          comment: textToAdf(comment || 'Work logged from JIRA Desktop'),
+        }),
+      }
+    );
+
+    return {
+      id: String(created.id ?? Date.now()),
+      author: mapUser(created.author) ?? { accountId: 'me', displayName: 'You' },
+      timeSpentSeconds: Number(created.timeSpentSeconds ?? timeSpentSeconds),
+      timeSpentLabel: String(created.timeSpent ?? `${Math.round(timeSpentSeconds / 60)}m`),
+      started: String(created.started ?? new Date().toISOString()),
+      comment: adfToPlainText(created.comment) || comment,
+    };
+  }
+
+  async answerApproval(issueKey: string, approvalId: string, decision: 'approve' | 'decline'): Promise<void> {
+    await this.requestSite(
+      `/rest/servicedeskapi/request/${encodeURIComponent(issueKey)}/approval/${encodeURIComponent(approvalId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      }
+    );
+  }
+
+  async moveIssuesToSprint(sprintId: string, issueKeys: string[]): Promise<void> {
+    await this.requestSite(`/rest/agile/1.0/sprint/${encodeURIComponent(sprintId)}/issue`, {
+      method: 'POST',
+      body: JSON.stringify({ issues: issueKeys }),
+    });
+  }
+
+  private async loadSchemaAttributes(workspaceId: string, schemaId: string): Promise<void> {
+    try {
+      const resp = await this.requestAssets<any>(workspaceId, `/objectschema/${schemaId}/attributes`);
+      const list: any[] = Array.isArray(resp)
+        ? resp
+        : Array.isArray(resp?.values)
+        ? resp.values
+        : [];
+      const schemaSerialNames: string[] = [];
+      for (const attr of list) {
+        if (attr?.id && attr?.name) {
+          const name = String(attr.name);
+          this.attributeNameById.set(String(attr.id), name);
+          if (SERIAL_ATTR_REGEX.test(name)) {
+            if (!schemaSerialNames.includes(name)) schemaSerialNames.push(name);
+            this.allSerialAttrNames.add(name);
+          }
+        }
+      }
+      if (schemaSerialNames.length > 0) {
+        this.serialAttrNamesBySchema.set(schemaId, schemaSerialNames);
+      }
+    } catch {
+      // Optional attribute metadata discovery
+    }
+  }
+
+  async searchAssetsAql(
+    workspaceId: string,
+    qlQuery: string,
+    startAt = 0,
+    maxResults = 100,
+    fallbackSchemaId?: string
+  ): Promise<AssetSearchResponse> {
+    const safeStart = Math.max(0, startAt);
+    const safeMax = Math.min(Math.max(1, maxResults), 200);
+    const resp = await this.requestAssets<{
+      values?: any[];
+      objectEntries?: any[];
+      objectTypeAttributes?: any[];
+      total?: number;
+      totalFilterCount?: number;
+      isLast?: boolean;
+    }>(
+      workspaceId,
+      `/object/aql?startAt=${safeStart}&maxResults=${safeMax}&includeAttributes=true`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ qlQuery: qlQuery.trim() || 'objectId > 0' }),
+      }
+    );
+
+    if (Array.isArray(resp.objectTypeAttributes)) {
+      for (const attr of resp.objectTypeAttributes) {
+        if (attr?.id && attr?.name) {
+          const name = String(attr.name);
+          this.attributeNameById.set(String(attr.id), name);
+          if (SERIAL_ATTR_REGEX.test(name)) {
+            this.allSerialAttrNames.add(name);
+          }
+        }
+      }
+    }
+
+    const rows = resp.values ?? resp.objectEntries ?? [];
+    const objects = rows.map((entry) => this.normalizeAssetObject(entry, fallbackSchemaId));
+    const total = Number(resp.total ?? resp.totalFilterCount ?? safeStart + objects.length);
+    const isLast =
+      typeof resp.isLast === 'boolean'
+        ? resp.isLast
+        : safeStart + objects.length >= total || objects.length < safeMax;
+
+    return {
+      ok: true,
+      objects,
+      total,
+      startAt: safeStart,
+      isLast,
+    };
+  }
+
+  async searchAssetsBySerial(
+    workspaceId: string,
+    query: string,
+    schemaId?: string
+  ): Promise<AssetSearchResponse> {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return { ok: true, objects: [], total: 0, startAt: 0, isLast: true };
+    }
+
+    if (this.allSerialAttrNames.size === 0) {
+      try {
+        const schemasResp = await this.requestAssets<{ values?: any[] }>(
+          workspaceId,
+          '/objectschema/list'
+        );
+        const schemas = schemasResp.values ?? [];
+        await Promise.all(
+          schemas.slice(0, 8).map((s) => this.loadSchemaAttributes(workspaceId, String(s.id)))
+        );
+      } catch {
+        // continue with fallback common attribute names
+      }
+    }
+
+    const discoveredNames = schemaId
+      ? this.serialAttrNamesBySchema.get(schemaId) ?? Array.from(this.allSerialAttrNames)
+      : Array.from(this.allSerialAttrNames);
+
+    const candidates = buildSerialAqlCandidates(trimmed, discoveredNames, schemaId);
+    const merged = new Map<string, AssetObject>();
+    const serialOrKeyCandidates = candidates.slice(0, Math.max(1, candidates.length - 1));
+    const fallbackAnyAttr = candidates[candidates.length - 1];
+
+    await Promise.all(
+      serialOrKeyCandidates.map(async (ql) => {
+        try {
+          const res = await this.searchAssetsAql(workspaceId, ql, 0, 50, schemaId);
+          for (const obj of res.objects) {
+            merged.set(obj.id, obj);
+          }
+        } catch {
+          // Ignore invalid attribute name in a subset of schemas
+        }
+      })
+    );
+
+    if (merged.size === 0 && fallbackAnyAttr) {
+      try {
+        const res = await this.searchAssetsAql(workspaceId, fallbackAnyAttr, 0, 50, schemaId);
+        for (const obj of res.objects) {
+          merged.set(obj.id, obj);
+        }
+      } catch {
+        // Ignore if deprecated anyAttribute is disabled on site
+      }
+    }
+
+    const objects = Array.from(merged.values());
+    return {
+      ok: true,
+      objects,
+      total: objects.length,
+      startAt: 0,
+      isLast: true,
+    };
+  }
+
+  async getAssetConnectedTickets(workspaceId: string, objectId: string): Promise<string[]> {
+    const resp = await this.requestAssets<{ tickets?: any[]; values?: any[] }>(
+      workspaceId,
+      `/object/${encodeURIComponent(objectId)}/connectedtickets`
+    );
+    const rows = resp.tickets ?? resp.values ?? (Array.isArray(resp) ? resp : []);
+    return rows
+      .map((t: any) => String(t.key ?? t.issueKey ?? ''))
+      .filter((k: string) => k.length > 0);
+  }
+
+  private normalizeAssetObject(entry: any, fallbackSchemaId?: string): AssetObject {
+    const attrsRaw: any[] = entry.attributes ?? [];
+    const attributes: AssetAttributeValue[] = attrsRaw.map((a) => {
+      const attrId = a.objectTypeAttributeId ? String(a.objectTypeAttributeId) : '';
+      const name = String(
+        a.objectTypeAttribute?.name ??
+          (attrId ? this.attributeNameById.get(attrId) : undefined) ??
+          a.name ??
+          `Attr ${attrId}`
+      );
+      if (attrId && a.objectTypeAttribute?.name) {
+        this.attributeNameById.set(attrId, name);
+      }
+      const attrVals: any[] = Array.isArray(a.objectAttributeValues) ? a.objectAttributeValues : [];
+      const firstVal = attrVals[0];
+      const displayList = attrVals
+        .map((v) => String(v?.displayValue ?? v?.value ?? ''))
+        .filter((s) => s.length > 0);
+      const val = displayList.join(', ');
+      const refObjId = firstVal?.referencedObject?.id
+        ? String(firstVal.referencedObject.id)
+        : undefined;
+      const rawValue = String(
+        firstVal?.referencedObject?.id ??
+          firstVal?.user?.accountId ??
+          firstVal?.status?.id ??
+          firstVal?.value ??
+          val
+      );
+      const rawTypeNum = Number(a.objectTypeAttribute?.type ?? 0);
+      const valType: AssetAttributeValue['type'] = refObjId
+        ? 'reference'
+        : rawTypeNum === 7 || name.toLowerCase() === 'status'
+        ? 'status'
+        : rawTypeNum === 2
+        ? 'user'
+        : 'text';
+
+      return {
+        attributeId: attrId || undefined,
+        name,
+        type: valType,
+        value: val,
+        rawValue: rawValue || undefined,
+        multiValues: displayList.length > 1 ? displayList : undefined,
+        refObjectId: refObjId,
+      };
+    });
+
+    const statusAttr = attributes.find((a) => a.name.toLowerCase() === 'status')?.value;
+    const status: AssetStatus =
+      statusAttr === 'Degraded' || statusAttr === 'Maintenance' || statusAttr === 'Retired'
+        ? statusAttr
+        : 'Operational';
+
+    const serialAttr = attributes.find(
+      (a) => /serial|service.?tag|s\/n|imei/i.test(a.name) && a.value.trim().length > 0
+    );
+    const assetTagAttr = attributes.find(
+      (a) => /asset.?tag|\btag\b/i.test(a.name) && a.value.trim().length > 0
+    );
+
+    const references = attributes
+      .filter((a) => a.refObjectId)
+      .map((a) => ({
+        targetObjectId: a.refObjectId!,
+        label: a.name,
+        direction: 'outbound' as const,
+      }));
+
+    return {
+      id: String(entry.id),
+      objectKey: String(entry.objectKey ?? `AST-${entry.id}`),
+      label: String(entry.label ?? entry.name ?? entry.objectKey ?? 'Asset'),
+      schemaId: String(
+        entry.objectType?.objectSchemaId ?? entry.objectSchemaId ?? fallbackSchemaId ?? ''
+      ),
+      objectTypeId: String(entry.objectType?.id ?? ''),
+      objectTypeName: String(entry.objectType?.name ?? 'Object'),
+      status,
+      serialNumber: serialAttr?.value.trim() || undefined,
+      assetTag: assetTagAttr?.value.trim() || undefined,
+      attributes,
+      references,
+      connectedIssueKeys: [],
+      updated: String(entry.updated ?? new Date().toISOString()),
+    };
+  }
+
+  async listDashboards(): Promise<JiraDashboardSummary[]> {
+    let rawDashboards: any[] = [];
+    try {
+      const resp = await this.requestSite<{ values?: any[] }>(
+        '/rest/api/3/dashboard/search?maxResults=50&expand=description,owner,isFavourite'
+      );
+      rawDashboards = resp.values ?? [];
+    } catch {
+      const resp = await this.requestSite<{ dashboards?: any[] }>(
+        '/rest/api/3/dashboard?maxResults=50'
+      );
+      rawDashboards = resp.dashboards ?? [];
+    }
+
+    return rawDashboards.map((d) => ({
+      id: String(d.id),
+      name: String(d.name ?? `Dashboard ${d.id}`),
+      description: d.description ? String(d.description) : undefined,
+      ownerName: d.owner?.displayName ? String(d.owner.displayName) : undefined,
+      isFavourite: Boolean(d.isFavourite),
+      viewUrl: d.view ? String(d.view) : `${this.siteUrl}/jira/dashboards/${d.id}`,
+    }));
+  }
+
+  async importDashboard(
+    dashboardId: string,
+    summary?: JiraDashboardSummary
+  ): Promise<ImportedDashboard> {
+    let meta = summary;
+    if (!meta) {
+      const dashRaw = await this.requestSite<any>(
+        `/rest/api/3/dashboard/${encodeURIComponent(dashboardId)}`
+      );
+      meta = {
+        id: String(dashRaw.id ?? dashboardId),
+        name: String(dashRaw.name ?? `Dashboard ${dashboardId}`),
+        description: dashRaw.description ? String(dashRaw.description) : undefined,
+        ownerName: dashRaw.owner?.displayName ? String(dashRaw.owner.displayName) : undefined,
+        viewUrl: dashRaw.view
+          ? String(dashRaw.view)
+          : `${this.siteUrl}/jira/dashboards/${dashboardId}`,
+      };
+    }
+
+    const gadgetsResp = await this.requestSite<{ gadgets?: any[] }>(
+      `/rest/api/3/dashboard/${encodeURIComponent(dashboardId)}/gadget`
+    );
+    const rawGadgets = gadgetsResp.gadgets ?? [];
+    const filterCache = new Map<string, { name: string; jql: string }>();
+
+    const resolveFilter = async (
+      filterIdRaw: string
+    ): Promise<{ name: string; jql: string } | null> => {
+      const cleanId = filterIdRaw.replace(/^filter-/i, '').trim();
+      if (!/^\d+$/.test(cleanId)) return null;
+      if (filterCache.has(cleanId)) return filterCache.get(cleanId)!;
+      try {
+        const f = await this.requestSite<any>(`/rest/api/3/filter/${cleanId}`);
+        const entry = {
+          name: String(f.name ?? `Filter ${cleanId}`),
+          jql: String(f.jql ?? ''),
+        };
+        filterCache.set(cleanId, entry);
+        return entry;
+      } catch {
+        return null;
+      }
+    };
+
+    const gadgets: ImportedDashboardGadget[] = await Promise.all(
+      rawGadgets.map(async (g): Promise<ImportedDashboardGadget> => {
+        const itemId = String(g.id);
+        let config: Record<string, unknown> = {};
+
+        try {
+          const propsResp = await this.requestSite<{ keys?: Array<{ key: string }> }>(
+            `/rest/api/3/dashboard/${encodeURIComponent(dashboardId)}/items/${encodeURIComponent(itemId)}/properties`
+          );
+          const keys = propsResp.keys?.map((k) => k.key) ?? [];
+          const targetKey = keys.includes('config') ? 'config' : keys[0];
+          if (targetKey) {
+            const propVal = await this.requestSite<{ value?: Record<string, unknown> }>(
+              `/rest/api/3/dashboard/${encodeURIComponent(dashboardId)}/items/${encodeURIComponent(itemId)}/properties/${encodeURIComponent(targetKey)}`
+            );
+            if (propVal?.value && typeof propVal.value === 'object') {
+              config = propVal.value;
+            }
+          }
+        } catch {
+          // Gadget may have no saved item properties
+        }
+
+        const kind = classifyGadgetKind(g.moduleKey, g.uri, g.title, config);
+        let resolvedJql: string | undefined;
+        let filterName: string | undefined;
+
+        const rawFilterRef = String(
+          config.filterId ?? config.projectOrFilterId ?? config.filter ?? ''
+        ).trim();
+
+        if (rawFilterRef.startsWith('project-')) {
+          const projId = rawFilterRef.replace(/^project-/, '');
+          resolvedJql = `project = ${projId} ORDER BY updated DESC`;
+        } else if (rawFilterRef) {
+          const resolved = await resolveFilter(rawFilterRef);
+          if (resolved) {
+            filterName = resolved.name;
+            resolvedJql = resolved.jql;
+          }
+        }
+
+        if (!resolvedJql) {
+          if (kind === 'assigned-to-me') {
+            resolvedJql =
+              'assignee = currentUser() AND statusCategory != "Done" ORDER BY priority DESC';
+          } else if (kind === 'in-progress') {
+            resolvedJql =
+              'assignee = currentUser() AND statusCategory = "In Progress" ORDER BY updated DESC';
+          } else if (kind === 'created-vs-resolved') {
+            resolvedJql = 'updated >= -90d ORDER BY created DESC';
+          }
+        }
+
+        let issues: Issue[] = [];
+        let error: string | undefined;
+        const maxRows = Math.min(Math.max(Number(config.num) || 50, 10), 100);
+
+        if (resolvedJql) {
+          try {
+            issues = await this.searchIssues(resolvedJql, maxRows);
+          } catch (err: any) {
+            error = err?.message ?? 'Could not evaluate gadget JQL';
+          }
+        }
+
+        return {
+          id: itemId,
+          title: String(g.title || filterName || 'Jira Gadget'),
+          kind,
+          moduleKey: g.moduleKey ? String(g.moduleKey) : undefined,
+          uri: g.uri ? String(g.uri) : undefined,
+          color: g.color ? String(g.color) : undefined,
+          position: {
+            column: Number(g.position?.column ?? 0),
+            row: Number(g.position?.row ?? 0),
+          },
+          resolvedJql,
+          filterName,
+          statType: config.statType ? String(config.statType) : undefined,
+          xStatType: config.xstattype ? String(config.xstattype) : undefined,
+          yStatType: config.ystattype ? String(config.ystattype) : undefined,
+          num: Number(config.num) || undefined,
+          issues,
+          totalCount: issues.length,
+          rawConfig: Object.keys(config).length > 0 ? config : undefined,
+          error,
+        };
+      })
+    );
+
+    gadgets.sort((a, b) => a.position.row - b.position.row || a.position.column - b.position.column);
+
+    return {
+      id: meta.id,
+      name: meta.name,
+      description: meta.description,
+      ownerName: meta.ownerName,
+      viewUrl: meta.viewUrl,
+      importedAt: new Date().toISOString(),
+      gadgets,
+    };
+  }
+
+  async getWorkspaceStatusTypes(workspaceId: string): Promise<Array<{ id: string; name: string }>> {
+    if (this.statusTypesCache) return this.statusTypesCache;
+    try {
+      const resp = await this.requestAssets<any>(workspaceId, '/config/statustype');
+      const list: any[] = Array.isArray(resp)
+        ? resp
+        : Array.isArray(resp?.values)
+        ? resp.values
+        : [];
+      this.statusTypesCache = list
+        .filter((s) => s?.id && s?.name)
+        .map((s) => ({ id: String(s.id), name: String(s.name) }));
+      return this.statusTypesCache;
+    } catch {
+      return [];
+    }
+  }
+
+  async getObjectTypeAttributes(
+    workspaceId: string,
+    objectTypeId: string
+  ): Promise<AssetTypeAttributeDef[]> {
+    const cached = this.objectTypeAttrsCache.get(objectTypeId);
+    if (cached) return cached;
+
+    const statusTypes = await this.getWorkspaceStatusTypes(workspaceId);
+    const resp = await this.requestAssets<any>(
+      workspaceId,
+      `/objecttype/${encodeURIComponent(objectTypeId)}/attributes`
+    );
+    const list: any[] = Array.isArray(resp)
+      ? resp
+      : Array.isArray(resp?.values)
+      ? resp.values
+      : [];
+
+    const defs = list.map((raw) => {
+      const def = mapJiraAttributeDef(raw, objectTypeId, statusTypes);
+      this.attributeNameById.set(def.id, def.name);
+      if (SERIAL_ATTR_REGEX.test(def.name)) {
+        this.allSerialAttrNames.add(def.name);
+      }
+      return def;
+    });
+
+    this.objectTypeAttrsCache.set(objectTypeId, defs);
+    return defs;
+  }
+
+  async getAssetObjectFull(
+    workspaceId: string,
+    objectId: string
+  ): Promise<{ object: AssetObject; attributes: AssetTypeAttributeDef[] }> {
+    const [rawObj, connectedIssueKeys] = await Promise.all([
+      this.requestAssets<any>(workspaceId, `/object/${encodeURIComponent(objectId)}`),
+      this.getAssetConnectedTickets(workspaceId, objectId).catch(() => [] as string[]),
+    ]);
+
+    const objectTypeId = String(rawObj.objectType?.id ?? '');
+    const attributes = objectTypeId
+      ? await this.getObjectTypeAttributes(workspaceId, objectTypeId).catch(
+          () => [] as AssetTypeAttributeDef[]
+        )
+      : [];
+
+    const normalized = this.normalizeAssetObject(rawObj);
+    return {
+      object: {
+        ...normalized,
+        connectedIssueKeys,
+      },
+      attributes,
+    };
+  }
+
+  async updateAssetAttribute(
+    workspaceId: string,
+    objectId: string,
+    objectTypeId: string,
+    attributeId: string,
+    values: string[]
+  ): Promise<AssetObject> {
+    const cleanValues = values
+      .map((v) => v.trim())
+      .filter((v) => v.length > 0)
+      .map((v) => ({ value: v }));
+
+    const updated = await this.requestAssets<any>(
+      workspaceId,
+      `/object/${encodeURIComponent(objectId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          objectTypeId,
+          attributes: [
+            {
+              objectTypeAttributeId: attributeId,
+              objectAttributeValues: cleanValues,
+            },
+          ],
+        }),
+      }
+    );
+
+    const normalized = this.normalizeAssetObject(updated);
+    const connectedIssueKeys = await this.getAssetConnectedTickets(workspaceId, objectId).catch(
+      () => [] as string[]
+    );
+    return {
+      ...normalized,
+      connectedIssueKeys,
+    };
+  }
+
+  async createAssetObject(workspaceId: string, input: CreateAssetInput): Promise<AssetObject> {
+    const payload = {
+      objectTypeId: input.objectTypeId,
+      attributes: [
+        {
+          objectTypeAttributeId: 'Name',
+          objectAttributeValues: [{ value: input.label }],
+        },
+      ],
+    };
+    const created = await this.requestAssets<any>(workspaceId, '/object/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return this.normalizeAssetObject(created);
+  }
+
+  async updateAssetObject(
+    workspaceId: string,
+    objectId: string,
+    patch: Partial<AssetObject>
+  ): Promise<void> {
+    await this.requestAssets(workspaceId, `/object/${encodeURIComponent(objectId)}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        label: patch.label,
+      }),
+    });
+  }
+
+  async syncWorkspace(): Promise<LiveWorkspaceSyncResult> {
+    const warnings: string[] = [];
+    try {
+      const meRaw = await this.requestSite<any>('/rest/api/3/myself');
+      const user = mapUser(meRaw);
+      const meta = await this.discoverMetadata();
+
+      // Status ID -> Name catalog for resolving Agile board columns
+      const statusNameById = new Map<string, string>();
+      try {
+        const statusesRaw = await this.requestSite<any[]>('/rest/api/3/status');
+        for (const st of Array.isArray(statusesRaw) ? statusesRaw : []) {
+          if (st?.id && st?.name) {
+            statusNameById.set(String(st.id), String(st.name));
+          }
+        }
+      } catch {
+        // optional
+      }
+
+      // Projects (with fallback to /rest/api/3/project)
+      let rawProjects: any[] = [];
+      try {
+        const projResp = await this.requestSite<{ values?: any[] }>('/rest/api/3/project/search?maxResults=50');
+        rawProjects = projResp.values ?? [];
+      } catch {
+        try {
+          const allProj = await this.requestSite<any[]>('/rest/api/3/project');
+          rawProjects = Array.isArray(allProj) ? allProj : [];
+        } catch (err: any) {
+          warnings.push(`Projects sync warning: ${err.message}`);
+        }
+      }
+
+      const projects: Project[] = rawProjects.map((p) => ({
+        id: String(p.id),
+        key: String(p.key),
+        name: String(p.name),
+        projectTypeKey:
+          p.projectTypeKey === 'service_desk' || p.projectTypeKey === 'business'
+            ? p.projectTypeKey
+            : 'software',
+        lead: mapUser(p.lead),
+        description: p.description ? String(p.description) : undefined,
+        color: pickAvatarColor(String(p.key)),
+      }));
+
+      // Issues via modern POST /rest/api/3/search/jql:
+      // Always fetch dedicated personal work items in parallel so org-wide updates never crowd out "My Work"
+      const currentAccountId = user?.accountId;
+      let anyIssueQuerySucceeded = false;
+      let lastIssueError: string | undefined;
+
+      const projectKeys = projects.map((p) => p.key).slice(0, 25);
+      const workspaceCandidateQueries: string[] = [];
+      if (projectKeys.length > 0) {
+        const quoted = projectKeys.map((k) => `"${k.replace(/"/g, '')}"`).join(', ');
+        workspaceCandidateQueries.push(`project IN (${quoted}) AND updated >= -180d ORDER BY updated DESC`);
+        workspaceCandidateQueries.push(`project IN (${quoted}) ORDER BY updated DESC`);
+      }
+      workspaceCandidateQueries.push('updated >= -180d ORDER BY updated DESC');
+
+      const [
+        myOpenAssigned,
+        myWatchedOpen,
+        myRecentAssigned,
+        myOpenReported,
+        workspaceEpics,
+        workspaceFeed,
+      ] = await Promise.all([
+          (async () => {
+            for (const jql of [
+              'assignee = currentUser() AND statusCategory != "Done" ORDER BY priority DESC, updated DESC',
+              'assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC',
+            ]) {
+              try {
+                const res = await this.searchIssues(jql, 250, currentAccountId);
+                anyIssueQuerySucceeded = true;
+                return res;
+              } catch (err: any) {
+                lastIssueError = err?.message ?? 'Personal assigned search failed';
+              }
+            }
+            return [] as Issue[];
+          })(),
+          (async () => {
+            try {
+              const res = await this.searchIssues(
+                'watcher = currentUser() AND statusCategory != "Done" ORDER BY updated DESC',
+                100,
+                currentAccountId
+              );
+              anyIssueQuerySucceeded = true;
+              return res.map((i) => ({ ...i, watching: true }));
+            } catch {
+              return [] as Issue[];
+            }
+          })(),
+          (async () => {
+            try {
+              const res = await this.searchIssues(
+                'assignee = currentUser() AND updated >= -90d ORDER BY updated DESC',
+                50,
+                currentAccountId
+              );
+              anyIssueQuerySucceeded = true;
+              return res;
+            } catch {
+              return [] as Issue[];
+            }
+          })(),
+          (async () => {
+            try {
+              const res = await this.searchIssues(
+                'reporter = currentUser() AND statusCategory != "Done" ORDER BY updated DESC',
+                50,
+                currentAccountId
+              );
+              anyIssueQuerySucceeded = true;
+              return res;
+            } catch {
+              return [] as Issue[];
+            }
+          })(),
+          (async () => {
+            for (const jql of [
+              'issuetype = Epic AND statusCategory != "Done" ORDER BY updated DESC',
+              'issuetype = Epic ORDER BY updated DESC',
+            ]) {
+              try {
+                const res = await this.searchIssues(jql, 100, currentAccountId);
+                anyIssueQuerySucceeded = true;
+                if (res.length > 0) return res;
+              } catch {
+                // ignore if instance has no Epic issue type
+              }
+            }
+            return [] as Issue[];
+          })(),
+          (async () => {
+            for (const candidateJql of workspaceCandidateQueries) {
+              try {
+                const batch = await this.searchIssues(candidateJql, 150, currentAccountId);
+                anyIssueQuerySucceeded = true;
+                if (batch.length > 0) return batch;
+              } catch (err: any) {
+                lastIssueError = err?.message ?? 'Workspace issue search failed';
+              }
+            }
+            return [] as Issue[];
+          })(),
+        ]);
+
+      const issues = mergeDeduplicatedIssues([
+        myOpenAssigned,
+        myWatchedOpen,
+        myRecentAssigned,
+        myOpenReported,
+        workspaceEpics,
+        workspaceFeed,
+      ]);
+
+      if (!anyIssueQuerySucceeded && lastIssueError) {
+        throw new Error(lastIssueError);
+      }
+      if (issues.length === 0 && lastIssueError) {
+        warnings.push(`Some issue queries failed: ${lastIssueError}`);
+      }
+
+      // Saved Filters
+      let savedFilters: SavedFilter[] = [];
+      try {
+        const filtersRaw = await this.requestSite<any[]>('/rest/api/3/filter/my?includeFavourites=true');
+        savedFilters = (filtersRaw ?? []).map((f) => ({
+          id: String(f.id),
+          name: String(f.name),
+          jql: String(f.jql ?? ''),
+          favorite: Boolean(f.favourite),
+          description: f.description ? String(f.description) : undefined,
+        }));
+      } catch {
+        warnings.push('Could not load Jira saved filters.');
+      }
+
+      // Agile Boards & Sprints
+      const boards: Board[] = [];
+      const sprints: Sprint[] = [];
+      try {
+        const boardsResp = await this.requestSite<{ values?: any[] }>('/rest/agile/1.0/board?maxResults=25');
+        for (const b of (boardsResp.values ?? []).slice(0, 8)) {
+          let columns: Board['columns'] = [
+            { name: 'To Do', statuses: ['To Do', 'Open', 'Backlog'] },
+            { name: 'In Progress', statuses: ['In Progress', 'In Review'] },
+            { name: 'Done', statuses: ['Done', 'Closed', 'Resolved'] },
+          ];
+          try {
+            const cfg = await this.requestSite<any>(`/rest/agile/1.0/board/${b.id}/configuration`);
+            if (Array.isArray(cfg.columnConfig?.columns)) {
+              columns = cfg.columnConfig.columns.map((c: any) => ({
+                name: String(c.name),
+                statuses: Array.isArray(c.statuses)
+                  ? c.statuses.map((s: any) => statusNameById.get(String(s.id)) ?? String(s.name ?? s.id))
+                  : [],
+                wipLimit: typeof c.max === 'number' ? c.max : undefined,
+              }));
+            }
+          } catch {
+            // fallback columns
+          }
+
+          const boardProjectKey = b.location?.projectKey
+            ? String(b.location.projectKey)
+            : projects[0]?.key ?? 'PLAT';
+
+          boards.push({
+            id: String(b.id),
+            name: String(b.name),
+            type: b.type === 'scrum' ? 'scrum' : 'kanban',
+            projectKey: boardProjectKey,
+            columns,
+          });
+
+          if (b.type === 'scrum') {
+            try {
+              const sprResp = await this.requestSite<{ values?: any[] }>(
+                `/rest/agile/1.0/board/${b.id}/sprint?state=active,future`
+              );
+              for (const s of sprResp.values ?? []) {
+                sprints.push({
+                  id: String(s.id),
+                  name: String(s.name),
+                  state: s.state === 'active' || s.state === 'closed' ? s.state : 'future',
+                  goal: s.goal ? String(s.goal) : undefined,
+                  startDate: s.startDate ? String(s.startDate) : undefined,
+                  endDate: s.endDate ? String(s.endDate) : undefined,
+                  boardId: String(b.id),
+                });
+              }
+            } catch {
+              // ignore board without sprint support
+            }
+          }
+        }
+      } catch {
+        warnings.push('Agile boards API unavailable.');
+      }
+
+      // Service Desks & Queues
+      const serviceDesks: ServiceDesk[] = [];
+      const queues: ServiceQueue[] = [];
+      try {
+        const desksResp = await this.requestSite<{ values?: any[] }>('/rest/servicedeskapi/servicedesk');
+        for (const d of desksResp.values ?? []) {
+          serviceDesks.push({
+            id: String(d.id),
+            projectKey: String(d.projectKey),
+            projectName: String(d.projectName),
+          });
+          try {
+            const qResp = await this.requestSite<{ values?: any[] }>(
+              `/rest/servicedeskapi/servicedesk/${d.id}/queue?includeCount=true`
+            );
+            for (const q of qResp.values ?? []) {
+              queues.push({
+                id: String(q.id),
+                serviceDeskId: String(d.id),
+                name: String(q.name),
+                jql: String(q.jql ?? `project = ${d.projectKey}`),
+                issueCount: Number(q.issueCount ?? 0),
+              });
+            }
+          } catch {
+            // ignore queue load error
+          }
+        }
+      } catch {
+        warnings.push('JSM Service Desk queues unavailable.');
+      }
+
+      // Enrich JSM issues with SLA & Approvals (prioritizing current user's assigned JSM items first)
+      const sdKeys = new Set(serviceDesks.map((d) => d.projectKey));
+      const jsmIssues = issues
+        .filter((i) => sdKeys.has(i.projectKey))
+        .sort((a, b) => {
+          const aMine = a.assignee?.accountId === currentAccountId ? 1 : 0;
+          const bMine = b.assignee?.accountId === currentAccountId ? 1 : 0;
+          return bMine - aMine;
+        })
+        .slice(0, 20);
+      await Promise.all(
+        jsmIssues.map(async (issue) => {
+          try {
+            const slaResp = await this.requestSite<{ values?: any[] }>(
+              `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/sla`
+            );
+            if (Array.isArray(slaResp.values)) {
+              issue.slas = slaResp.values.map(
+                (s): SlaMetric => ({
+                  id: String(s.id),
+                  name: String(s.name),
+                  ongoingCycle: s.ongoingCycle
+                    ? {
+                        breached: Boolean(s.ongoingCycle.breached),
+                        paused: Boolean(s.ongoingCycle.paused),
+                        remainingMillis: Number(s.ongoingCycle.remainingTime?.millis ?? 0),
+                        goalMillis: Number(s.ongoingCycle.goalDuration?.millis ?? 0),
+                        elapsedMillis: Number(s.ongoingCycle.elapsedTime?.millis ?? 0),
+                        startedAtMs: Date.now(),
+                      }
+                    : undefined,
+                })
+              );
+            }
+          } catch {
+            // optional
+          }
+
+          try {
+            const appResp = await this.requestSite<{ values?: any[] }>(
+              `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/approval`
+            );
+            if (Array.isArray(appResp.values) && appResp.values.length > 0) {
+              issue.approvals = appResp.values.map(
+                (a): ApprovalItem => ({
+                  id: String(a.id),
+                  name: String(a.name),
+                  finalDecision: a.finalDecision ?? 'pending',
+                  canAnswerApproval: Boolean(a.canAnswerApproval),
+                  approvers: Array.isArray(a.approvers)
+                    ? a.approvers.map((ap: any) => ({
+                        user: mapUser(ap.approver) ?? { accountId: 'approver', displayName: 'Approver' },
+                        decision: ap.approverDecision ?? 'pending',
+                      }))
+                    : [],
+                })
+              );
+            }
+          } catch {
+            // optional
+          }
+        })
+      );
+
+      // JSM Cloud Assets
+      const assetSchemas: AssetSchema[] = [];
+      const assetObjectTypes: AssetObjectType[] = [];
+      let assetObjects: AssetObject[] = [];
+      let assetsTotalCount = 0;
+
+      if (meta.assetsWorkspaceId) {
+        try {
+          const schemasResp = await this.requestAssets<{ values?: any[] }>(
+            meta.assetsWorkspaceId,
+            '/objectschema/list'
+          );
+          const rawSchemas = schemasResp.values ?? [];
+
+          await Promise.all(
+            rawSchemas.map(async (sch) => {
+              const sid = String(sch.id);
+              assetSchemas.push({
+                id: sid,
+                name: String(sch.name),
+                key: String(sch.objectSchemaKey ?? sch.name.slice(0, 3).toUpperCase()),
+                description: sch.description ? String(sch.description) : undefined,
+                objectCount: Number(sch.objectCount ?? 0),
+              });
+
+              await Promise.all([
+                (async () => {
+                  try {
+                    const otResp = await this.requestAssets<any>(
+                      meta.assetsWorkspaceId!,
+                      `/objectschema/${sid}/objecttypes/flat`
+                    );
+                    const otList = Array.isArray(otResp)
+                      ? otResp
+                      : Array.isArray(otResp?.values)
+                      ? otResp.values
+                      : [];
+                    for (const ot of otList) {
+                      assetObjectTypes.push({
+                        id: String(ot.id),
+                        schemaId: sid,
+                        parentObjectTypeId: ot.parentObjectTypeId
+                          ? String(ot.parentObjectTypeId)
+                          : undefined,
+                        name: String(ot.name),
+                        icon: 'server',
+                        description: ot.description ? String(ot.description) : undefined,
+                        objectCount: Number(ot.objectCount ?? 0),
+                      });
+                    }
+                  } catch {
+                    // ignore object types failure
+                  }
+                })(),
+                this.loadSchemaAttributes(meta.assetsWorkspaceId!, sid),
+              ]);
+            })
+          );
+
+          if (assetSchemas.length > 0) {
+            const primarySchema = assetSchemas[0];
+            try {
+              const page = await this.searchAssetsAql(
+                meta.assetsWorkspaceId,
+                `objectSchemaId = ${primarySchema.id}`,
+                0,
+                100,
+                primarySchema.id
+              );
+              assetObjects = page.objects;
+              assetsTotalCount = page.total || primarySchema.objectCount;
+            } catch {
+              try {
+                const pageByName = await this.searchAssetsAql(
+                  meta.assetsWorkspaceId,
+                  `objectSchema = "${primarySchema.name.replace(/"/g, '\\"')}"`,
+                  0,
+                  100,
+                  primarySchema.id
+                );
+                assetObjects = pageByName.objects;
+                assetsTotalCount = pageByName.total || primarySchema.objectCount;
+              } catch (err: any) {
+                warnings.push(`Assets schema "${primarySchema.name}": ${err.message}`);
+              }
+            }
+          }
+
+          // Populate inverse inbound references across loaded assets
+          const objById = new Map(assetObjects.map((o) => [o.id, o]));
+          for (const obj of assetObjects) {
+            for (const ref of obj.references) {
+              if (ref.direction === 'outbound') {
+                const target = objById.get(ref.targetObjectId);
+                if (
+                  target &&
+                  !target.references.some(
+                    (r) => r.targetObjectId === obj.id && r.direction === 'inbound'
+                  )
+                ) {
+                  target.references.push({
+                    targetObjectId: obj.id,
+                    label: ref.label,
+                    direction: 'inbound',
+                  });
+                }
+              }
+            }
+          }
+        } catch (err: any) {
+          warnings.push(`JSM Assets sync warning: ${err.message}`);
+        }
+      }
+
+      return {
+        ok: true,
+        user,
+        projects,
+        issues,
+        boards,
+        sprints,
+        serviceDesks,
+        queues,
+        assetSchemas,
+        assetObjectTypes,
+        assetObjects,
+        assetsTotalCount,
+        serialAttributeNames: Array.from(this.allSerialAttrNames),
+        savedFilters,
+        warnings,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        projects: [],
+        issues: [],
+        boards: [],
+        sprints: [],
+        serviceDesks: [],
+        queues: [],
+        assetSchemas: [],
+        assetObjectTypes: [],
+        assetObjects: [],
+        savedFilters: [],
+        warnings,
+        error: err?.message ?? 'Workspace sync failed.',
+      };
+    }
+  }
+}

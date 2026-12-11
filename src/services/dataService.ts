@@ -1,0 +1,462 @@
+import { createDemoDataset, type DemoDataset } from '../data/demoData';
+import type {
+  AppConfigSnapshot,
+  AppPreferences,
+  AssetObject,
+  AssetSearchResponse,
+  AssetTypeAttributeDef,
+  ConnectionTestResult,
+  CreateAssetInput,
+  CreateIssueInput,
+  ImportedDashboard,
+  Issue,
+  IssueComment,
+  IssueTransitionOption,
+  JiraConnectionConfig,
+  JiraDashboardSummary,
+  JiraDesktopBridge,
+  LiveWorkspaceSyncResult,
+  SavedAssetSearch,
+  UserRef,
+  WorklogEntry,
+  WorkspaceMode,
+} from '../shared/types';
+
+const DEMO_STORAGE_KEY = 'jira-desktop-demo-dataset-v1';
+const BROWSER_PREFS_KEY = 'jira-desktop-prefs-v1';
+const BROWSER_DASHBOARDS_KEY = 'jira-desktop-dashboards-v1';
+const BROWSER_ASSET_SEARCHES_KEY = 'jira-desktop-asset-searches-v1';
+
+const DEFAULT_PREFERENCES: AppPreferences = {
+  theme: 'dark',
+  accent: 'cobalt',
+  density: 'comfortable',
+  autoRefreshMinutes: 5,
+  sidebarCollapsed: false,
+};
+
+export function getElectronBridge(): JiraDesktopBridge | null {
+  if (typeof window !== 'undefined' && window.jiraDesktop) {
+    return window.jiraDesktop;
+  }
+  return null;
+}
+
+export function loadDemoDataset(): DemoDataset {
+  try {
+    const raw = localStorage.getItem(DEMO_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as DemoDataset;
+      if (parsed && Array.isArray(parsed.issues) && Array.isArray(parsed.assetObjects)) {
+        // Backfill serialNumber on previously persisted demo cache if needed
+        parsed.assetObjects = parsed.assetObjects.map((obj) => {
+          if (obj.serialNumber) return obj;
+          const serialAttr = obj.attributes.find(
+            (a) => /serial|service.?tag|s\/n|imei/i.test(a.name) && a.value.trim().length > 0
+          );
+          return serialAttr ? { ...obj, serialNumber: serialAttr.value.trim() } : obj;
+        });
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore corrupted local storage
+  }
+  const fresh = createDemoDataset();
+  saveDemoDataset(fresh);
+  return fresh;
+}
+
+export function saveDemoDataset(dataset: DemoDataset): void {
+  try {
+    localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(dataset));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function resetDemoDatasetStorage(): DemoDataset {
+  const fresh = createDemoDataset();
+  saveDemoDataset(fresh);
+  return fresh;
+}
+
+export const dataService = {
+  async loadInitialConfig(): Promise<AppConfigSnapshot> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      return bridge.config.get();
+    }
+    try {
+      const rawPrefs = localStorage.getItem(BROWSER_PREFS_KEY);
+      const prefs = rawPrefs ? { ...DEFAULT_PREFERENCES, ...JSON.parse(rawPrefs) } : DEFAULT_PREFERENCES;
+      const rawDash = localStorage.getItem(BROWSER_DASHBOARDS_KEY);
+      const importedDashboards = rawDash ? (JSON.parse(rawDash) as ImportedDashboard[]) : [];
+      const rawSearches = localStorage.getItem(BROWSER_ASSET_SEARCHES_KEY);
+      const savedAssetSearches = rawSearches ? (JSON.parse(rawSearches) as SavedAssetSearch[]) : [];
+      return {
+        preferences: prefs,
+        connection: null,
+        workspaceMode: 'demo',
+        dpapiAvailable: false,
+        importedDashboards: Array.isArray(importedDashboards) ? importedDashboards : [],
+        savedAssetSearches: Array.isArray(savedAssetSearches) ? savedAssetSearches : [],
+      };
+    } catch {
+      return {
+        preferences: DEFAULT_PREFERENCES,
+        connection: null,
+        workspaceMode: 'demo',
+        dpapiAvailable: false,
+        importedDashboards: [],
+        savedAssetSearches: [],
+      };
+    }
+  },
+
+  async saveImportedDashboards(dashboards: ImportedDashboard[]): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.config.saveImportedDashboards(dashboards);
+      return;
+    }
+    try {
+      localStorage.setItem(BROWSER_DASHBOARDS_KEY, JSON.stringify(dashboards));
+    } catch {
+      // ignore
+    }
+  },
+
+  async saveAssetSearches(searches: SavedAssetSearch[]): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.config.saveAssetSearches(searches);
+      return;
+    }
+    try {
+      localStorage.setItem(BROWSER_ASSET_SEARCHES_KEY, JSON.stringify(searches));
+    } catch {
+      // ignore
+    }
+  },
+
+  async savePreferences(prefs: AppPreferences): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.config.savePreferences(prefs);
+      return;
+    }
+    try {
+      localStorage.setItem(BROWSER_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+  },
+
+  async saveWorkspaceMode(mode: WorkspaceMode): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.config.saveWorkspaceMode(mode);
+    }
+  },
+
+  async testConnection(input: {
+    siteUrl: string;
+    email: string;
+    apiToken?: string;
+    assetsWorkspaceId?: string;
+  }): Promise<ConnectionTestResult> {
+    const bridge = getElectronBridge();
+    if (!bridge) {
+      return {
+        ok: false,
+        error:
+          'Live Jira Cloud connection requires the JIRA Desktop Electron runtime (Node TLS & Windows DPAPI encrypted credential storage). Launch via the desktop app or `npm run dev`.',
+      };
+    }
+    return bridge.jira.testConnection(input);
+  },
+
+  async saveConnection(input: {
+    siteUrl: string;
+    email: string;
+    apiToken?: string;
+    assetsWorkspaceId?: string;
+    cloudId?: string;
+    connectedUser?: UserRef;
+  }): Promise<JiraConnectionConfig | null> {
+    const bridge = getElectronBridge();
+    if (!bridge) return null;
+    return bridge.config.saveConnection(input);
+  },
+
+  async clearConnection(): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.config.clearConnection();
+    }
+  },
+
+  async syncLiveWorkspace(): Promise<LiveWorkspaceSyncResult> {
+    const bridge = getElectronBridge();
+    if (!bridge) {
+      return {
+        ok: false,
+        projects: [],
+        issues: [],
+        boards: [],
+        sprints: [],
+        serviceDesks: [],
+        queues: [],
+        assetSchemas: [],
+        assetObjectTypes: [],
+        assetObjects: [],
+        savedFilters: [],
+        warnings: [],
+        error: 'Live sync is available inside the Electron desktop application.',
+      };
+    }
+    return bridge.jira.syncWorkspace();
+  },
+
+  async searchIssuesLive(
+    jql: string,
+    maxResults = 100
+  ): Promise<{ ok: boolean; issues: Issue[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, issues: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.searchIssues(jql, maxResults);
+  },
+
+  async getTransitions(issueKey: string): Promise<IssueTransitionOption[]> {
+    const bridge = getElectronBridge();
+    if (!bridge) return [];
+    const res = await bridge.jira.getTransitions(issueKey);
+    return res.ok ? res.transitions : [];
+  },
+
+  async transitionIssueLive(issueKey: string, transitionId: string): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.transitionIssue(issueKey, transitionId);
+  },
+
+  async createIssueLive(input: CreateIssueInput): Promise<{ ok: boolean; issue?: Issue; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.createIssue(input);
+  },
+
+  async updateIssueLive(issueKey: string, patch: Partial<Issue>): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.updateIssue(issueKey, patch);
+  },
+
+  async addCommentLive(
+    issueKey: string,
+    bodyText: string,
+    isInternal?: boolean
+  ): Promise<{ ok: boolean; comment?: IssueComment; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.addComment(issueKey, bodyText, isInternal);
+  },
+
+  async addWorklogLive(
+    issueKey: string,
+    timeSpentSeconds: number,
+    comment: string
+  ): Promise<{ ok: boolean; worklog?: WorklogEntry; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.addWorklog(issueKey, timeSpentSeconds, comment);
+  },
+
+  async answerApprovalLive(
+    issueKey: string,
+    approvalId: string,
+    decision: 'approve' | 'decline'
+  ): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.answerApproval(issueKey, approvalId, decision);
+  },
+
+  async moveIssuesToSprintLive(
+    sprintId: string,
+    issueKeys: string[]
+  ): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.moveIssuesToSprint(sprintId, issueKeys);
+  },
+
+  async listDashboardsLive(): Promise<{
+    ok: boolean;
+    dashboards: JiraDashboardSummary[];
+    error?: string;
+  }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, dashboards: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.listDashboards();
+  },
+
+  async importDashboardLive(
+    dashboardId: string,
+    summary?: JiraDashboardSummary
+  ): Promise<{ ok: boolean; dashboard?: ImportedDashboard; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.importDashboard(dashboardId, summary);
+  },
+
+  async searchAssetsAqlLive(
+    aql: string,
+    workspaceId?: string,
+    startAt = 0,
+    maxResults = 100,
+    fallbackSchemaId?: string
+  ): Promise<AssetSearchResponse> {
+    const bridge = getElectronBridge();
+    if (!bridge) {
+      return {
+        ok: false,
+        objects: [],
+        total: 0,
+        startAt: 0,
+        isLast: true,
+        error: 'Not in Electron runtime.',
+      };
+    }
+    return bridge.jira.searchAssetsAql(aql, workspaceId, startAt, maxResults, fallbackSchemaId);
+  },
+
+  async searchAssetsBySerialLive(
+    query: string,
+    workspaceId?: string,
+    schemaId?: string
+  ): Promise<AssetSearchResponse> {
+    const bridge = getElectronBridge();
+    if (!bridge) {
+      return {
+        ok: false,
+        objects: [],
+        total: 0,
+        startAt: 0,
+        isLast: true,
+        error: 'Not in Electron runtime.',
+      };
+    }
+    return bridge.jira.searchAssetsBySerial(query, workspaceId, schemaId);
+  },
+
+  async getAssetConnectedIssuesLive(
+    objectId: string,
+    workspaceId?: string
+  ): Promise<{ ok: boolean; issueKeys: string[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, issueKeys: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.getAssetConnectedIssues(objectId, workspaceId);
+  },
+
+  async getObjectTypeAttributesLive(
+    objectTypeId: string,
+    workspaceId?: string
+  ): Promise<{ ok: boolean; attributes: AssetTypeAttributeDef[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, attributes: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.getObjectTypeAttributes(objectTypeId, workspaceId);
+  },
+
+  async getAssetObjectFullLive(
+    objectId: string,
+    workspaceId?: string
+  ): Promise<{
+    ok: boolean;
+    object?: AssetObject;
+    attributes?: AssetTypeAttributeDef[];
+    error?: string;
+  }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.getAssetObjectFull(objectId, workspaceId);
+  },
+
+  async updateAssetAttributeLive(input: {
+    objectId: string;
+    objectTypeId: string;
+    attributeId: string;
+    values: string[];
+    workspaceId?: string;
+  }): Promise<{ ok: boolean; object?: AssetObject; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.updateAssetAttribute(input);
+  },
+
+  async exportAllLiveAssetsAql(
+    aql: string,
+    workspaceId?: string,
+    fallbackSchemaId?: string,
+    maxTotal = 1000
+  ): Promise<{ ok: boolean; objects: AssetObject[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, objects: [], error: 'Not in Electron runtime.' };
+
+    const collected: AssetObject[] = [];
+    const seen = new Set<string>();
+    let startAt = 0;
+
+    while (collected.length < maxTotal) {
+      const page = await bridge.jira.searchAssetsAql(
+        aql,
+        workspaceId,
+        startAt,
+        100,
+        fallbackSchemaId
+      );
+      if (!page.ok) {
+        return { ok: false, objects: collected, error: page.error };
+      }
+      for (const obj of page.objects) {
+        if (!seen.has(obj.id)) {
+          seen.add(obj.id);
+          collected.push(obj);
+        }
+      }
+      if (page.isLast || page.objects.length === 0) break;
+      startAt += page.objects.length;
+    }
+
+    return { ok: true, objects: collected };
+  },
+
+  async createAssetObjectLive(
+    input: CreateAssetInput,
+    workspaceId?: string
+  ): Promise<{ ok: boolean; object?: AssetObject; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.createAssetObject(input, workspaceId);
+  },
+
+  async updateAssetObjectLive(
+    objectId: string,
+    patch: Partial<AssetObject>,
+    workspaceId?: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.updateAssetObject(objectId, patch, workspaceId);
+  },
+
+  async openExternal(url: string): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.app.openExternal(url);
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  },
+};

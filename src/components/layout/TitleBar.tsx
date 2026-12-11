@@ -1,0 +1,261 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  Clock,
+  Layers,
+  Minus,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Square,
+  X,
+} from 'lucide-react';
+import { getElectronBridge } from '../../services/dataService';
+import { useAppStore } from '../../store/useAppStore';
+import { formatClockTimer } from '../../utils/formatters';
+
+export const TitleBar: React.FC = () => {
+  const {
+    workspaceMode,
+    connection,
+    isSyncing,
+    activeTimer,
+    switchWorkspaceMode,
+    syncLiveWorkspace,
+    setCommandPaletteOpen,
+    openCreateIssueModal,
+    openIssue,
+    pauseTimer,
+    resumeTimer,
+    stopAndLogTimer,
+    setActiveView,
+  } = useAppStore();
+
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [wsMenuOpen, setWsMenuOpen] = useState(false);
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  const bridge = getElectronBridge();
+
+  useEffect(() => {
+    if (!bridge) return;
+    void bridge.window.isMaximized().then(setIsMaximized);
+    return bridge.window.onMaximizedChanged(setIsMaximized);
+  }, [bridge]);
+
+  useEffect(() => {
+    if (!activeTimer?.running) return;
+    const id = setInterval(() => setTickNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [activeTimer?.running]);
+
+  const timerSeconds = activeTimer
+    ? activeTimer.accumulatedSeconds +
+      (activeTimer.running ? Math.max(0, Math.floor((tickNow - activeTimer.startedAtMs) / 1000)) : 0)
+    : 0;
+
+  return (
+    <header className="app-drag relative z-30 flex h-10 shrink-0 items-center justify-between border-b border-subtle bg-sidebar px-3 select-none">
+      {/* Left: Brand & Workspace Switcher */}
+      <div className="app-no-drag flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
+          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-accent text-white shadow-sm">
+            <Layers className="h-3.5 w-3.5" />
+          </div>
+          <span className="text-xs font-semibold tracking-tight text-txt-primary">
+            JIRA <span className="text-accent">Desktop</span>
+          </span>
+        </div>
+
+        <div className="h-4 w-px bg-white/10" />
+
+        {/* Workspace Switcher */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setWsMenuOpen((o) => !o)}
+            className="flex items-center gap-1.5 rounded-md border border-subtle bg-surface px-2 py-1 text-xs text-txt-secondary hover:border-strong hover:text-txt-primary transition-colors"
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                workspaceMode === 'live' ? 'bg-emerald-400' : 'bg-accent'
+              }`}
+            />
+            <span className="max-w-[170px] truncate font-medium text-txt-primary">
+              {workspaceMode === 'live'
+                ? connection?.siteUrl.replace(/^https?:\/\//, '') || 'Jira Cloud'
+                : 'NovaCorp Demo'}
+            </span>
+            <ChevronDown className="h-3 w-3 text-txt-muted" />
+          </button>
+
+          {wsMenuOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={() => setWsMenuOpen(false)} />
+              <div className="absolute left-0 top-8 z-50 w-64 rounded-xl border border-strong bg-elevated p-1.5 shadow-2xl animate-fade-scale">
+                <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-txt-muted">
+                  Active Workspace
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWsMenuOpen(false);
+                    void switchWorkspaceMode('demo');
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs hover:bg-hover transition-colors"
+                >
+                  <div>
+                    <div className="font-medium text-txt-primary">NovaCorp Enterprise (Demo)</div>
+                    <div className="text-[11px] text-txt-muted">Full Software, JSM & Assets CMDB</div>
+                  </div>
+                  {workspaceMode === 'demo' && <Check className="h-3.5 w-3.5 text-accent" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWsMenuOpen(false);
+                    if (connection?.hasStoredToken) {
+                      void switchWorkspaceMode('live');
+                    } else {
+                      setActiveView('connections');
+                    }
+                  }}
+                  className="mt-0.5 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs hover:bg-hover transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-txt-primary truncate">
+                      {connection?.siteUrl
+                        ? connection.siteUrl.replace(/^https?:\/\//, '')
+                        : 'Connect Jira Cloud Site...'}
+                    </div>
+                    <div className="text-[11px] text-txt-muted truncate">
+                      {connection?.email || 'Email + API Token (DPAPI secured)'}
+                    </div>
+                  </div>
+                  {workspaceMode === 'live' && <Check className="h-3.5 w-3.5 text-emerald-400" />}
+                </button>
+
+                <div className="my-1 border-t border-subtle" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWsMenuOpen(false);
+                    setActiveView('connections');
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-accent hover:bg-accent-subtle transition-colors"
+                >
+                  Manage Jira Cloud Connections
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Center: Global Command Search Pill */}
+      <div className="app-no-drag flex flex-1 items-center justify-center px-4 max-w-lg">
+        <button
+          type="button"
+          onClick={() => setCommandPaletteOpen(true)}
+          className="flex w-full items-center justify-between rounded-lg border border-subtle bg-surface/90 px-3 py-1 text-xs text-txt-muted hover:border-strong hover:bg-elevated hover:text-txt-secondary transition-all"
+        >
+          <span className="flex items-center gap-2 truncate">
+            <Search className="h-3.5 w-3.5 text-txt-muted shrink-0" />
+            <span className="truncate">Search issues, JQL/AQL assets, commands...</span>
+          </span>
+          <kbd className="ml-2 shrink-0 rounded border border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-txt-muted">
+            Ctrl+K
+          </kbd>
+        </button>
+      </div>
+
+      {/* Right: Timer Pill, Quick Create, Sync, Window Controls */}
+      <div className="app-no-drag flex items-center gap-1.5">
+        {activeTimer && (
+          <div className="flex items-center gap-1.5 rounded-md border border-accent/40 bg-accent-subtle px-2 py-0.5 text-xs">
+            <Clock className="h-3 w-3 text-accent" />
+            <button
+              type="button"
+              onClick={() => openIssue(activeTimer.issueKey)}
+              className="font-mono font-semibold text-accent hover:underline"
+            >
+              {activeTimer.issueKey}
+            </button>
+            <span className="font-mono tabular-nums text-txt-primary">
+              {formatClockTimer(timerSeconds)}
+            </span>
+            <button
+              type="button"
+              onClick={activeTimer.running ? pauseTimer : resumeTimer}
+              title={activeTimer.running ? 'Pause timer' : 'Resume timer'}
+              className="rounded p-0.5 text-txt-secondary hover:bg-hover hover:text-txt-primary"
+            >
+              {activeTimer.running ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => void stopAndLogTimer()}
+              title="Stop and log work"
+              className="inline-flex items-center gap-0.5 rounded bg-accent px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-accent-hover"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              Log
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => openCreateIssueModal()}
+          className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover transition-colors shadow-sm"
+          title="Create Issue (C)"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>Create</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void syncLiveWorkspace()}
+          disabled={isSyncing}
+          title="Sync Workspace"
+          className="rounded-md border border-subtle bg-surface p-1.5 text-txt-secondary hover:border-strong hover:text-txt-primary transition-colors disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin text-accent' : ''}`} />
+        </button>
+
+        {bridge && (
+          <div className="ml-1 flex items-center border-l border-subtle pl-1.5">
+            <button
+              type="button"
+              onClick={() => void bridge.window.minimize()}
+              title="Minimize"
+              className="flex h-7 w-8 items-center justify-center rounded text-txt-secondary hover:bg-hover hover:text-txt-primary transition-colors"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void bridge.window.maximize()}
+              title={isMaximized ? 'Restore' : 'Maximize'}
+              className="flex h-7 w-8 items-center justify-center rounded text-txt-secondary hover:bg-hover hover:text-txt-primary transition-colors"
+            >
+              <div className="h-2.5 w-2.5 rounded-[2px] border border-current" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void bridge.window.close()}
+              title="Close"
+              className="flex h-7 w-8 items-center justify-center rounded text-txt-secondary hover:bg-rose-600 hover:text-white transition-colors"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+    </header>
+  );
+};

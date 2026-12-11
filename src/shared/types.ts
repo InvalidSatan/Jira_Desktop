@@ -1,0 +1,606 @@
+export type WorkspaceMode = 'demo' | 'live';
+
+export type NavView =
+  | 'my-work'
+  | 'dashboard'
+  | 'explorer'
+  | 'boards'
+  | 'backlog'
+  | 'timeline'
+  | 'queues'
+  | 'assets'
+  | 'connections'
+  | 'settings';
+
+export type StatusCategory = 'todo' | 'indeterminate' | 'done';
+
+export type PriorityName = 'Highest' | 'High' | 'Medium' | 'Low' | 'Lowest';
+
+export type IssueTypeName =
+  | 'Epic'
+  | 'Story'
+  | 'Task'
+  | 'Bug'
+  | 'Incident'
+  | 'Service Request'
+  | 'Change'
+  | 'Subtask';
+
+export interface UserRef {
+  accountId: string;
+  displayName: string;
+  emailAddress?: string;
+  avatarColor?: string;
+  avatarUrl?: string;
+  roleTitle?: string;
+}
+
+export interface Project {
+  id: string;
+  key: string;
+  name: string;
+  projectTypeKey: 'software' | 'service_desk' | 'business';
+  lead?: UserRef;
+  description?: string;
+  color: string;
+}
+
+export interface IssueStatus {
+  id: string;
+  name: string;
+  category: StatusCategory;
+}
+
+export interface AdfNode {
+  type: string;
+  text?: string;
+  attrs?: Record<string, unknown>;
+  marks?: Array<{ type: string; attrs?: Record<string, unknown> }>;
+  content?: AdfNode[];
+}
+
+export interface AdfDocument {
+  version: 1;
+  type: 'doc';
+  content: AdfNode[];
+}
+
+export interface IssueComment {
+  id: string;
+  author: UserRef;
+  bodyAdf?: AdfDocument;
+  bodyText: string;
+  created: string;
+  isInternal?: boolean;
+}
+
+export interface WorklogEntry {
+  id: string;
+  author: UserRef;
+  timeSpentSeconds: number;
+  timeSpentLabel: string;
+  started: string;
+  comment: string;
+}
+
+export interface SlaCycle {
+  breached: boolean;
+  paused: boolean;
+  withinCalendarHours?: boolean;
+  remainingMillis: number;
+  goalMillis: number;
+  elapsedMillis: number;
+  startedAtMs?: number;
+}
+
+export interface SlaMetric {
+  id: string;
+  name: string;
+  ongoingCycle?: SlaCycle;
+  completedCycles?: Array<{
+    breached: boolean;
+    elapsedMillis: number;
+    goalMillis: number;
+  }>;
+}
+
+export interface ApprovalItem {
+  id: string;
+  name: string;
+  finalDecision: 'pending' | 'approved' | 'declined';
+  canAnswerApproval: boolean;
+  approvers: Array<{
+    user: UserRef;
+    decision: 'pending' | 'approved' | 'declined';
+  }>;
+}
+
+export interface IssueLink {
+  id: string;
+  type: string;
+  direction: 'inward' | 'outward';
+  issueKey: string;
+  summary: string;
+  status: IssueStatus;
+}
+
+export interface SubtaskRef {
+  id: string;
+  key: string;
+  summary: string;
+  status: IssueStatus;
+  assignee?: UserRef;
+}
+
+export interface IssueHistoryItem {
+  id: string;
+  author: UserRef;
+  field: string;
+  fromValue?: string;
+  toValue: string;
+  created: string;
+}
+
+export interface Issue {
+  id: string;
+  key: string;
+  projectKey: string;
+  summary: string;
+  descriptionAdf?: AdfDocument;
+  descriptionText: string;
+  status: IssueStatus;
+  priority: PriorityName;
+  issueType: IssueTypeName;
+  assignee?: UserRef;
+  reporter: UserRef;
+  labels: string[];
+  created: string;
+  updated: string;
+  startDate?: string;
+  dueDate?: string;
+  storyPoints?: number;
+  sprintId?: string;
+  epicKey?: string;
+  linkedAssetIds: string[];
+  comments: IssueComment[];
+  worklogs: WorklogEntry[];
+  subtasks: SubtaskRef[];
+  issueLinks: IssueLink[];
+  history: IssueHistoryItem[];
+  slas?: SlaMetric[];
+  approvals?: ApprovalItem[];
+  serviceDeskId?: string;
+  queueIds?: string[];
+  requestType?: string;
+  watching?: boolean;
+  mentionedMe?: boolean;
+}
+
+export interface BoardColumn {
+  name: string;
+  statuses: string[];
+  wipLimit?: number;
+}
+
+export interface Board {
+  id: string;
+  name: string;
+  type: 'scrum' | 'kanban';
+  projectKey: string;
+  columns: BoardColumn[];
+}
+
+export interface Sprint {
+  id: string;
+  name: string;
+  state: 'active' | 'future' | 'closed';
+  goal?: string;
+  startDate?: string;
+  endDate?: string;
+  boardId: string;
+}
+
+export interface ServiceDesk {
+  id: string;
+  projectKey: string;
+  projectName: string;
+}
+
+export interface ServiceQueue {
+  id: string;
+  serviceDeskId: string;
+  name: string;
+  jql: string;
+  issueCount: number;
+}
+
+export type AssetStatus = 'Operational' | 'Degraded' | 'Maintenance' | 'Retired';
+export type AssetCriticality = 'Tier 0' | 'Tier 1' | 'Tier 2' | 'Tier 3';
+
+export interface AssetSchema {
+  id: string;
+  name: string;
+  key: string;
+  description?: string;
+  objectCount: number;
+}
+
+export interface AssetObjectType {
+  id: string;
+  schemaId: string;
+  parentObjectTypeId?: string;
+  name: string;
+  icon: 'server' | 'database' | 'network' | 'cloud' | 'laptop' | 'shield' | 'app' | 'key' | 'folder';
+  description?: string;
+  objectCount: number;
+}
+
+export type AssetAttributeKind =
+  | 'text'
+  | 'textarea'
+  | 'number'
+  | 'boolean'
+  | 'date'
+  | 'url'
+  | 'email'
+  | 'select'
+  | 'status'
+  | 'user'
+  | 'reference';
+
+export interface AssetTypeAttributeDef {
+  id: string;
+  objectTypeId: string;
+  name: string;
+  description?: string;
+  kind: AssetAttributeKind;
+  editable: boolean;
+  required: boolean;
+  multiValue: boolean;
+  options?: string[];
+  statusOptions?: Array<{ id: string; name: string }>;
+  referenceObjectTypeId?: string;
+}
+
+export interface SavedAssetSearch {
+  id: string;
+  name: string;
+  mode: 'serial' | 'aql';
+  query: string;
+  schemaId?: string;
+  allSchemas?: boolean;
+  favorite?: boolean;
+  isBuiltIn?: boolean;
+  createdAt: string;
+}
+
+export interface AssetAttributeValue {
+  attributeId?: string;
+  name: string;
+  type: 'text' | 'status' | 'user' | 'date' | 'number' | 'reference' | 'url';
+  value: string;
+  rawValue?: string;
+  multiValues?: string[];
+  refObjectId?: string;
+}
+
+export interface AssetReference {
+  targetObjectId: string;
+  label: string;
+  direction: 'outbound' | 'inbound';
+}
+
+export interface AssetObject {
+  id: string;
+  objectKey: string;
+  label: string;
+  schemaId: string;
+  objectTypeId: string;
+  objectTypeName: string;
+  status: AssetStatus;
+  criticality?: AssetCriticality;
+  serialNumber?: string;
+  assetTag?: string;
+  owner?: UserRef;
+  attributes: AssetAttributeValue[];
+  references: AssetReference[];
+  connectedIssueKeys: string[];
+  updated: string;
+}
+
+export interface AssetSearchResponse {
+  ok: boolean;
+  objects: AssetObject[];
+  total: number;
+  startAt: number;
+  isLast: boolean;
+  error?: string;
+}
+
+export interface JiraDashboardSummary {
+  id: string;
+  name: string;
+  description?: string;
+  ownerName?: string;
+  isFavourite?: boolean;
+  viewUrl?: string;
+}
+
+export type GadgetKind =
+  | 'filter-results'
+  | 'pie-chart'
+  | 'issue-stats'
+  | 'two-dimensional'
+  | 'assigned-to-me'
+  | 'in-progress'
+  | 'created-vs-resolved'
+  | 'text'
+  | 'generic';
+
+export interface ImportedDashboardGadget {
+  id: string;
+  title: string;
+  kind: GadgetKind;
+  moduleKey?: string;
+  uri?: string;
+  color?: string;
+  position: {
+    column: number;
+    row: number;
+  };
+  resolvedJql?: string;
+  filterName?: string;
+  statType?: string;
+  xStatType?: string;
+  yStatType?: string;
+  num?: number;
+  issues: Issue[];
+  totalCount: number;
+  rawConfig?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface ImportedDashboard {
+  id: string;
+  name: string;
+  description?: string;
+  ownerName?: string;
+  viewUrl?: string;
+  importedAt: string;
+  gadgets: ImportedDashboardGadget[];
+}
+
+export interface SavedFilter {
+  id: string;
+  name: string;
+  jql: string;
+  favorite: boolean;
+  description?: string;
+  isBuiltIn?: boolean;
+}
+
+export interface ActiveTimer {
+  issueKey: string;
+  startedAtMs: number;
+  accumulatedSeconds: number;
+  running: boolean;
+}
+
+export type ThemeMode = 'dark' | 'light';
+export type AccentPalette = 'cobalt' | 'indigo' | 'emerald' | 'amber' | 'rose';
+export type DensityMode = 'compact' | 'comfortable' | 'spacious';
+
+export interface AppPreferences {
+  theme: ThemeMode;
+  accent: AccentPalette;
+  density: DensityMode;
+  autoRefreshMinutes: number;
+  sidebarCollapsed: boolean;
+}
+
+export interface JiraConnectionConfig {
+  siteUrl: string;
+  email: string;
+  assetsWorkspaceId?: string;
+  cloudId?: string;
+  connectedUser?: UserRef;
+  lastSyncedAt?: string;
+  hasStoredToken?: boolean;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  user?: UserRef;
+  cloudId?: string;
+  assetsWorkspaceId?: string;
+  projectCount?: number;
+  boardCount?: number;
+  serviceDeskCount?: number;
+  assetSchemaCount?: number;
+  warnings?: string[];
+  error?: string;
+}
+
+export interface LiveWorkspaceSyncResult {
+  ok: boolean;
+  user?: UserRef;
+  projects: Project[];
+  issues: Issue[];
+  boards: Board[];
+  sprints: Sprint[];
+  serviceDesks: ServiceDesk[];
+  queues: ServiceQueue[];
+  assetSchemas: AssetSchema[];
+  assetObjectTypes: AssetObjectType[];
+  assetObjects: AssetObject[];
+  assetsTotalCount?: number;
+  serialAttributeNames?: string[];
+  savedFilters: SavedFilter[];
+  warnings: string[];
+  error?: string;
+}
+
+export interface CreateIssueInput {
+  projectKey: string;
+  issueType: IssueTypeName;
+  summary: string;
+  descriptionText: string;
+  priority: PriorityName;
+  assigneeAccountId?: string;
+  sprintId?: string;
+  epicKey?: string;
+  storyPoints?: number;
+  dueDate?: string;
+  labels: string[];
+  linkedAssetIds: string[];
+}
+
+export interface CreateAssetInput {
+  schemaId: string;
+  objectTypeId: string;
+  label: string;
+  status: AssetStatus;
+  criticality?: AssetCriticality;
+  ownerAccountId?: string;
+  attributes: AssetAttributeValue[];
+  references: AssetReference[];
+}
+
+export interface IssueTransitionOption {
+  id: string;
+  name: string;
+  toStatus: IssueStatus;
+}
+
+export interface ToastMessage {
+  id: string;
+  type: 'success' | 'error' | 'info' | 'warning';
+  title: string;
+  description?: string;
+}
+
+export interface AppConfigSnapshot {
+  preferences: AppPreferences;
+  connection: JiraConnectionConfig | null;
+  workspaceMode: WorkspaceMode;
+  dpapiAvailable: boolean;
+  importedDashboards?: ImportedDashboard[];
+  savedAssetSearches?: SavedAssetSearch[];
+}
+
+export interface JiraDesktopBridge {
+  isElectron: boolean;
+  window: {
+    minimize: () => Promise<void>;
+    maximize: () => Promise<void>;
+    close: () => Promise<void>;
+    isMaximized: () => Promise<boolean>;
+    onMaximizedChanged: (cb: (maximized: boolean) => void) => () => void;
+  };
+  app: {
+    openExternal: (url: string) => Promise<void>;
+    getVersion: () => Promise<string>;
+  };
+  config: {
+    get: () => Promise<AppConfigSnapshot>;
+    savePreferences: (prefs: AppPreferences) => Promise<void>;
+    saveWorkspaceMode: (mode: WorkspaceMode) => Promise<void>;
+    saveImportedDashboards: (dashboards: ImportedDashboard[]) => Promise<void>;
+    saveAssetSearches: (searches: SavedAssetSearch[]) => Promise<void>;
+    saveConnection: (input: {
+      siteUrl: string;
+      email: string;
+      apiToken?: string;
+      assetsWorkspaceId?: string;
+      cloudId?: string;
+      connectedUser?: UserRef;
+    }) => Promise<JiraConnectionConfig>;
+    clearConnection: () => Promise<void>;
+  };
+  jira: {
+    testConnection: (input: {
+      siteUrl: string;
+      email: string;
+      apiToken?: string;
+      assetsWorkspaceId?: string;
+    }) => Promise<ConnectionTestResult>;
+    syncWorkspace: () => Promise<LiveWorkspaceSyncResult>;
+    searchIssues: (jql: string, maxResults?: number) => Promise<{ ok: boolean; issues: Issue[]; error?: string }>;
+    getTransitions: (issueKey: string) => Promise<{ ok: boolean; transitions: IssueTransitionOption[]; error?: string }>;
+    transitionIssue: (issueKey: string, transitionId: string) => Promise<{ ok: boolean; error?: string }>;
+    createIssue: (input: CreateIssueInput) => Promise<{ ok: boolean; issue?: Issue; error?: string }>;
+    updateIssue: (issueKey: string, patch: Partial<Issue>) => Promise<{ ok: boolean; error?: string }>;
+    addComment: (
+      issueKey: string,
+      bodyText: string,
+      isInternal?: boolean
+    ) => Promise<{ ok: boolean; comment?: IssueComment; error?: string }>;
+    addWorklog: (
+      issueKey: string,
+      timeSpentSeconds: number,
+      comment: string
+    ) => Promise<{ ok: boolean; worklog?: WorklogEntry; error?: string }>;
+    answerApproval: (
+      issueKey: string,
+      approvalId: string,
+      decision: 'approve' | 'decline'
+    ) => Promise<{ ok: boolean; error?: string }>;
+    moveIssuesToSprint: (sprintId: string, issueKeys: string[]) => Promise<{ ok: boolean; error?: string }>;
+    listDashboards: () => Promise<{ ok: boolean; dashboards: JiraDashboardSummary[]; error?: string }>;
+    importDashboard: (
+      dashboardId: string,
+      summary?: JiraDashboardSummary
+    ) => Promise<{ ok: boolean; dashboard?: ImportedDashboard; error?: string }>;
+    searchAssetsAql: (
+      aql: string,
+      workspaceId?: string,
+      startAt?: number,
+      maxResults?: number,
+      fallbackSchemaId?: string
+    ) => Promise<AssetSearchResponse>;
+    searchAssetsBySerial: (
+      query: string,
+      workspaceId?: string,
+      schemaId?: string
+    ) => Promise<AssetSearchResponse>;
+    getAssetConnectedIssues: (
+      objectId: string,
+      workspaceId?: string
+    ) => Promise<{ ok: boolean; issueKeys: string[]; error?: string }>;
+    getObjectTypeAttributes: (
+      objectTypeId: string,
+      workspaceId?: string
+    ) => Promise<{ ok: boolean; attributes: AssetTypeAttributeDef[]; error?: string }>;
+    getAssetObjectFull: (
+      objectId: string,
+      workspaceId?: string
+    ) => Promise<{
+      ok: boolean;
+      object?: AssetObject;
+      attributes?: AssetTypeAttributeDef[];
+      error?: string;
+    }>;
+    updateAssetAttribute: (input: {
+      objectId: string;
+      objectTypeId: string;
+      attributeId: string;
+      values: string[];
+      workspaceId?: string;
+    }) => Promise<{ ok: boolean; object?: AssetObject; error?: string }>;
+    createAssetObject: (
+      input: CreateAssetInput,
+      workspaceId?: string
+    ) => Promise<{ ok: boolean; object?: AssetObject; error?: string }>;
+    updateAssetObject: (
+      objectId: string,
+      patch: Partial<AssetObject>,
+      workspaceId?: string
+    ) => Promise<{ ok: boolean; error?: string }>;
+  };
+}
+
+declare global {
+  interface Window {
+    jiraDesktop?: JiraDesktopBridge;
+  }
+}

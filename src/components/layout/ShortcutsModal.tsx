@@ -1,0 +1,70 @@
+import React from 'react';
+import { Keyboard, X } from 'lucide-react';
+import { useAppStore } from '../../store/useAppStore';
+
+const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
+  { keys: ['Ctrl', 'K'], label: 'Open Global Command Palette' },
+  { keys: ['C'], label: 'Create New Issue' },
+  { keys: ['G', 'M'], label: 'Go to My Work Inbox' },
+  { keys: ['G', 'D'], label: 'Go to Analytics Dashboard' },
+  { keys: ['G', 'E'], label: 'Go to JQL Issue Explorer' },
+  { keys: ['G', 'B'], label: 'Go to Kanban / Scrum Boards' },
+  { keys: ['G', 'S'], label: 'Go to Backlog & Sprints' },
+  { keys: ['G', 'T'], label: 'Go to Roadmap Timeline' },
+  { keys: ['G', 'Q'], label: 'Go to Service Queues' },
+  { keys: ['G', 'A'], label: 'Go to Assets CMDB' },
+  { keys: ['?'], label: 'Show Keyboard Shortcuts' },
+  { keys: ['Esc'], label: 'Close Drawer / Modal' },
+];
+
+export const ShortcutsModal: React.FC = () => {
+  const { shortcutsModalOpen, setShortcutsModalOpen } = useAppStore();
+
+  if (!shortcutsModalOpen) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+      onClick={() => setShortcutsModalOpen(false)}
+    >
+      <div
+        className="w-full max-w-lg rounded-2xl border border-strong bg-elevated shadow-2xl animate-fade-scale overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-subtle px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Keyboard className="h-4 w-4 text-accent" />
+            <h3 className="text-sm font-semibold text-txt-primary">Keyboard Shortcuts</h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShortcutsModalOpen(false)}
+            className="rounded-lg p-1 text-txt-muted hover:bg-hover hover:text-txt-primary"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="grid grid-cols-1 gap-1.5 p-4 max-h-[70vh] overflow-y-auto">
+          {SHORTCUTS.map((s) => (
+            <div
+              key={s.label}
+              className="flex items-center justify-between rounded-lg bg-surface px-3 py-2 border border-subtle"
+            >
+              <span className="text-xs text-txt-secondary">{s.label}</span>
+              <div className="flex items-center gap-1">
+                {s.keys.map((k) => (
+                  <kbd
+                    key={k}
+                    className="rounded border border-strong bg-canvas px-1.5 py-0.5 font-mono text-[11px] font-medium text-txt-primary"
+                  >
+                    {k}
+                  </kbd>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};

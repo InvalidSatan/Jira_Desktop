@@ -1,0 +1,72 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type { JiraDesktopBridge } from '../src/shared/types';
+
+const bridge: JiraDesktopBridge = {
+  isElectron: true,
+  window: {
+    minimize: () => ipcRenderer.invoke('window:minimize'),
+    maximize: () => ipcRenderer.invoke('window:maximize'),
+    close: () => ipcRenderer.invoke('window:close'),
+    isMaximized: () => ipcRenderer.invoke('window:isMaximized'),
+    onMaximizedChanged: (cb) => {
+      const listener = (_event: unknown, maximized: boolean) => cb(maximized);
+      ipcRenderer.on('window:maximized-changed', listener);
+      return () => {
+        ipcRenderer.removeListener('window:maximized-changed', listener);
+      };
+    },
+  },
+  app: {
+    openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
+    getVersion: () => ipcRenderer.invoke('app:getVersion'),
+  },
+  config: {
+    get: () => ipcRenderer.invoke('config:get'),
+    savePreferences: (prefs) => ipcRenderer.invoke('config:savePreferences', prefs),
+    saveWorkspaceMode: (mode) => ipcRenderer.invoke('config:saveWorkspaceMode', mode),
+    saveImportedDashboards: (dashboards) =>
+      ipcRenderer.invoke('config:saveImportedDashboards', dashboards),
+    saveAssetSearches: (searches) =>
+      ipcRenderer.invoke('config:saveAssetSearches', searches),
+    saveConnection: (input) => ipcRenderer.invoke('config:saveConnection', input),
+    clearConnection: () => ipcRenderer.invoke('config:clearConnection'),
+  },
+  jira: {
+    testConnection: (input) => ipcRenderer.invoke('jira:testConnection', input),
+    syncWorkspace: () => ipcRenderer.invoke('jira:syncWorkspace'),
+    searchIssues: (jql, maxResults) => ipcRenderer.invoke('jira:searchIssues', jql, maxResults),
+    getTransitions: (issueKey) => ipcRenderer.invoke('jira:getTransitions', issueKey),
+    transitionIssue: (issueKey, transitionId) =>
+      ipcRenderer.invoke('jira:transitionIssue', issueKey, transitionId),
+    createIssue: (input) => ipcRenderer.invoke('jira:createIssue', input),
+    updateIssue: (issueKey, patch) => ipcRenderer.invoke('jira:updateIssue', issueKey, patch),
+    addComment: (issueKey, bodyText, isInternal) =>
+      ipcRenderer.invoke('jira:addComment', issueKey, bodyText, isInternal),
+    addWorklog: (issueKey, timeSpentSeconds, comment) =>
+      ipcRenderer.invoke('jira:addWorklog', issueKey, timeSpentSeconds, comment),
+    answerApproval: (issueKey, approvalId, decision) =>
+      ipcRenderer.invoke('jira:answerApproval', issueKey, approvalId, decision),
+    moveIssuesToSprint: (sprintId, issueKeys) =>
+      ipcRenderer.invoke('jira:moveIssuesToSprint', sprintId, issueKeys),
+    listDashboards: () => ipcRenderer.invoke('jira:listDashboards'),
+    importDashboard: (dashboardId, summary) =>
+      ipcRenderer.invoke('jira:importDashboard', dashboardId, summary),
+    searchAssetsAql: (aql, workspaceId, startAt, maxResults, fallbackSchemaId) =>
+      ipcRenderer.invoke('jira:searchAssetsAql', aql, workspaceId, startAt, maxResults, fallbackSchemaId),
+    searchAssetsBySerial: (query, workspaceId, schemaId) =>
+      ipcRenderer.invoke('jira:searchAssetsBySerial', query, workspaceId, schemaId),
+    getAssetConnectedIssues: (objectId, workspaceId) =>
+      ipcRenderer.invoke('jira:getAssetConnectedIssues', objectId, workspaceId),
+    getObjectTypeAttributes: (objectTypeId, workspaceId) =>
+      ipcRenderer.invoke('jira:getObjectTypeAttributes', objectTypeId, workspaceId),
+    getAssetObjectFull: (objectId, workspaceId) =>
+      ipcRenderer.invoke('jira:getAssetObjectFull', objectId, workspaceId),
+    updateAssetAttribute: (input) => ipcRenderer.invoke('jira:updateAssetAttribute', input),
+    createAssetObject: (input, workspaceId) =>
+      ipcRenderer.invoke('jira:createAssetObject', input, workspaceId),
+    updateAssetObject: (objectId, patch, workspaceId) =>
+      ipcRenderer.invoke('jira:updateAssetObject', objectId, patch, workspaceId),
+  },
+};
+
+contextBridge.exposeInMainWorld('jiraDesktop', bridge);

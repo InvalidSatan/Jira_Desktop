@@ -1,0 +1,1854 @@
+import { create } from 'zustand';
+import {
+  buildDemoImportedDashboard,
+  createDemoDataset,
+  DEFAULT_SAVED_ASSET_SEARCHES,
+  DEMO_IMPORTABLE_DASHBOARDS,
+  DEMO_OBJECT_TYPE_ATTRIBUTES,
+  DEMO_USERS,
+  STATUS_CATALOG,
+  type DemoDataset,
+} from '../data/demoData';
+import {
+  dataService,
+  loadDemoDataset,
+  resetDemoDatasetStorage,
+  saveDemoDataset,
+} from '../services/dataService';
+import { textToAdf } from '../shared/adf';
+import type {
+  ActiveTimer,
+  AppPreferences,
+  AssetObject,
+  AssetObjectType,
+  AssetSchema,
+  AssetStatus,
+  AssetTypeAttributeDef,
+  Board,
+  ConnectionTestResult,
+  CreateAssetInput,
+  CreateIssueInput,
+  ImportedDashboard,
+  Issue,
+  IssueComment,
+  IssueStatus,
+  JiraConnectionConfig,
+  JiraDashboardSummary,
+  NavView,
+  PriorityName,
+  Project,
+  SavedAssetSearch,
+  SavedFilter,
+  ServiceDesk,
+  ServiceQueue,
+  Sprint,
+  ToastMessage,
+  UserRef,
+  WorklogEntry,
+  WorkspaceMode,
+} from '../shared/types';
+import { formatDuration } from '../utils/formatters';
+
+export interface CreateIssueDefaults {
+  projectKey?: string;
+  issueType?: Issue['issueType'];
+  sprintId?: string;
+  epicKey?: string;
+  linkedAssetIds?: string[];
+}
+
+interface AppState {
+  initialized: boolean;
+  workspaceMode: WorkspaceMode;
+  connection: JiraConnectionConfig | null;
+  dpapiAvailable: boolean;
+  isSyncing: boolean;
+  lastSyncedAt: string | null;
+  lastSyncError: string | null;
+  lastSyncWarnings: string[];
+  activeView: NavView;
+
+  currentUser: UserRef;
+  users: UserRef[];
+  projects: Project[];
+  boards: Board[];
+  sprints: Sprint[];
+  serviceDesks: ServiceDesk[];
+  queues: ServiceQueue[];
+  assetSchemas: AssetSchema[];
+  assetObjectTypes: AssetObjectType[];
+  assetObjects: AssetObject[];
+  assetTypeAttributes: Record<string, AssetTypeAttributeDef[]>;
+  assetDetailLoading: boolean;
+  assetsTotalCount: number;
+  assetsIsLast: boolean;
+  assetsLoading: boolean;
+  assetsQueryLabel: string | null;
+  serialAttributeNames: string[];
+  savedAssetSearches: SavedAssetSearch[];
+  issues: Issue[];
+  savedFilters: SavedFilter[];
+  importedDashboards: ImportedDashboard[];
+  activeDashboardId: string;
+
+  selectedIssueKey: string | null;
+  issueDetailLoading: boolean;
+  issueDetailError: string | null;
+  selectedAssetId: string | null;
+  activeAssetSchemaId: string | null;
+
+  commandPaletteOpen: boolean;
+  createIssueModalOpen: boolean;
+  createIssueDefaults: CreateIssueDefaults;
+  shortcutsModalOpen: boolean;
+
+  activeTimer: ActiveTimer | null;
+  preferences: AppPreferences;
+  toasts: ToastMessage[];
+
+  initApp: () => Promise<void>;
+  setActiveView: (view: NavView) => void;
+  openIssue: (issueKey: string | null) => void;
+  openAsset: (assetId: string | null, switchToView?: boolean) => void;
+  setActiveAssetSchemaId: (schemaId: string) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  openCreateIssueModal: (defaults?: CreateIssueDefaults) => void;
+  closeCreateIssueModal: () => void;
+  setShortcutsModalOpen: (open: boolean) => void;
+
+  pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
+  dismissToast: (id: string) => void;
+
+  updatePreferences: (patch: Partial<AppPreferences>) => void;
+
+  // Issue actions
+  transitionIssueStatus: (issueKey: string, nextStatus: IssueStatus, liveTransitionId?: string) => Promise<void>;
+  updateIssue: (issueKey: string, patch: Partial<Issue>) => Promise<void>;
+  createIssue: (input: CreateIssueInput) => Promise<Issue | null>;
+  addComment: (issueKey: string, bodyText: string, isInternal?: boolean) => Promise<void>;
+  addWorklog: (issueKey: string, timeSpentSeconds: number, comment: string) => Promise<void>;
+  toggleSubtask: (issueKey: string, subtaskId: string) => void;
+  addSubtask: (issueKey: string, summary: string) => void;
+  bulkUpdateIssues: (
+    issueKeys: string[],
+    patch: { status?: IssueStatus; priority?: PriorityName; assignee?: UserRef | undefined }
+  ) => Promise<void>;
+  answerApproval: (issueKey: string, approvalId: string, decision: 'approve' | 'decline') => Promise<void>;
+
+  // Agile sprint actions
+  moveIssueToSprint: (issueKey: string, sprintId: string | undefined) => Promise<void>;
+  startSprint: (sprintId: string) => void;
+  completeSprint: (sprintId: string) => void;
+
+  // Assets CMDB actions
+  createAssetObject: (input: CreateAssetInput) => Promise<AssetObject | null>;
+  updateAssetObject: (objectId: string, patch: Partial<AssetObject>) => Promise<void>;
+  linkAssetToIssue: (issueKey: string, assetId: string) => void;
+  unlinkAssetFromIssue: (issueKey: string, assetId: string) => void;
+  searchLiveAssetsAql: (aql: string) => Promise<void>;
+  loadLiveAssetsScope: (
+    schemaId: string | null,
+    objectTypeId: string | null,
+    append?: boolean
+  ) => Promise<void>;
+  searchLiveAssetsQuick: (
+    query: string,
+    mode: 'serial' | 'aql',
+    scopeSchemaId?: string
+  ) => Promise<{ ok: boolean; count: number; error?: string }>;
+  loadLiveAssetConnectedIssues: (objectId: string) => Promise<void>;
+  loadAssetDetails: (objectId: string) => Promise<void>;
+  loadObjectTypeAttributes: (objectTypeId: string) => Promise<AssetTypeAttributeDef[]>;
+  saveAssetAttributeValue: (
+    objectId: string,
+    def: AssetTypeAttributeDef,
+    displayValue: string,
+    rawValue?: string
+  ) => Promise<boolean>;
+  saveAssetSearch: (input: Omit<SavedAssetSearch, 'id' | 'createdAt'>) => void;
+  toggleAssetSearchFavorite: (id: string) => void;
+  deleteAssetSearch: (id: string) => void;
+  loadEpicChildrenLive: (epicKey: string) => Promise<void>;
+  runLiveJqlSearch: (jql: string) => Promise<{ ok: boolean; issues: Issue[]; error?: string }>;
+
+  // Dashboard Importer actions
+  setActiveDashboardId: (dashboardId: string) => void;
+  fetchAvailableDashboards: () => Promise<{
+    ok: boolean;
+    dashboards: JiraDashboardSummary[];
+    error?: string;
+  }>;
+  importJiraDashboard: (summary: JiraDashboardSummary) => Promise<ImportedDashboard | null>;
+  refreshImportedDashboard: (dashboardId: string) => Promise<void>;
+  removeImportedDashboard: (dashboardId: string) => void;
+
+  // Filters
+  saveFilter: (name: string, jql: string, description?: string) => void;
+  toggleFilterFavorite: (filterId: string) => void;
+  deleteFilter: (filterId: string) => void;
+
+  // Timer
+  startTimer: (issueKey: string) => void;
+  pauseTimer: () => void;
+  resumeTimer: () => void;
+  discardTimer: () => void;
+  stopAndLogTimer: (comment?: string) => Promise<void>;
+
+  // Connection & workspace switching
+  switchWorkspaceMode: (mode: WorkspaceMode) => Promise<void>;
+  testLiveConnection: (input: {
+    siteUrl: string;
+    email: string;
+    apiToken?: string;
+    assetsWorkspaceId?: string;
+  }) => Promise<ConnectionTestResult>;
+  connectAndSyncLive: (input: {
+    siteUrl: string;
+    email: string;
+    apiToken?: string;
+    assetsWorkspaceId?: string;
+  }) => Promise<ConnectionTestResult>;
+  syncLiveWorkspace: () => Promise<void>;
+  disconnectLiveJira: () => Promise<void>;
+  resetDemoData: () => void;
+}
+
+const DEFAULT_PREFS: AppPreferences = {
+  theme: 'dark',
+  accent: 'cobalt',
+  density: 'comfortable',
+  autoRefreshMinutes: 5,
+  sidebarCollapsed: false,
+};
+
+function applyDomPreferences(prefs: AppPreferences): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  root.setAttribute('data-theme', prefs.theme);
+  root.setAttribute('data-accent', prefs.accent);
+  root.setAttribute('data-density', prefs.density);
+}
+
+function persistIfDemo(state: AppState): void {
+  if (state.workspaceMode !== 'demo') return;
+  const payload: DemoDataset = {
+    currentUser: state.currentUser,
+    users: state.users,
+    projects: state.projects,
+    boards: state.boards,
+    sprints: state.sprints,
+    serviceDesks: state.serviceDesks,
+    queues: state.queues,
+    assetSchemas: state.assetSchemas,
+    assetObjectTypes: state.assetObjectTypes,
+    assetObjects: state.assetObjects,
+    issues: state.issues,
+    savedFilters: state.savedFilters,
+  };
+  saveDemoDataset(payload);
+}
+
+function recomputeQueueCounts(queues: ServiceQueue[], issues: Issue[]): ServiceQueue[] {
+  return queues.map((q) => {
+    if (q.id === 'q-all') {
+      return {
+        ...q,
+        issueCount: issues.filter((i) => i.projectKey === 'ITSD' && i.status.category !== 'done').length,
+      };
+    }
+    if (q.id === 'q-sla-risk') {
+      return {
+        ...q,
+        issueCount: issues.filter(
+          (i) =>
+            i.projectKey === 'ITSD' &&
+            i.status.category !== 'done' &&
+            i.slas?.some(
+              (s) =>
+                s.ongoingCycle &&
+                (s.ongoingCycle.breached || s.ongoingCycle.remainingMillis < 60 * 60 * 1000)
+            )
+        ).length,
+      };
+    }
+    if (q.id === 'q-approvals') {
+      return {
+        ...q,
+        issueCount: issues.filter(
+          (i) =>
+            i.projectKey === 'ITSD' &&
+            i.status.category !== 'done' &&
+            i.approvals?.some((a) => a.finalDecision === 'pending')
+        ).length,
+      };
+    }
+    if (q.id === 'q-unassigned') {
+      return {
+        ...q,
+        issueCount: issues.filter(
+          (i) => i.projectKey === 'ITSD' && i.status.category !== 'done' && !i.assignee
+        ).length,
+      };
+    }
+    if (q.id === 'q-incidents') {
+      return {
+        ...q,
+        issueCount: issues.filter(
+          (i) =>
+            i.projectKey === 'ITSD' &&
+            i.status.category !== 'done' &&
+            i.issueType === 'Incident'
+        ).length,
+      };
+    }
+    return q;
+  });
+}
+
+function mergeIssuesByKey(existing: Issue[], incoming: Issue[]): Issue[] {
+  if (incoming.length === 0) return existing;
+  const incomingMap = new Map(incoming.map((item) => [item.key, item]));
+  const seen = new Set<string>();
+  const merged = existing.map((item) => {
+    const replacement = incomingMap.get(item.key);
+    seen.add(item.key);
+    return replacement ?? item;
+  });
+  for (const item of incoming) {
+    if (!seen.has(item.key)) {
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+const initialDemo = createDemoDataset();
+
+export const useAppStore = create<AppState>((set, get) => ({
+  initialized: false,
+  workspaceMode: 'demo',
+  connection: null,
+  dpapiAvailable: false,
+  isSyncing: false,
+  lastSyncedAt: null,
+  lastSyncError: null,
+  lastSyncWarnings: [],
+  activeView: 'my-work',
+
+  currentUser: initialDemo.currentUser,
+  users: initialDemo.users,
+  projects: initialDemo.projects,
+  boards: initialDemo.boards,
+  sprints: initialDemo.sprints,
+  serviceDesks: initialDemo.serviceDesks,
+  queues: initialDemo.queues,
+  assetSchemas: initialDemo.assetSchemas,
+  assetObjectTypes: initialDemo.assetObjectTypes,
+  assetObjects: initialDemo.assetObjects,
+  assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
+  assetDetailLoading: false,
+  assetsTotalCount: initialDemo.assetObjects.length,
+  assetsIsLast: true,
+  assetsLoading: false,
+  assetsQueryLabel: null,
+  serialAttributeNames: ['Serial Number'],
+  savedAssetSearches: DEFAULT_SAVED_ASSET_SEARCHES,
+  issues: initialDemo.issues,
+  savedFilters: initialDemo.savedFilters,
+  importedDashboards: [],
+  activeDashboardId: 'overview',
+
+  selectedIssueKey: null,
+  issueDetailLoading: false,
+  issueDetailError: null,
+  selectedAssetId: initialDemo.assetObjects[8]?.id ?? null,
+  activeAssetSchemaId: initialDemo.assetSchemas[0]?.id ?? null,
+
+  commandPaletteOpen: false,
+  createIssueModalOpen: false,
+  createIssueDefaults: {},
+  shortcutsModalOpen: false,
+
+  activeTimer: null,
+  preferences: DEFAULT_PREFS,
+  toasts: [],
+
+  initApp: async () => {
+    const cfg = await dataService.loadInitialConfig();
+    applyDomPreferences(cfg.preferences);
+    const demo = loadDemoDataset();
+
+    set({
+      initialized: true,
+      preferences: cfg.preferences,
+      connection: cfg.connection,
+      dpapiAvailable: cfg.dpapiAvailable,
+      workspaceMode: cfg.workspaceMode,
+      currentUser: demo.currentUser,
+      users: demo.users,
+      projects: demo.projects,
+      boards: demo.boards,
+      sprints: demo.sprints,
+      serviceDesks: demo.serviceDesks,
+      queues: recomputeQueueCounts(demo.queues, demo.issues),
+      assetSchemas: demo.assetSchemas,
+      assetObjectTypes: demo.assetObjectTypes,
+      assetObjects: demo.assetObjects,
+      assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
+      assetsTotalCount: demo.assetObjects.length,
+      assetsIsLast: true,
+      assetsLoading: false,
+      assetsQueryLabel: null,
+      issues: demo.issues,
+      savedFilters: demo.savedFilters,
+      importedDashboards: cfg.importedDashboards ?? [],
+      savedAssetSearches:
+        cfg.savedAssetSearches && cfg.savedAssetSearches.length > 0
+          ? cfg.savedAssetSearches
+          : DEFAULT_SAVED_ASSET_SEARCHES,
+      selectedAssetId: demo.assetObjects.find((a) => a.status === 'Degraded')?.id ?? demo.assetObjects[0]?.id ?? null,
+      activeAssetSchemaId: demo.assetSchemas[0]?.id ?? null,
+    });
+
+    if (cfg.workspaceMode === 'live' && cfg.connection?.hasStoredToken) {
+      await get().syncLiveWorkspace();
+    }
+  },
+
+  setActiveView: (view) => set({ activeView: view }),
+
+  openIssue: (issueKey) => {
+    set({
+      selectedIssueKey: issueKey,
+      issueDetailError: null,
+      issueDetailLoading: false,
+    });
+    if (!issueKey) return;
+    if (get().workspaceMode !== 'live') return;
+    if (get().issues.some((i) => i.key === issueKey)) return;
+
+    set({ issueDetailLoading: true });
+    const safeKey = issueKey.replace(/"/g, '');
+    void dataService.searchIssuesLive(`key = "${safeKey}"`, 1).then((res) => {
+      if (get().selectedIssueKey !== issueKey) return;
+      if (res.ok && res.issues.length > 0) {
+        set((s) => ({
+          issues: mergeIssuesByKey(s.issues, res.issues),
+          issueDetailLoading: false,
+          issueDetailError: null,
+        }));
+      } else {
+        set({
+          issueDetailLoading: false,
+          issueDetailError: res.error || `Could not load ${issueKey} from Jira Cloud.`,
+        });
+      }
+    });
+  },
+
+  openAsset: (assetId, switchToView = false) => {
+    const target = get().assetObjects.find((a) => a.id === assetId);
+    set((s) => ({
+      selectedAssetId: assetId,
+      activeAssetSchemaId: target ? target.schemaId : s.activeAssetSchemaId,
+      activeView: switchToView ? 'assets' : s.activeView,
+    }));
+  },
+
+  setActiveAssetSchemaId: (schemaId) => set({ activeAssetSchemaId: schemaId }),
+
+  setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
+
+  openCreateIssueModal: (defaults = {}) =>
+    set({ createIssueModalOpen: true, createIssueDefaults: defaults }),
+
+  closeCreateIssueModal: () => set({ createIssueModalOpen: false, createIssueDefaults: {} }),
+
+  setShortcutsModalOpen: (open) => set({ shortcutsModalOpen: open }),
+
+  pushToast: (toast) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    set((s) => ({ toasts: [...s.toasts, { ...toast, id }] }));
+    setTimeout(() => {
+      get().dismissToast(id);
+    }, 4200);
+  },
+
+  dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+  updatePreferences: (patch) => {
+    const next = { ...get().preferences, ...patch };
+    applyDomPreferences(next);
+    set({ preferences: next });
+    void dataService.savePreferences(next);
+  },
+
+  transitionIssueStatus: async (issueKey, nextStatus, liveTransitionId) => {
+    const prev = get().issues;
+    const nowIso = new Date().toISOString();
+    const user = get().currentUser;
+
+    set((s) => {
+      const updated = s.issues.map((issue) => {
+        if (issue.key !== issueKey) return issue;
+        return {
+          ...issue,
+          status: nextStatus,
+          updated: nowIso,
+          history: [
+            {
+              id: `hist-${Date.now()}`,
+              author: user,
+              field: 'Status',
+              fromValue: issue.status.name,
+              toValue: nextStatus.name,
+              created: nowIso,
+            },
+            ...issue.history,
+          ],
+        };
+      });
+      return {
+        issues: updated,
+        queues: recomputeQueueCounts(s.queues, updated),
+      };
+    });
+
+    if (get().workspaceMode === 'live') {
+      let transitionId = liveTransitionId;
+      if (!transitionId) {
+        const opts = await dataService.getTransitions(issueKey);
+        const match = opts.find(
+          (o) =>
+            o.toStatus.name.toLowerCase() === nextStatus.name.toLowerCase() ||
+            o.name.toLowerCase() === nextStatus.name.toLowerCase()
+        );
+        transitionId = match?.id;
+      }
+      if (!transitionId) {
+        set({ issues: prev });
+        get().pushToast({
+          type: 'error',
+          title: `No workflow transition to "${nextStatus.name}"`,
+          description: `Check Jira workflow rules for ${issueKey}.`,
+        });
+        return;
+      }
+      const res = await dataService.transitionIssueLive(issueKey, transitionId);
+      if (!res.ok) {
+        set({ issues: prev });
+        get().pushToast({ type: 'error', title: 'Transition failed', description: res.error });
+        return;
+      }
+    } else {
+      persistIfDemo(get());
+    }
+
+    get().pushToast({
+      type: 'success',
+      title: `${issueKey} moved to ${nextStatus.name}`,
+    });
+  },
+
+  updateIssue: async (issueKey, patch) => {
+    const prev = get().issues;
+    const nowIso = new Date().toISOString();
+
+    set((s) => {
+      const updated = s.issues.map((issue) => {
+        if (issue.key !== issueKey) return issue;
+        const nextDescAdf =
+          patch.descriptionText !== undefined ? textToAdf(patch.descriptionText) : issue.descriptionAdf;
+        return {
+          ...issue,
+          ...patch,
+          descriptionAdf: nextDescAdf,
+          updated: nowIso,
+        };
+      });
+      return {
+        issues: updated,
+        queues: recomputeQueueCounts(s.queues, updated),
+      };
+    });
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.updateIssueLive(issueKey, patch);
+      if (!res.ok) {
+        set({ issues: prev });
+        get().pushToast({ type: 'error', title: 'Update failed', description: res.error });
+        return;
+      }
+    } else {
+      persistIfDemo(get());
+    }
+  },
+
+  createIssue: async (input) => {
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.createIssueLive(input);
+      if (!res.ok || !res.issue) {
+        get().pushToast({ type: 'error', title: 'Create issue failed', description: res.error });
+        return null;
+      }
+      set((s) => ({
+        issues: [res.issue!, ...s.issues],
+      }));
+      get().pushToast({ type: 'success', title: `Created ${res.issue.key}` });
+      return res.issue;
+    }
+
+    const s = get();
+    const existingNums = s.issues
+      .filter((i) => i.projectKey === input.projectKey)
+      .map((i) => Number(i.key.split('-')[1] ?? 0))
+      .filter((n) => !Number.isNaN(n));
+    const nextNum = (existingNums.length > 0 ? Math.max(...existingNums) : 100) + 1;
+    const key = `${input.projectKey}-${nextNum}`;
+    const nowIso = new Date().toISOString();
+    const assignee = input.assigneeAccountId
+      ? s.users.find((u) => u.accountId === input.assigneeAccountId)
+      : undefined;
+    const project = s.projects.find((p) => p.key === input.projectKey);
+
+    const newIssue: Issue = {
+      id: `iss-${Date.now()}`,
+      key,
+      projectKey: input.projectKey,
+      summary: input.summary,
+      descriptionText: input.descriptionText,
+      descriptionAdf: textToAdf(input.descriptionText),
+      status:
+        project?.projectTypeKey === 'service_desk'
+          ? STATUS_CATALOG.waitingSupport
+          : input.sprintId
+          ? STATUS_CATALOG.todo
+          : STATUS_CATALOG.backlog,
+      priority: input.priority,
+      issueType: input.issueType,
+      assignee,
+      reporter: s.currentUser,
+      labels: input.labels,
+      created: nowIso,
+      updated: nowIso,
+      startDate: nowIso.slice(0, 10),
+      dueDate: input.dueDate || undefined,
+      storyPoints: input.storyPoints,
+      sprintId: input.sprintId || undefined,
+      epicKey: input.epicKey || undefined,
+      linkedAssetIds: input.linkedAssetIds,
+      comments: [],
+      worklogs: [],
+      subtasks: [],
+      issueLinks: [],
+      history: [],
+      serviceDeskId: project?.projectTypeKey === 'service_desk' ? 'sd-1' : undefined,
+      queueIds: project?.projectTypeKey === 'service_desk' ? ['q-all'] : undefined,
+      requestType:
+        project?.projectTypeKey === 'service_desk' ? input.issueType : undefined,
+      slas:
+        project?.projectTypeKey === 'service_desk'
+          ? [
+              {
+                id: `sla-tfr-${Date.now()}`,
+                name: 'Time to First Response',
+                ongoingCycle: {
+                  breached: false,
+                  paused: false,
+                  remainingMillis: 60 * 60 * 1000,
+                  goalMillis: 60 * 60 * 1000,
+                  elapsedMillis: 0,
+                  startedAtMs: Date.now(),
+                },
+              },
+            ]
+          : undefined,
+      watching: true,
+    };
+
+    // Update linked asset objects to reference this new issue key
+    const updatedAssets = s.assetObjects.map((asset) => {
+      if (!input.linkedAssetIds.includes(asset.id)) return asset;
+      return {
+        ...asset,
+        connectedIssueKeys: Array.from(new Set([key, ...asset.connectedIssueKeys])),
+      };
+    });
+
+    const updatedIssues = [newIssue, ...s.issues];
+    set({
+      issues: updatedIssues,
+      assetObjects: updatedAssets,
+      queues: recomputeQueueCounts(s.queues, updatedIssues),
+    });
+    persistIfDemo(get());
+
+    get().pushToast({
+      type: 'success',
+      title: `Created ${key}`,
+      description: input.summary,
+    });
+    return newIssue;
+  },
+
+  addComment: async (issueKey, bodyText, isInternal) => {
+    const trimmed = bodyText.trim();
+    if (!trimmed) return;
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.addCommentLive(issueKey, trimmed, isInternal);
+      if (!res.ok || !res.comment) {
+        get().pushToast({ type: 'error', title: 'Comment failed', description: res.error });
+        return;
+      }
+      set((s) => ({
+        issues: s.issues.map((i) =>
+          i.key === issueKey
+            ? { ...i, comments: [...i.comments, res.comment!], updated: new Date().toISOString() }
+            : i
+        ),
+      }));
+      return;
+    }
+
+    const newComment: IssueComment = {
+      id: `cmt-${Date.now()}`,
+      author: get().currentUser,
+      bodyText: trimmed,
+      bodyAdf: textToAdf(trimmed),
+      created: new Date().toISOString(),
+      isInternal,
+    };
+
+    set((s) => ({
+      issues: s.issues.map((i) =>
+        i.key === issueKey
+          ? { ...i, comments: [...i.comments, newComment], updated: new Date().toISOString() }
+          : i
+      ),
+    }));
+    persistIfDemo(get());
+    get().pushToast({
+      type: 'success',
+      title: isInternal ? 'Internal note added' : 'Comment posted',
+      description: issueKey,
+    });
+  },
+
+  addWorklog: async (issueKey, timeSpentSeconds, comment) => {
+    if (timeSpentSeconds <= 0) return;
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.addWorklogLive(issueKey, timeSpentSeconds, comment);
+      if (!res.ok || !res.worklog) {
+        get().pushToast({ type: 'error', title: 'Worklog failed', description: res.error });
+        return;
+      }
+      set((s) => ({
+        issues: s.issues.map((i) =>
+          i.key === issueKey
+            ? { ...i, worklogs: [...i.worklogs, res.worklog!], updated: new Date().toISOString() }
+            : i
+        ),
+      }));
+      get().pushToast({ type: 'success', title: `Logged ${res.worklog.timeSpentLabel} to ${issueKey}` });
+      return;
+    }
+
+    const entry: WorklogEntry = {
+      id: `wl-${Date.now()}`,
+      author: get().currentUser,
+      timeSpentSeconds,
+      timeSpentLabel: formatDuration(timeSpentSeconds),
+      started: new Date().toISOString(),
+      comment: comment.trim() || 'Logged work from JIRA Desktop',
+    };
+
+    set((s) => ({
+      issues: s.issues.map((i) =>
+        i.key === issueKey
+          ? { ...i, worklogs: [...i.worklogs, entry], updated: new Date().toISOString() }
+          : i
+      ),
+    }));
+    persistIfDemo(get());
+    get().pushToast({
+      type: 'success',
+      title: `Logged ${entry.timeSpentLabel} to ${issueKey}`,
+    });
+  },
+
+  toggleSubtask: (issueKey, subtaskId) => {
+    set((s) => ({
+      issues: s.issues.map((issue) => {
+        if (issue.key !== issueKey) return issue;
+        return {
+          ...issue,
+          updated: new Date().toISOString(),
+          subtasks: issue.subtasks.map((sub) => {
+            if (sub.id !== subtaskId) return sub;
+            const nextStatus =
+              sub.status.category === 'done' ? STATUS_CATALOG.todo : STATUS_CATALOG.done;
+            return { ...sub, status: nextStatus };
+          }),
+        };
+      }),
+    }));
+    persistIfDemo(get());
+  },
+
+  addSubtask: (issueKey, summary) => {
+    const trimmed = summary.trim();
+    if (!trimmed) return;
+    set((s) => ({
+      issues: s.issues.map((issue) => {
+        if (issue.key !== issueKey) return issue;
+        const subKey = `${issue.projectKey}-${Math.floor(500 + Math.random() * 400)}`;
+        return {
+          ...issue,
+          updated: new Date().toISOString(),
+          subtasks: [
+            ...issue.subtasks,
+            {
+              id: `sub-${Date.now()}`,
+              key: subKey,
+              summary: trimmed,
+              status: STATUS_CATALOG.todo,
+              assignee: s.currentUser,
+            },
+          ],
+        };
+      }),
+    }));
+    persistIfDemo(get());
+  },
+
+  bulkUpdateIssues: async (issueKeys, patch) => {
+    if (issueKeys.length === 0) return;
+    const keySet = new Set(issueKeys);
+    const nowIso = new Date().toISOString();
+
+    if (get().workspaceMode === 'live') {
+      for (const k of issueKeys) {
+        if (patch.priority || 'assignee' in patch) {
+          await dataService.updateIssueLive(k, {
+            priority: patch.priority,
+            assignee: patch.assignee,
+          });
+        }
+      }
+    }
+
+    set((s) => {
+      const updated = s.issues.map((issue) => {
+        if (!keySet.has(issue.key)) return issue;
+        return {
+          ...issue,
+          status: patch.status ?? issue.status,
+          priority: patch.priority ?? issue.priority,
+          assignee: 'assignee' in patch ? patch.assignee : issue.assignee,
+          updated: nowIso,
+        };
+      });
+      return {
+        issues: updated,
+        queues: recomputeQueueCounts(s.queues, updated),
+      };
+    });
+    persistIfDemo(get());
+    get().pushToast({
+      type: 'success',
+      title: `Updated ${issueKeys.length} issue${issueKeys.length === 1 ? '' : 's'}`,
+    });
+  },
+
+  answerApproval: async (issueKey, approvalId, decision) => {
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.answerApprovalLive(issueKey, approvalId, decision);
+      if (!res.ok) {
+        get().pushToast({ type: 'error', title: 'Approval failed', description: res.error });
+        return;
+      }
+    }
+
+    const finalDecision: 'approved' | 'declined' = decision === 'approve' ? 'approved' : 'declined';
+    set((s) => {
+      const updated = s.issues.map((issue) => {
+        if (issue.key !== issueKey || !issue.approvals) return issue;
+        return {
+          ...issue,
+          updated: new Date().toISOString(),
+          status:
+            decision === 'approve'
+              ? STATUS_CATALOG.inProgress
+              : STATUS_CATALOG.resolved,
+          approvals: issue.approvals.map((app) =>
+            app.id === approvalId
+              ? {
+                  ...app,
+                  finalDecision,
+                  canAnswerApproval: false,
+                  approvers: app.approvers.map((ap) =>
+                    ap.user.accountId === s.currentUser.accountId
+                      ? { ...ap, decision: finalDecision }
+                      : ap
+                  ),
+                }
+              : app
+          ),
+        };
+      });
+      return {
+        issues: updated,
+        queues: recomputeQueueCounts(s.queues, updated),
+      };
+    });
+    persistIfDemo(get());
+    get().pushToast({
+      type: decision === 'approve' ? 'success' : 'warning',
+      title: `${issueKey} ${decision === 'approve' ? 'Approved' : 'Declined'}`,
+    });
+  },
+
+  moveIssueToSprint: async (issueKey, sprintId) => {
+    if (get().workspaceMode === 'live' && sprintId) {
+      const res = await dataService.moveIssuesToSprintLive(sprintId, [issueKey]);
+      if (!res.ok) {
+        get().pushToast({ type: 'error', title: 'Sprint update failed', description: res.error });
+        return;
+      }
+    }
+
+    set((s) => ({
+      issues: s.issues.map((issue) =>
+        issue.key === issueKey
+          ? {
+              ...issue,
+              sprintId,
+              status:
+                sprintId && issue.status.name === 'Backlog'
+                  ? STATUS_CATALOG.todo
+                  : !sprintId && issue.status.category === 'todo'
+                  ? STATUS_CATALOG.backlog
+                  : issue.status,
+              updated: new Date().toISOString(),
+            }
+          : issue
+      ),
+    }));
+    persistIfDemo(get());
+    get().pushToast({
+      type: 'info',
+      title: sprintId ? `Moved ${issueKey} to sprint` : `Moved ${issueKey} to Backlog`,
+    });
+  },
+
+  startSprint: (sprintId) => {
+    set((s) => ({
+      sprints: s.sprints.map((sp) =>
+        sp.id === sprintId ? { ...sp, state: 'active' } : sp
+      ),
+    }));
+    persistIfDemo(get());
+    get().pushToast({ type: 'success', title: 'Sprint started' });
+  },
+
+  completeSprint: (sprintId) => {
+    const nextFuture = get().sprints.find((sp) => sp.state === 'future');
+    set((s) => ({
+      sprints: s.sprints.map((sp) =>
+        sp.id === sprintId ? { ...sp, state: 'closed' } : sp
+      ),
+      issues: s.issues.map((issue) => {
+        if (issue.sprintId === sprintId && issue.status.category !== 'done') {
+          return { ...issue, sprintId: nextFuture?.id };
+        }
+        return issue;
+      }),
+    }));
+    persistIfDemo(get());
+    get().pushToast({
+      type: 'success',
+      title: 'Sprint completed',
+      description: nextFuture
+        ? `Incomplete issues moved to ${nextFuture.name}.`
+        : 'Incomplete issues returned to Backlog.',
+    });
+  },
+
+  createAssetObject: async (input) => {
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.createAssetObjectLive(
+        input,
+        get().connection?.assetsWorkspaceId
+      );
+      if (!res.ok || !res.object) {
+        get().pushToast({ type: 'error', title: 'Create asset failed', description: res.error });
+        return null;
+      }
+      set((s) => ({
+        assetObjects: [res.object!, ...s.assetObjects],
+        selectedAssetId: res.object!.id,
+      }));
+      return res.object;
+    }
+
+    const s = get();
+    const schema = s.assetSchemas.find((sc) => sc.id === input.schemaId);
+    const objType = s.assetObjectTypes.find((ot) => ot.id === input.objectTypeId);
+    const prefix = schema?.key ?? 'AST';
+    const maxNum = s.assetObjects
+      .filter((o) => o.schemaId === input.schemaId)
+      .map((o) => Number(o.objectKey.split('-')[1] ?? 100))
+      .reduce((m, n) => (n > m ? n : m), 100);
+
+    const owner = input.ownerAccountId
+      ? s.users.find((u) => u.accountId === input.ownerAccountId)
+      : s.currentUser;
+
+    const newObj: AssetObject = {
+      id: `ast-${Date.now()}`,
+      objectKey: `${prefix}-${maxNum + 1}`,
+      label: input.label.trim(),
+      schemaId: input.schemaId,
+      objectTypeId: input.objectTypeId,
+      objectTypeName: objType?.name ?? 'Object',
+      status: input.status,
+      criticality: input.criticality,
+      owner,
+      attributes: input.attributes,
+      references: input.references,
+      connectedIssueKeys: [],
+      updated: new Date().toISOString(),
+    };
+
+    const nextObjects = [newObj, ...s.assetObjects].map((obj) => {
+      const inboundMatch = input.references.find((r) => r.targetObjectId === obj.id);
+      if (!inboundMatch) return obj;
+      return {
+        ...obj,
+        references: [
+          ...obj.references,
+          { targetObjectId: newObj.id, label: inboundMatch.label, direction: 'inbound' as const },
+        ],
+      };
+    });
+
+    set({
+      assetObjects: nextObjects,
+      assetSchemas: s.assetSchemas.map((sc) =>
+        sc.id === input.schemaId ? { ...sc, objectCount: sc.objectCount + 1 } : sc
+      ),
+      assetObjectTypes: s.assetObjectTypes.map((ot) =>
+        ot.id === input.objectTypeId ? { ...ot, objectCount: ot.objectCount + 1 } : ot
+      ),
+      selectedAssetId: newObj.id,
+      activeAssetSchemaId: input.schemaId,
+    });
+    persistIfDemo(get());
+    get().pushToast({ type: 'success', title: `Created Asset ${newObj.objectKey}` });
+    return newObj;
+  },
+
+  updateAssetObject: async (objectId, patch) => {
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.updateAssetObjectLive(
+        objectId,
+        patch,
+        get().connection?.assetsWorkspaceId
+      );
+      if (!res.ok) {
+        get().pushToast({ type: 'error', title: 'Update asset failed', description: res.error });
+        return;
+      }
+    }
+
+    set((s) => ({
+      assetObjects: s.assetObjects.map((o) =>
+        o.id === objectId ? { ...o, ...patch, updated: new Date().toISOString() } : o
+      ),
+    }));
+    persistIfDemo(get());
+    get().pushToast({ type: 'success', title: 'Asset updated' });
+  },
+
+  linkAssetToIssue: (issueKey, assetId) => {
+    set((s) => ({
+      issues: s.issues.map((i) =>
+        i.key === issueKey
+          ? { ...i, linkedAssetIds: Array.from(new Set([...i.linkedAssetIds, assetId])) }
+          : i
+      ),
+      assetObjects: s.assetObjects.map((a) =>
+        a.id === assetId
+          ? { ...a, connectedIssueKeys: Array.from(new Set([...a.connectedIssueKeys, issueKey])) }
+          : a
+      ),
+    }));
+    persistIfDemo(get());
+  },
+
+  unlinkAssetFromIssue: (issueKey, assetId) => {
+    set((s) => ({
+      issues: s.issues.map((i) =>
+        i.key === issueKey
+          ? { ...i, linkedAssetIds: i.linkedAssetIds.filter((id) => id !== assetId) }
+          : i
+      ),
+      assetObjects: s.assetObjects.map((a) =>
+        a.id === assetId
+          ? { ...a, connectedIssueKeys: a.connectedIssueKeys.filter((k) => k !== issueKey) }
+          : a
+      ),
+    }));
+    persistIfDemo(get());
+  },
+
+  searchLiveAssetsAql: async (aql) => {
+    if (get().workspaceMode !== 'live') return;
+    set({ assetsLoading: true });
+    const res = await dataService.searchAssetsAqlLive(
+      aql,
+      get().connection?.assetsWorkspaceId,
+      0,
+      100,
+      get().activeAssetSchemaId ?? undefined
+    );
+    set({ assetsLoading: false });
+    if (!res.ok) {
+      get().pushToast({ type: 'error', title: 'AQL query failed', description: res.error });
+      return;
+    }
+    set({
+      assetObjects: res.objects,
+      assetsTotalCount: res.total,
+      assetsIsLast: res.isLast,
+      assetsQueryLabel: aql ? `AQL: ${aql}` : null,
+      selectedAssetId: res.objects[0]?.id ?? null,
+    });
+  },
+
+  loadLiveAssetsScope: async (schemaId, objectTypeId, append = false) => {
+    if (get().workspaceMode !== 'live') return;
+    const wsId = get().connection?.assetsWorkspaceId;
+    if (!wsId) return;
+
+    const ql = objectTypeId
+      ? `objectTypeId = ${objectTypeId}`
+      : schemaId
+      ? `objectSchemaId = ${schemaId}`
+      : 'objectId > 0';
+
+    const startAt = append ? get().assetObjects.length : 0;
+    set({ assetsLoading: true });
+    const res = await dataService.searchAssetsAqlLive(
+      ql,
+      wsId,
+      startAt,
+      100,
+      schemaId ?? undefined
+    );
+    set({ assetsLoading: false });
+
+    if (!res.ok) {
+      get().pushToast({ type: 'error', title: 'Failed to load assets', description: res.error });
+      return;
+    }
+
+    set((s) => {
+      const merged = append ? [...s.assetObjects] : [];
+      const seen = new Set(merged.map((o) => o.id));
+      for (const obj of res.objects) {
+        if (!seen.has(obj.id)) {
+          seen.add(obj.id);
+          merged.push(obj);
+        }
+      }
+      return {
+        assetObjects: merged,
+        assetsTotalCount: res.total,
+        assetsIsLast: res.isLast,
+        assetsQueryLabel: null,
+        selectedAssetId: append ? s.selectedAssetId : merged[0]?.id ?? null,
+      };
+    });
+  },
+
+  searchLiveAssetsQuick: async (query, mode, scopeSchemaId) => {
+    if (get().workspaceMode !== 'live') {
+      return { ok: true, count: get().assetObjects.length };
+    }
+    const wsId = get().connection?.assetsWorkspaceId;
+    if (!wsId) {
+      return { ok: false, count: 0, error: 'No Assets Workspace ID configured.' };
+    }
+
+    set({ assetsLoading: true });
+    const res =
+      mode === 'serial'
+        ? await dataService.searchAssetsBySerialLive(query, wsId, scopeSchemaId)
+        : await dataService.searchAssetsAqlLive(query, wsId, 0, 100, scopeSchemaId);
+    set({ assetsLoading: false });
+
+    if (!res.ok) {
+      get().pushToast({
+        type: 'error',
+        title: mode === 'serial' ? 'Serial search failed' : 'AQL search failed',
+        description: res.error,
+      });
+      return { ok: false, count: 0, error: res.error };
+    }
+
+    set({
+      assetObjects: res.objects,
+      assetsTotalCount: res.total,
+      assetsIsLast: res.isLast,
+      assetsQueryLabel:
+        mode === 'serial' ? `Serial / Quick Search: "${query}"` : `AQL: ${query}`,
+      selectedAssetId: res.objects[0]?.id ?? null,
+    });
+    return { ok: true, count: res.objects.length };
+  },
+
+  loadLiveAssetConnectedIssues: async (objectId) => {
+    if (get().workspaceMode !== 'live') return;
+    const wsId = get().connection?.assetsWorkspaceId;
+    if (!wsId) return;
+    const res = await dataService.getAssetConnectedIssuesLive(objectId, wsId);
+    if (!res.ok) return;
+    set((s) => ({
+      assetObjects: s.assetObjects.map((o) =>
+        o.id === objectId ? { ...o, connectedIssueKeys: res.issueKeys } : o
+      ),
+    }));
+  },
+
+  loadObjectTypeAttributes: async (objectTypeId) => {
+    if (!objectTypeId) return [];
+    const existing = get().assetTypeAttributes[objectTypeId];
+    if (existing && existing.length > 0) return existing;
+
+    if (get().workspaceMode !== 'live') {
+      const demoDefs = DEMO_OBJECT_TYPE_ATTRIBUTES[objectTypeId] ?? [];
+      set((s) => ({
+        assetTypeAttributes: { ...s.assetTypeAttributes, [objectTypeId]: demoDefs },
+      }));
+      return demoDefs;
+    }
+
+    const res = await dataService.getObjectTypeAttributesLive(
+      objectTypeId,
+      get().connection?.assetsWorkspaceId
+    );
+    if (!res.ok) return [];
+    set((s) => ({
+      assetTypeAttributes: { ...s.assetTypeAttributes, [objectTypeId]: res.attributes },
+    }));
+    return res.attributes;
+  },
+
+  loadAssetDetails: async (objectId) => {
+    const target = get().assetObjects.find((o) => o.id === objectId);
+    if (get().workspaceMode !== 'live') {
+      if (target?.objectTypeId && !get().assetTypeAttributes[target.objectTypeId]) {
+        const defs = DEMO_OBJECT_TYPE_ATTRIBUTES[target.objectTypeId] ?? [];
+        set((s) => ({
+          assetTypeAttributes: { ...s.assetTypeAttributes, [target.objectTypeId]: defs },
+        }));
+      }
+      return;
+    }
+
+    set({ assetDetailLoading: true });
+    const res = await dataService.getAssetObjectFullLive(
+      objectId,
+      get().connection?.assetsWorkspaceId
+    );
+    set({ assetDetailLoading: false });
+
+    if (!res.ok || !res.object) return;
+
+    set((s) => {
+      const nextAttrsMap = { ...s.assetTypeAttributes };
+      if (res.attributes && res.object!.objectTypeId) {
+        nextAttrsMap[res.object!.objectTypeId] = res.attributes;
+      }
+      return {
+        assetTypeAttributes: nextAttrsMap,
+        assetObjects: s.assetObjects.map((o) =>
+          o.id === objectId
+            ? {
+                ...res.object!,
+                schemaId: res.object!.schemaId || o.schemaId,
+                references:
+                  res.object!.references.length > 0 ? res.object!.references : o.references,
+              }
+            : o
+        ),
+      };
+    });
+  },
+
+  saveAssetAttributeValue: async (objectId, def, displayValue, rawValue) => {
+    const prevAssets = get().assetObjects;
+    const target = prevAssets.find((o) => o.id === objectId);
+    if (!target) return false;
+
+    const trimmedDisplay = displayValue.trim();
+    const isNameField = def.name.toLowerCase() === 'name';
+    const isStatusField = def.kind === 'status' || def.name.toLowerCase() === 'status';
+    const isSerialField = /serial|service.?tag|s\/n|imei/i.test(def.name);
+    const isOwnerField = def.kind === 'user' || def.name.toLowerCase().includes('owner') || def.name.toLowerCase() === 'assigned user';
+
+    const mappedUser = isOwnerField
+      ? get().users.find(
+          (u) => u.accountId === rawValue || u.displayName === trimmedDisplay
+        )
+      : undefined;
+
+    const mappedStatus: AssetStatus | undefined = isStatusField
+      ? trimmedDisplay === 'Degraded' ||
+        trimmedDisplay === 'Maintenance' ||
+        trimmedDisplay === 'Retired'
+        ? trimmedDisplay
+        : 'Operational'
+      : undefined;
+
+    // Optimistic update
+    set((s) => ({
+      assetObjects: s.assetObjects.map((o) => {
+        if (o.id !== objectId) return o;
+        const idx = o.attributes.findIndex(
+          (a) =>
+            (a.attributeId && a.attributeId === def.id) ||
+            a.name.toLowerCase() === def.name.toLowerCase()
+        );
+        const nextAttr = {
+          attributeId: def.id,
+          name: def.name,
+          type:
+            def.kind === 'reference'
+              ? ('reference' as const)
+              : def.kind === 'status'
+              ? ('status' as const)
+              : def.kind === 'user'
+              ? ('user' as const)
+              : def.kind === 'date'
+              ? ('date' as const)
+              : def.kind === 'number'
+              ? ('number' as const)
+              : def.kind === 'url'
+              ? ('url' as const)
+              : ('text' as const),
+          value: trimmedDisplay,
+          rawValue: rawValue ?? trimmedDisplay,
+          refObjectId: def.kind === 'reference' ? rawValue : undefined,
+        };
+
+        const nextAttrs = [...o.attributes];
+        if (idx >= 0) {
+          if (trimmedDisplay === '') {
+            nextAttrs.splice(idx, 1);
+          } else {
+            nextAttrs[idx] = nextAttr;
+          }
+        } else if (trimmedDisplay !== '') {
+          nextAttrs.push(nextAttr);
+        }
+
+        return {
+          ...o,
+          label: isNameField && trimmedDisplay ? trimmedDisplay : o.label,
+          status: mappedStatus ?? o.status,
+          serialNumber: isSerialField ? trimmedDisplay || undefined : o.serialNumber,
+          owner: isOwnerField && mappedUser ? mappedUser : o.owner,
+          attributes: nextAttrs,
+          updated: new Date().toISOString(),
+        };
+      }),
+    }));
+
+    if (get().workspaceMode === 'live') {
+      const sendVal = rawValue ?? trimmedDisplay;
+      const res = await dataService.updateAssetAttributeLive({
+        objectId,
+        objectTypeId: target.objectTypeId,
+        attributeId: def.id,
+        values: sendVal ? [sendVal] : [],
+        workspaceId: get().connection?.assetsWorkspaceId,
+      });
+
+      if (!res.ok) {
+        set({ assetObjects: prevAssets });
+        get().pushToast({
+          type: 'error',
+          title: `Failed to update ${def.name}`,
+          description: res.error,
+        });
+        return false;
+      }
+
+      if (res.object) {
+        set((s) => ({
+          assetObjects: s.assetObjects.map((o) =>
+            o.id === objectId
+              ? {
+                  ...res.object!,
+                  schemaId: res.object!.schemaId || o.schemaId,
+                  references:
+                    res.object!.references.length > 0 ? res.object!.references : o.references,
+                }
+              : o
+          ),
+        }));
+      }
+    } else {
+      persistIfDemo(get());
+    }
+
+    get().pushToast({
+      type: 'success',
+      title: `Saved ${def.name}`,
+      description: trimmedDisplay || 'Cleared value',
+    });
+    return true;
+  },
+
+  saveAssetSearch: (input) => {
+    const trimmedName = input.name.trim();
+    if (!trimmedName || !input.query.trim()) return;
+    const item: SavedAssetSearch = {
+      ...input,
+      id: `as-${Date.now()}`,
+      name: trimmedName,
+      createdAt: new Date().toISOString(),
+    };
+    set((s) => {
+      const next = [...s.savedAssetSearches, item];
+      void dataService.saveAssetSearches(next);
+      return { savedAssetSearches: next };
+    });
+    get().pushToast({ type: 'success', title: `Saved asset search "${trimmedName}"` });
+  },
+
+  toggleAssetSearchFavorite: (id) => {
+    set((s) => {
+      const next = s.savedAssetSearches.map((x) =>
+        x.id === id ? { ...x, favorite: !x.favorite } : x
+      );
+      void dataService.saveAssetSearches(next);
+      return { savedAssetSearches: next };
+    });
+  },
+
+  deleteAssetSearch: (id) => {
+    set((s) => {
+      const next = s.savedAssetSearches.filter((x) => x.id !== id);
+      void dataService.saveAssetSearches(next);
+      return { savedAssetSearches: next };
+    });
+  },
+
+  loadEpicChildrenLive: async (epicKey) => {
+    if (get().workspaceMode !== 'live' || !epicKey) return;
+    const safeKey = epicKey.replace(/"/g, '');
+    const res = await dataService.searchIssuesLive(
+      `parent = "${safeKey}" ORDER BY priority DESC, updated DESC`,
+      50
+    );
+    if (!res.ok || res.issues.length === 0) return;
+    const normalized = res.issues.map((child) =>
+      child.epicKey ? child : { ...child, epicKey }
+    );
+    set((s) => ({
+      issues: mergeIssuesByKey(s.issues, normalized),
+    }));
+  },
+
+  runLiveJqlSearch: async (jql) => {
+    if (get().workspaceMode !== 'live') {
+      return { ok: false, issues: [], error: 'Not in live mode.' };
+    }
+    set({ isSyncing: true });
+    const res = await dataService.searchIssuesLive(jql, 100);
+    if (res.ok && res.issues.length > 0) {
+      set((s) => ({
+        isSyncing: false,
+        issues: mergeIssuesByKey(s.issues, res.issues),
+      }));
+    } else {
+      set({ isSyncing: false });
+    }
+    if (!res.ok) {
+      get().pushToast({ type: 'error', title: 'JQL query failed', description: res.error });
+    }
+    return res;
+  },
+
+  setActiveDashboardId: (dashboardId) => set({ activeDashboardId: dashboardId }),
+
+  fetchAvailableDashboards: async () => {
+    if (get().workspaceMode !== 'live') {
+      return { ok: true, dashboards: DEMO_IMPORTABLE_DASHBOARDS };
+    }
+    return dataService.listDashboardsLive();
+  },
+
+  importJiraDashboard: async (summary) => {
+    let imported: ImportedDashboard | null = null;
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.importDashboardLive(summary.id, summary);
+      if (!res.ok || !res.dashboard) {
+        get().pushToast({
+          type: 'error',
+          title: `Failed to import "${summary.name}"`,
+          description: res.error,
+        });
+        return null;
+      }
+      imported = res.dashboard;
+    } else {
+      imported = buildDemoImportedDashboard(summary.id, get().issues);
+    }
+
+    set((s) => {
+      const exists = s.importedDashboards.some((d) => d.id === imported!.id);
+      const next = exists
+        ? s.importedDashboards.map((d) => (d.id === imported!.id ? imported! : d))
+        : [...s.importedDashboards, imported!];
+      void dataService.saveImportedDashboards(next);
+      return {
+        importedDashboards: next,
+        activeDashboardId: imported!.id,
+      };
+    });
+
+    get().pushToast({
+      type: 'success',
+      title: `Imported "${imported.name}"`,
+      description: `${imported.gadgets.length} dashboard gadget${
+        imported.gadgets.length === 1 ? '' : 's'
+      } ready`,
+    });
+    return imported;
+  },
+
+  refreshImportedDashboard: async (dashboardId) => {
+    const existing = get().importedDashboards.find((d) => d.id === dashboardId);
+    if (!existing) return;
+    await get().importJiraDashboard({
+      id: existing.id,
+      name: existing.name,
+      description: existing.description,
+      ownerName: existing.ownerName,
+      viewUrl: existing.viewUrl,
+    });
+  },
+
+  removeImportedDashboard: (dashboardId) => {
+    set((s) => {
+      const next = s.importedDashboards.filter((d) => d.id !== dashboardId);
+      void dataService.saveImportedDashboards(next);
+      return {
+        importedDashboards: next,
+        activeDashboardId:
+          s.activeDashboardId === dashboardId ? 'overview' : s.activeDashboardId,
+      };
+    });
+    get().pushToast({ type: 'info', title: 'Removed imported dashboard' });
+  },
+
+  saveFilter: (name, jql, description) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const filter: SavedFilter = {
+      id: `flt-${Date.now()}`,
+      name: trimmed,
+      jql,
+      favorite: true,
+      description,
+      isBuiltIn: false,
+    };
+    set((s) => ({ savedFilters: [...s.savedFilters, filter] }));
+    persistIfDemo(get());
+    get().pushToast({ type: 'success', title: `Saved filter "${trimmed}"` });
+  },
+
+  toggleFilterFavorite: (filterId) => {
+    set((s) => ({
+      savedFilters: s.savedFilters.map((f) =>
+        f.id === filterId ? { ...f, favorite: !f.favorite } : f
+      ),
+    }));
+    persistIfDemo(get());
+  },
+
+  deleteFilter: (filterId) => {
+    set((s) => ({
+      savedFilters: s.savedFilters.filter((f) => f.id !== filterId),
+    }));
+    persistIfDemo(get());
+  },
+
+  startTimer: (issueKey) => {
+    const existing = get().activeTimer;
+    if (existing && existing.issueKey === issueKey) {
+      if (!existing.running) {
+        set({
+          activeTimer: { ...existing, startedAtMs: Date.now(), running: true },
+        });
+      }
+      return;
+    }
+    set({
+      activeTimer: {
+        issueKey,
+        startedAtMs: Date.now(),
+        accumulatedSeconds: 0,
+        running: true,
+      },
+    });
+    get().pushToast({ type: 'info', title: `Timer started for ${issueKey}` });
+  },
+
+  pauseTimer: () => {
+    const t = get().activeTimer;
+    if (!t || !t.running) return;
+    const elapsed = Math.floor((Date.now() - t.startedAtMs) / 1000);
+    set({
+      activeTimer: {
+        ...t,
+        accumulatedSeconds: t.accumulatedSeconds + Math.max(0, elapsed),
+        running: false,
+      },
+    });
+  },
+
+  resumeTimer: () => {
+    const t = get().activeTimer;
+    if (!t || t.running) return;
+    set({
+      activeTimer: {
+        ...t,
+        startedAtMs: Date.now(),
+        running: true,
+      },
+    });
+  },
+
+  discardTimer: () => set({ activeTimer: null }),
+
+  stopAndLogTimer: async (comment) => {
+    const t = get().activeTimer;
+    if (!t) return;
+    const runningExtra = t.running ? Math.floor((Date.now() - t.startedAtMs) / 1000) : 0;
+    const totalSeconds = Math.max(60, t.accumulatedSeconds + runningExtra);
+    set({ activeTimer: null });
+    await get().addWorklog(t.issueKey, totalSeconds, comment ?? 'Tracked via JIRA Desktop Timer');
+  },
+
+  switchWorkspaceMode: async (mode) => {
+    if (mode === 'demo') {
+      const demo = loadDemoDataset();
+      await dataService.saveWorkspaceMode('demo');
+      set({
+        workspaceMode: 'demo',
+        currentUser: demo.currentUser,
+        users: demo.users,
+        projects: demo.projects,
+        boards: demo.boards,
+        sprints: demo.sprints,
+        serviceDesks: demo.serviceDesks,
+        queues: recomputeQueueCounts(demo.queues, demo.issues),
+        assetSchemas: demo.assetSchemas,
+        assetObjectTypes: demo.assetObjectTypes,
+        assetObjects: demo.assetObjects,
+        assetsTotalCount: demo.assetObjects.length,
+        assetsIsLast: true,
+        assetsLoading: false,
+        assetsQueryLabel: null,
+        serialAttributeNames: ['Serial Number'],
+        issues: demo.issues,
+        savedFilters: demo.savedFilters,
+        selectedIssueKey: null,
+        selectedAssetId: demo.assetObjects[0]?.id ?? null,
+        activeAssetSchemaId: demo.assetSchemas[0]?.id ?? null,
+      });
+      get().pushToast({ type: 'info', title: 'Switched to Built-in Demo Workspace' });
+      return;
+    }
+
+    if (!get().connection?.hasStoredToken) {
+      set({ activeView: 'connections' });
+      get().pushToast({
+        type: 'warning',
+        title: 'No Live Jira Cloud credentials saved',
+        description: 'Enter your Atlassian site URL, email, and API token below.',
+      });
+      return;
+    }
+
+    await dataService.saveWorkspaceMode('live');
+    set({ workspaceMode: 'live' });
+    await get().syncLiveWorkspace();
+  },
+
+  testLiveConnection: async (input) => {
+    return dataService.testConnection(input);
+  },
+
+  connectAndSyncLive: async (input) => {
+    set({ isSyncing: true });
+    const testRes = await dataService.testConnection(input);
+    if (!testRes.ok) {
+      set({ isSyncing: false });
+      get().pushToast({ type: 'error', title: 'Connection failed', description: testRes.error });
+      return testRes;
+    }
+
+    const saved = await dataService.saveConnection({
+      siteUrl: input.siteUrl,
+      email: input.email,
+      apiToken: input.apiToken,
+      assetsWorkspaceId: input.assetsWorkspaceId || testRes.assetsWorkspaceId,
+      cloudId: testRes.cloudId,
+      connectedUser: testRes.user,
+    });
+    await dataService.saveWorkspaceMode('live');
+
+    set({
+      connection: saved ?? {
+        siteUrl: input.siteUrl,
+        email: input.email,
+        assetsWorkspaceId: input.assetsWorkspaceId || testRes.assetsWorkspaceId,
+        cloudId: testRes.cloudId,
+        connectedUser: testRes.user,
+        hasStoredToken: true,
+      },
+      workspaceMode: 'live',
+    });
+
+    await get().syncLiveWorkspace();
+    return testRes;
+  },
+
+  syncLiveWorkspace: async () => {
+    if (get().workspaceMode !== 'live') {
+      get().pushToast({
+        type: 'info',
+        title: 'Demo Workspace Refreshed',
+        description: 'Switch to Live Jira Cloud in Connections to sync real Atlassian data.',
+      });
+      return;
+    }
+
+    set({ isSyncing: true, lastSyncError: null, lastSyncWarnings: [] });
+    const res = await dataService.syncLiveWorkspace();
+    if (!res.ok) {
+      const errMsg = res.error ?? 'Live sync failed.';
+      set({
+        isSyncing: false,
+        lastSyncError: errMsg,
+        lastSyncWarnings: res.warnings ?? [],
+      });
+      get().pushToast({ type: 'error', title: 'Live sync failed', description: errMsg });
+      return;
+    }
+
+    const userMap = new Map<string, UserRef>();
+    if (res.user) userMap.set(res.user.accountId, res.user);
+    for (const issue of res.issues) {
+      if (issue.assignee) userMap.set(issue.assignee.accountId, issue.assignee);
+      if (issue.reporter) userMap.set(issue.reporter.accountId, issue.reporter);
+    }
+
+    const nowIso = new Date().toISOString();
+    set((s) => ({
+      isSyncing: false,
+      lastSyncedAt: nowIso,
+      lastSyncError: null,
+      lastSyncWarnings: res.warnings ?? [],
+      currentUser: res.user ?? s.currentUser,
+      users: userMap.size > 0 ? Array.from(userMap.values()) : DEMO_USERS,
+      projects: res.projects,
+      issues: res.issues,
+      boards: res.boards,
+      sprints: res.sprints,
+      serviceDesks: res.serviceDesks,
+      queues: res.queues,
+      assetSchemas: res.assetSchemas,
+      assetObjectTypes: res.assetObjectTypes,
+      assetObjects: res.assetObjects,
+      assetsTotalCount: res.assetsTotalCount ?? res.assetObjects.length,
+      assetsIsLast:
+        (res.assetsTotalCount ?? res.assetObjects.length) <= res.assetObjects.length,
+      assetsLoading: false,
+      assetsQueryLabel: null,
+      serialAttributeNames: res.serialAttributeNames ?? [],
+      savedFilters: res.savedFilters.length > 0 ? res.savedFilters : s.savedFilters,
+      selectedAssetId: res.assetObjects[0]?.id ?? null,
+      activeAssetSchemaId: res.assetSchemas[0]?.id ?? null,
+    }));
+
+    get().pushToast({
+      type: res.warnings.length > 0 ? 'warning' : 'success',
+      title: 'Jira Cloud Workspace Synced',
+      description: `${res.issues.length} issues · ${res.projects.length} projects · ${res.assetObjects.length} assets`,
+    });
+  },
+
+  disconnectLiveJira: async () => {
+    await dataService.clearConnection();
+    const demo = loadDemoDataset();
+    set({
+      connection: null,
+      workspaceMode: 'demo',
+      lastSyncError: null,
+      lastSyncWarnings: [],
+      currentUser: demo.currentUser,
+      users: demo.users,
+      projects: demo.projects,
+      boards: demo.boards,
+      sprints: demo.sprints,
+      serviceDesks: demo.serviceDesks,
+      queues: recomputeQueueCounts(demo.queues, demo.issues),
+      assetSchemas: demo.assetSchemas,
+      assetObjectTypes: demo.assetObjectTypes,
+      assetObjects: demo.assetObjects,
+      issues: demo.issues,
+      savedFilters: demo.savedFilters,
+    });
+    get().pushToast({
+      type: 'info',
+      title: 'Disconnected & Token Wiped',
+      description: 'Reverted cleanly to Built-in Demo Workspace.',
+    });
+  },
+
+  resetDemoData: () => {
+    const fresh = resetDemoDatasetStorage();
+    set({
+      workspaceMode: 'demo',
+      currentUser: fresh.currentUser,
+      users: fresh.users,
+      projects: fresh.projects,
+      boards: fresh.boards,
+      sprints: fresh.sprints,
+      serviceDesks: fresh.serviceDesks,
+      queues: recomputeQueueCounts(fresh.queues, fresh.issues),
+      assetSchemas: fresh.assetSchemas,
+      assetObjectTypes: fresh.assetObjectTypes,
+      assetObjects: fresh.assetObjects,
+      issues: fresh.issues,
+      savedFilters: fresh.savedFilters,
+      selectedIssueKey: null,
+      selectedAssetId: fresh.assetObjects.find((a) => a.status === 'Degraded')?.id ?? null,
+      activeAssetSchemaId: fresh.assetSchemas[0]?.id ?? null,
+    });
+    get().pushToast({
+      type: 'success',
+      title: 'Demo Workspace Reset',
+      description: 'Restored NovaCorp Enterprise sample dataset.',
+    });
+  },
+}));
