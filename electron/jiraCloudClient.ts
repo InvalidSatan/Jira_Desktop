@@ -47,6 +47,7 @@ import type {
   IssueTransitionOption,
   IssueTypeName,
   IssueWatchersInfo,
+  JiraAuthType,
   JiraDashboardSummary,
   JsmRequestTypeOption,
   LiveWatchPollRequest,
@@ -65,11 +66,13 @@ import type {
 } from '../src/shared/types';
 
 export interface JiraClientCredentials {
+  authType?: JiraAuthType;
   siteUrl: string;
   email: string;
   apiToken: string;
   assetsWorkspaceId?: string;
   cloudId?: string;
+  fetchImpl?: typeof fetch;
 }
 
 const AVATAR_PALETTE = ['#3B82F6', '#8B5CF6', '#10B981', '#F59E0B', '#EC4899', '#06B6D4'];
@@ -82,7 +85,7 @@ function pickAvatarColor(seed: string): string {
   return AVATAR_PALETTE[hash % AVATAR_PALETTE.length];
 }
 
-export function normalizeSiteUrl(raw: string): string {
+export function normalizeSiteUrl(raw: string, preservePath = false): string {
   let trimmed = raw.trim();
   if (!trimmed) return '';
   if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
@@ -90,6 +93,10 @@ export function normalizeSiteUrl(raw: string): string {
   }
   try {
     const parsed = new URL(trimmed);
+    if (preservePath) {
+      const cleanPath = parsed.pathname.replace(/\/+$/, '');
+      return cleanPath ? `${parsed.origin}${cleanPath}` : parsed.origin;
+    }
     return parsed.origin;
   } catch {
     return trimmed.replace(/\/+$/, '');
@@ -429,13 +436,15 @@ export function mapIssueType(name?: string): IssueTypeName {
 }
 
 function mapUser(raw: any): UserRef | undefined {
-  if (!raw || !raw.accountId) return undefined;
+  const resolvedId = raw?.accountId ?? raw?.name ?? raw?.key;
+  if (!raw || !resolvedId) return undefined;
+  const accountId = String(resolvedId);
   return {
-    accountId: String(raw.accountId),
-    displayName: String(raw.displayName ?? raw.emailAddress ?? 'Unknown User'),
+    accountId,
+    displayName: String(raw.displayName ?? raw.name ?? raw.emailAddress ?? 'Unknown User'),
     emailAddress: raw.emailAddress ? String(raw.emailAddress) : undefined,
     avatarUrl: raw.avatarUrls?.['48x48'] ?? raw.avatarUrls?.['32x32'],
-    avatarColor: pickAvatarColor(String(raw.accountId)),
+    avatarColor: pickAvatarColor(accountId),
   };
 }
 
@@ -457,7 +466,7 @@ function extractErrorMessage(status: number, bodyText: string, endpointLabel?: s
     // ignore JSON parse failure
   }
   if (status === 401) {
-    return `Authentication failed (HTTP 401${ctx}). Verify your email and Atlassian API token.`;
+    return `Authentication failed (HTTP 401${ctx}). Verify your credentials (email + API token for Cloud, or Personal Access Token for Data Center).`;
   }
   if (status === 403) {
     return `Access denied (HTTP 403${ctx}). Your account lacks permission for this Jira resource.`;
@@ -466,7 +475,7 @@ function extractErrorMessage(status: number, bodyText: string, endpointLabel?: s
     return `Endpoint or resource not found (HTTP 404${ctx}). Check your Jira site URL.`;
   }
   if (status === 429) {
-    return `Jira Cloud rate limit reached (HTTP 429${ctx}). Please retry in a moment.`;
+    return `Jira API rate limit reached (HTTP 429${ctx}). Please retry in a moment.`;
   }
   return `Jira API request failed (HTTP ${status}${ctx}): ${bodyText.slice(0, 200)}`;
 }
@@ -851,8 +860,10 @@ export function mapJiraAttributeDef(
 }
 
 export class JiraCloudClient {
+  private readonly authType: JiraAuthType;
   private readonly siteUrl: string;
   private readonly authHeader: string;
+  private readonly fetchFn: typeof fetch;
   private cloudId?: string;
   private assetsWorkspaceId?: string;
   private attributeNameById = new Map<string, string>();
@@ -870,11 +881,37 @@ export class JiraCloudClient {
   private discoveredFieldsPromise: Promise<DiscoveredJiraFields> | null = null;
 
   constructor(creds: JiraClientCredentials) {
-    this.siteUrl = normalizeSiteUrl(creds.siteUrl);
-    const tokenB64 = Buffer.from(`${creds.email.trim()}:${creds.apiToken}`, 'utf8').toString('base64');
-    this.authHeader = `Basic ${tokenB64}`;
+    this.authType = creds.authType === 'datacenter-pat' ? 'datacenter-pat' : 'cloud-basic';
+    this.siteUrl = normalizeSiteUrl(creds.siteUrl, this.authType === 'datacenter-pat');
+    this.fetchFn = creds.fetchImpl ?? fetch;
+    if (this.authType === 'datacenter-pat') {
+      this.authHeader = `Bearer ${creds.apiToken.trim()}`;
+    } else {
+      const tokenB64 = Buffer.from(`${creds.email.trim()}:${creds.apiToken}`, 'utf8').toString('base64');
+      this.authHeader = `Basic ${tokenB64}`;
+    }
     this.cloudId = creds.cloudId;
     this.assetsWorkspaceId = creds.assetsWorkspaceId;
+  }
+
+  private get isDataCenter(): boolean {
+    return this.authType === 'datacenter-pat';
+  }
+
+  private resolveRestPath(apiPath: string): string {
+    if (this.isDataCenter && apiPath.startsWith('/rest/api/3/')) {
+      return `/rest/api/2/${apiPath.slice('/rest/api/3/'.length)}`;
+    }
+    return apiPath;
+  }
+
+  private formatRichTextPayload(text: string, adf?: AdfDocument): unknown {
+    if (this.isDataCenter) return text;
+    return adf ?? textToAdf(text);
+  }
+
+  private userRefPayload(id: string): Record<string, string> {
+    return this.isDataCenter ? { name: id } : { accountId: id };
   }
 
   private async requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -889,10 +926,12 @@ export class JiraCloudClient {
     const isIdempotent =
       method === 'GET' ||
       (method === 'POST' &&
-        (endpointLabel.endsWith('/search/jql') || endpointLabel.includes('/object/aql')));
+        (endpointLabel.endsWith('/search/jql') ||
+          endpointLabel.endsWith('/rest/api/2/search') ||
+          endpointLabel.includes('/object/aql')));
 
     for (let attempt = 0; attempt <= 3; attempt++) {
-      const res = await fetch(url, {
+      const res = await this.fetchFn(url, {
         ...init,
         signal: AbortSignal.timeout(30000),
         headers: {
@@ -951,7 +990,8 @@ export class JiraCloudClient {
   }
 
   private async requestSite<T>(path: string, init: RequestInit = {}): Promise<T> {
-    return this.requestJson<T>(`${this.siteUrl}${path}`, init);
+    const resolved = this.resolveRestPath(path);
+    return this.requestJson<T>(`${this.siteUrl}${resolved}`, init);
   }
 
   getDiscoveredMetadata(): { cloudId?: string; assetsWorkspaceId?: string } {
@@ -962,6 +1002,13 @@ export class JiraCloudClient {
   }
 
   private async discoverMetadata(): Promise<{ cloudId?: string; assetsWorkspaceId?: string }> {
+    if (this.isDataCenter) {
+      return {
+        cloudId: this.cloudId,
+        assetsWorkspaceId: this.assetsWorkspaceId,
+      };
+    }
+
     if (!this.cloudId) {
       try {
         const tenant = await this.requestSite<{ cloudId?: string }>('/_edge/tenant_info');
@@ -1015,8 +1062,13 @@ export class JiraCloudClient {
       let assetSchemaCount = 0;
 
       try {
-        const proj = await this.requestSite<any>('/rest/api/3/project/search?maxResults=50');
-        projectCount = Array.isArray(proj.values) ? proj.values.length : 0;
+        if (this.isDataCenter) {
+          const proj = await this.requestSite<any[]>('/rest/api/2/project');
+          projectCount = Array.isArray(proj) ? proj.length : 0;
+        } else {
+          const proj = await this.requestSite<any>('/rest/api/3/project/search?maxResults=50');
+          projectCount = Array.isArray(proj.values) ? proj.values.length : 0;
+        }
       } catch (e: any) {
         warnings.push(`Projects check: ${e.message}`);
       }
@@ -1084,7 +1136,7 @@ export class JiraCloudClient {
     const comments: IssueComment[] = commentsRaw.map((c) => ({
       id: String(c.id),
       author: mapUser(c.author) ?? reporter,
-      bodyAdf: c.body,
+      bodyAdf: typeof c.body === 'object' && c.body !== null ? c.body : undefined,
       bodyText: adfToPlainText(c.body),
       created: String(c.created ?? new Date().toISOString()),
       isInternal:
@@ -1262,7 +1314,10 @@ export class JiraCloudClient {
       key: String(raw.key),
       projectKey: String(fields.project?.key ?? String(raw.key).split('-')[0]),
       summary: String(fields.summary ?? ''),
-      descriptionAdf: fields.description,
+      descriptionAdf:
+        typeof fields.description === 'object' && fields.description !== null
+          ? fields.description
+          : undefined,
       descriptionText: adfToPlainText(fields.description),
       status,
       priority: mapPriority(fields.priority?.name),
@@ -1351,6 +1406,44 @@ export class JiraCloudClient {
     const boundedJql = ensureBoundedJql(jql);
     const dynamicFields = this.getDefaultIssueFields(df);
 
+    if (this.isDataCenter) {
+      let startAt = initialPageToken ? Math.max(Number(initialPageToken) || 0, 0) : 0;
+      let total = 0;
+
+      do {
+        const batchSize = Math.min(maxResults - collected.length, 100);
+        const resp = await this.requestSite<{
+          issues?: any[];
+          total?: number;
+          startAt?: number;
+          maxResults?: number;
+        }>('/rest/api/2/search', {
+          method: 'POST',
+          body: JSON.stringify({
+            jql: boundedJql,
+            startAt,
+            maxResults: batchSize,
+            fields: dynamicFields,
+          }),
+        });
+
+        const batch = Array.isArray(resp.issues)
+          ? resp.issues.map((item) => this.normalizeIssue(item, currentAccountId))
+          : [];
+        collected.push(...batch);
+        total = Number(resp.total ?? collected.length);
+        startAt += batch.length;
+        isLast = batch.length === 0 || startAt >= total;
+        guard++;
+      } while (!isLast && collected.length < maxResults && guard < 6);
+
+      return {
+        issues: collected,
+        nextPageToken: isLast ? undefined : String(startAt),
+        isLast,
+      };
+    }
+
     do {
       const body: Record<string, unknown> = {
         jql: boundedJql,
@@ -1433,7 +1526,7 @@ export class JiraCloudClient {
     }
     if (comment && comment.trim()) {
       payload.update = {
-        comment: [{ add: { body: textToAdf(comment.trim()) } }],
+        comment: [{ add: { body: this.formatRichTextPayload(comment.trim()) } }],
       };
     }
 
@@ -1449,12 +1542,12 @@ export class JiraCloudClient {
       project: { key: input.projectKey },
       issuetype: input.issueTypeId ? { id: input.issueTypeId } : { name: input.issueType },
       summary: input.summary,
-      description: textToAdf(input.descriptionText),
+      description: this.formatRichTextPayload(input.descriptionText),
       priority: { name: input.priority },
       labels: input.labels,
     };
     if (input.assigneeAccountId) {
-      fields.assignee = { accountId: input.assigneeAccountId };
+      fields.assignee = this.userRefPayload(input.assigneeAccountId);
     }
     if (input.dueDate) {
       fields.duedate = input.dueDate;
@@ -1465,7 +1558,7 @@ export class JiraCloudClient {
 
     const optionalKeys: string[] = [];
     if (input.reporterAccountId) {
-      fields.reporter = { accountId: input.reporterAccountId };
+      fields.reporter = this.userRefPayload(input.reporterAccountId);
       optionalKeys.push('reporter');
     }
     if (input.requestTypeId && df.requestTypeFieldId) {
@@ -1541,18 +1634,20 @@ export class JiraCloudClient {
     const fields: Record<string, unknown> = {};
     if (patch.summary !== undefined) fields.summary = patch.summary;
     if (patch.descriptionAdf !== undefined) {
-      fields.description = patch.descriptionAdf;
+      fields.description = this.isDataCenter
+        ? adfToPlainText(patch.descriptionAdf)
+        : patch.descriptionAdf;
     } else if (patch.descriptionText !== undefined) {
-      fields.description = textToAdf(patch.descriptionText);
+      fields.description = this.formatRichTextPayload(patch.descriptionText);
     }
     if (patch.priority !== undefined) fields.priority = { name: patch.priority };
     if (patch.labels !== undefined) fields.labels = patch.labels;
     if (patch.dueDate !== undefined) fields.duedate = patch.dueDate || null;
     if ('assignee' in patch) {
-      fields.assignee = patch.assignee ? { accountId: patch.assignee.accountId } : null;
+      fields.assignee = patch.assignee ? this.userRefPayload(patch.assignee.accountId) : null;
     }
     if ('reporter' in patch && patch.reporter) {
-      fields.reporter = { accountId: patch.reporter.accountId };
+      fields.reporter = this.userRefPayload(patch.reporter.accountId);
     }
     if ('epicKey' in patch) {
       fields.parent = patch.epicKey ? { key: patch.epicKey } : null;
@@ -1564,7 +1659,9 @@ export class JiraCloudClient {
       fields[df.startDateFieldId] = patch.startDate || null;
     }
     if ('environment' in patch) {
-      fields.environment = patch.environment ? textToAdf(patch.environment) : null;
+      fields.environment = patch.environment
+        ? this.formatRichTextPayload(patch.environment)
+        : null;
     }
 
     if (Object.keys(fields).length > 0) {
@@ -1590,7 +1687,9 @@ export class JiraCloudClient {
     bodyAdf?: AdfDocument
   ): Promise<IssueComment> {
     const effectiveAdf = bodyAdf ?? textToAdf(bodyText);
-    const payload: Record<string, unknown> = { body: effectiveAdf };
+    const payload: Record<string, unknown> = {
+      body: this.formatRichTextPayload(bodyText, bodyAdf),
+    };
     if (isInternal !== undefined) {
       payload.properties = [
         {
@@ -1612,7 +1711,12 @@ export class JiraCloudClient {
       return {
         id: String(created.id ?? Date.now()),
         author: mapUser(created.author) ?? { accountId: 'me', displayName: 'You' },
-        bodyAdf: created.body ?? effectiveAdf,
+        bodyAdf:
+          typeof created.body === 'object' && created.body !== null
+            ? created.body
+            : this.isDataCenter
+              ? undefined
+              : effectiveAdf,
         bodyText: adfToPlainText(created.body) || bodyText,
         created: String(created.created ?? new Date().toISOString()),
         isInternal: created.jsdPublic === false || Boolean(isInternal),
@@ -1654,8 +1758,10 @@ export class JiraCloudClient {
       formData.append('file', blob, file.name || 'attachment');
     }
 
-    const endpoint = `/rest/api/3/issue/${encodeURIComponent(issueKey)}/attachments`;
-    const res = await fetch(`${this.siteUrl}${endpoint}`, {
+    const endpoint = this.resolveRestPath(
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/attachments`
+    );
+    const res = await this.fetchFn(`${this.siteUrl}${endpoint}`, {
       method: 'POST',
       signal: AbortSignal.timeout(60000),
       headers: {
@@ -1690,11 +1796,18 @@ export class JiraCloudClient {
       throw new Error('Attachment URL does not match the configured Jira Cloud site.');
     }
 
+    let siteOrigin = this.siteUrl;
+    try {
+      siteOrigin = new URL(this.siteUrl).origin;
+    } catch {
+      // keep fallback string
+    }
+
     let currentUrl = targetUrl;
     let res: Response | null = null;
     for (let hop = 0; hop < 6; hop++) {
       const parsed = new URL(currentUrl);
-      if (parsed.protocol !== 'https:' && parsed.origin !== this.siteUrl) {
+      if (parsed.protocol !== 'https:' && parsed.origin !== siteOrigin) {
         throw new Error('Blocked unsafe non-HTTPS redirect while fetching attachment.');
       }
 
@@ -1703,7 +1816,7 @@ export class JiraCloudClient {
         headers.Authorization = this.authHeader;
       }
 
-      res = await fetch(currentUrl, {
+      res = await this.fetchFn(currentUrl, {
         method: 'GET',
         headers,
         redirect: 'manual',
@@ -1758,7 +1871,8 @@ export class JiraCloudClient {
   }
 
   async searchAssignableUsers(issueKey: string, query = ''): Promise<UserRef[]> {
-    const qParam = query.trim() ? `&query=${encodeURIComponent(query.trim())}` : '';
+    const paramKey = this.isDataCenter ? 'username' : 'query';
+    const qParam = query.trim() ? `&${paramKey}=${encodeURIComponent(query.trim())}` : '';
     const raw = await this.requestSite<any[]>(
       `/rest/api/3/user/assignable/search?issueKey=${encodeURIComponent(issueKey)}&maxResults=50${qParam}`
     );
@@ -1768,9 +1882,10 @@ export class JiraCloudClient {
   }
 
   async searchUsers(query = ''): Promise<UserRef[]> {
+    const paramKey = this.isDataCenter ? 'username' : 'query';
     const qParam = encodeURIComponent(query.trim());
     const raw = await this.requestSite<any[]>(
-      `/rest/api/3/user/search?query=${qParam}&maxResults=30`
+      `/rest/api/3/user/search?${paramKey}=${qParam}&maxResults=30`
     );
     const list: any[] = Array.isArray(raw) ? raw : [];
     const nonApps = list.filter((u: any) => u && u.accountType !== 'app');
@@ -1813,8 +1928,9 @@ export class JiraCloudClient {
         body: JSON.stringify(accountId),
       });
     } else {
+      const paramKey = this.isDataCenter ? 'username' : 'accountId';
       await this.requestSite(
-        `/rest/api/3/issue/${encodedKey}/watchers?accountId=${encodeURIComponent(accountId)}`,
+        `/rest/api/3/issue/${encodedKey}/watchers?${paramKey}=${encodeURIComponent(accountId)}`,
         {
           method: 'DELETE',
         }
@@ -2093,7 +2209,7 @@ export class JiraCloudClient {
   ): Promise<WorklogEntry> {
     const body: Record<string, unknown> = {
       timeSpentSeconds: Math.max(60, Math.round(timeSpentSeconds)),
-      comment: textToAdf(comment || 'Work logged from JIRA Desktop'),
+      comment: this.formatRichTextPayload(comment || 'Work logged from JIRA Desktop'),
     };
     if (startedIso && startedIso.trim()) {
       body.started = formatJiraWorklogStarted(startedIso);
@@ -2126,7 +2242,7 @@ export class JiraCloudClient {
   ): Promise<WorklogEntry> {
     const body: Record<string, unknown> = {
       timeSpentSeconds: Math.max(60, Math.round(timeSpentSeconds)),
-      comment: textToAdf(comment || 'Work logged from JIRA Desktop'),
+      comment: this.formatRichTextPayload(comment || 'Work logged from JIRA Desktop'),
     };
     if (startedIso && startedIso.trim()) {
       body.started = formatJiraWorklogStarted(startedIso);
@@ -3625,30 +3741,41 @@ export class JiraCloudClient {
         // optional
       }
 
-      // Projects (paginated up to 5 pages = 250 projects, fallback to /rest/api/3/project)
+      // Projects (Data Center uses /rest/api/2/project; Cloud paginates /rest/api/3/project/search)
       const rawProjects: any[] = [];
-      try {
-        let pStart = 0;
-        let pGuard = 0;
-        let pIsLast = false;
-        do {
-          const projResp = await this.requestSite<{ values?: any[]; isLast?: boolean }>(
-            `/rest/api/3/project/search?startAt=${pStart}&maxResults=50`
-          );
-          const batch = projResp.values ?? [];
-          rawProjects.push(...batch);
-          pIsLast = Boolean(projResp.isLast) || batch.length < 50;
-          pStart += batch.length;
-          pGuard += 1;
-        } while (!pIsLast && pGuard < 5);
-      } catch {
+      if (this.isDataCenter) {
         try {
-          const allProj = await this.requestSite<any[]>('/rest/api/3/project');
+          const allProj = await this.requestSite<any[]>('/rest/api/2/project');
           if (Array.isArray(allProj)) {
             rawProjects.push(...allProj);
           }
         } catch (err: any) {
           warnings.push(`Projects sync warning: ${err.message}`);
+        }
+      } else {
+        try {
+          let pStart = 0;
+          let pGuard = 0;
+          let pIsLast = false;
+          do {
+            const projResp = await this.requestSite<{ values?: any[]; isLast?: boolean }>(
+              `/rest/api/3/project/search?startAt=${pStart}&maxResults=50`
+            );
+            const batch = projResp.values ?? [];
+            rawProjects.push(...batch);
+            pIsLast = Boolean(projResp.isLast) || batch.length < 50;
+            pStart += batch.length;
+            pGuard += 1;
+          } while (!pIsLast && pGuard < 5);
+        } catch {
+          try {
+            const allProj = await this.requestSite<any[]>('/rest/api/3/project');
+            if (Array.isArray(allProj)) {
+              rawProjects.push(...allProj);
+            }
+          } catch (err: any) {
+            warnings.push(`Projects sync warning: ${err.message}`);
+          }
         }
       }
 
@@ -3790,7 +3917,10 @@ export class JiraCloudClient {
       // Saved Filters
       let savedFilters: SavedFilter[] = [];
       try {
-        const filtersRaw = await this.requestSite<any[]>('/rest/api/3/filter/my?includeFavourites=true');
+        const filtersEndpoint = this.isDataCenter
+          ? '/rest/api/2/filter/favourite'
+          : '/rest/api/3/filter/my?includeFavourites=true';
+        const filtersRaw = await this.requestSite<any[]>(filtersEndpoint);
         savedFilters = (filtersRaw ?? []).map((f) => ({
           id: String(f.id),
           name: String(f.name),

@@ -64,6 +64,8 @@ export const App: React.FC = () => {
     openIssue,
     openAsset,
     openAssetTab,
+    openCreateIssueModal,
+    setActiveView,
     closeTab,
   } = useAppStore();
 
@@ -101,6 +103,22 @@ export const App: React.FC = () => {
       openIssue(issueKey);
     });
   }, [openIssue]);
+
+  useEffect(() => {
+    const bridge = getElectronBridge();
+    if (!bridge?.app?.onTrayAction) return;
+    return bridge.app.onTrayAction((action) => {
+      if (action === 'sync-now') {
+        if (useAppStore.getState().workspaceMode === 'live') {
+          void syncLiveWorkspace();
+        } else {
+          setActiveView('connections');
+        }
+      } else if (action === 'new-issue') {
+        openCreateIssueModal();
+      }
+    });
+  }, [syncLiveWorkspace, setActiveView, openCreateIssueModal]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

@@ -27,6 +27,13 @@ const bridge: JiraDesktopBridge = {
         ipcRenderer.removeListener('app:notification-clicked', listener);
       };
     },
+    onTrayAction: (cb) => {
+      const listener = (_event: unknown, action: 'sync-now' | 'new-issue') => cb(action);
+      ipcRenderer.on('app:tray-action', listener);
+      return () => {
+        ipcRenderer.removeListener('app:tray-action', listener);
+      };
+    },
   },
   config: {
     get: () => ipcRenderer.invoke('config:get'),
@@ -40,6 +47,11 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('config:saveFilters', filters),
     saveActiveTimer: (timer) =>
       ipcRenderer.invoke('config:saveActiveTimer', timer),
+    saveSessionTabs: (sessionData) =>
+      ipcRenderer.invoke('config:saveSessionTabs', sessionData),
+    saveProfile: (input) => ipcRenderer.invoke('config:saveProfile', input),
+    setActiveProfile: (profileId) => ipcRenderer.invoke('config:setActiveProfile', profileId),
+    deleteProfile: (profileId) => ipcRenderer.invoke('config:deleteProfile', profileId),
     saveConnection: (input) => ipcRenderer.invoke('config:saveConnection', input),
     clearConnection: () => ipcRenderer.invoke('config:clearConnection'),
   },

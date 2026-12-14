@@ -27,12 +27,14 @@ import type {
   IssueLinkTypeOption,
   IssueTransitionOption,
   IssueWatchersInfo,
+  JiraAuthType,
   JiraConnectionConfig,
   JiraDashboardSummary,
   JiraDesktopBridge,
   JsmRequestTypeOption,
   LiveWatchPollRequest,
   LiveWorkspaceSyncResult,
+  NavView,
   SaveAttachmentResult,
   SavedAssetSearch,
   SavedFilter,
@@ -42,6 +44,7 @@ import type {
   UserRef,
   WorklogEntry,
   WorkspaceMode,
+  WorkspaceTab,
 } from '../shared/types';
 
 const DEMO_STORAGE_KEY = 'jira-desktop-demo-dataset-v1';
@@ -50,6 +53,7 @@ const BROWSER_DASHBOARDS_KEY = 'jira-desktop-dashboards-v1';
 const BROWSER_ASSET_SEARCHES_KEY = 'jira-desktop-asset-searches-v1';
 const BROWSER_SAVED_FILTERS_KEY = 'jira-desktop-saved-filters-v1';
 const BROWSER_ACTIVE_TIMER_KEY = 'jira-desktop-active-timer-v1';
+const BROWSER_SESSION_TABS_KEY = 'jira-desktop-session-tabs-v1';
 
 const DEFAULT_PREFERENCES: AppPreferences = {
   theme: 'dark',
@@ -57,6 +61,9 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   density: 'comfortable',
   autoRefreshMinutes: 5,
   sidebarCollapsed: false,
+  minimizeToTray: false,
+  restoreTabsOnLaunch: true,
+  proxy: { mode: 'system' },
   liveWatch: { ...DEFAULT_LIVE_WATCH },
 };
 
@@ -128,27 +135,58 @@ export const dataService = {
       const savedFilters = rawFilters ? (JSON.parse(rawFilters) as SavedFilter[]) : [];
       const rawTimer = localStorage.getItem(BROWSER_ACTIVE_TIMER_KEY);
       const activeTimer = rawTimer ? (JSON.parse(rawTimer) as ActiveTimer | null) : null;
+      const rawSession = localStorage.getItem(BROWSER_SESSION_TABS_KEY);
+      const parsedSession = rawSession
+        ? (JSON.parse(rawSession) as {
+            tabs?: WorkspaceTab[];
+            activeTabId?: string;
+            activeView?: NavView;
+          })
+        : null;
       return {
         preferences: prefs,
         connection: null,
+        profiles: [],
         workspaceMode: 'demo',
         dpapiAvailable: false,
         importedDashboards: Array.isArray(importedDashboards) ? importedDashboards : [],
         savedAssetSearches: Array.isArray(savedAssetSearches) ? savedAssetSearches : [],
         savedFilters: Array.isArray(savedFilters) ? savedFilters : [],
         activeTimer: activeTimer && typeof activeTimer.issueKey === 'string' ? activeTimer : null,
+        savedTabs: Array.isArray(parsedSession?.tabs) ? parsedSession.tabs : [],
+        savedActiveTabId: parsedSession?.activeTabId,
+        savedActiveView: parsedSession?.activeView,
       };
     } catch {
       return {
         preferences: DEFAULT_PREFERENCES,
         connection: null,
+        profiles: [],
         workspaceMode: 'demo',
         dpapiAvailable: false,
         importedDashboards: [],
         savedAssetSearches: [],
         savedFilters: [],
         activeTimer: null,
+        savedTabs: [],
       };
+    }
+  },
+
+  async saveSessionTabs(session: {
+    tabs: WorkspaceTab[];
+    activeTabId: string;
+    activeView: NavView;
+  }): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.config.saveSessionTabs(session);
+      return;
+    }
+    try {
+      localStorage.setItem(BROWSER_SESSION_TABS_KEY, JSON.stringify(session));
+    } catch {
+      // ignore
     }
   },
 
@@ -233,19 +271,24 @@ export const dataService = {
     email: string;
     apiToken?: string;
     assetsWorkspaceId?: string;
+    authType?: JiraAuthType;
+    profileId?: string;
   }): Promise<ConnectionTestResult> {
     const bridge = getElectronBridge();
     if (!bridge) {
       return {
         ok: false,
         error:
-          'Live Jira Cloud connection requires the JIRA Desktop Electron runtime (Node TLS & Windows DPAPI encrypted credential storage). Launch via the desktop app or `npm run dev`.',
+          'Live Jira connection requires the JIRA Desktop Electron runtime (Node TLS & Windows DPAPI encrypted credential storage). Launch via the desktop app or `npm run dev`.',
       };
     }
     return bridge.jira.testConnection(input);
   },
 
   async saveConnection(input: {
+    profileId?: string;
+    profileName?: string;
+    authType?: JiraAuthType;
     siteUrl: string;
     email: string;
     apiToken?: string;
@@ -257,6 +300,36 @@ export const dataService = {
     const bridge = getElectronBridge();
     if (!bridge) return null;
     return bridge.config.saveConnection(input);
+  },
+
+  async saveProfile(input: {
+    id?: string;
+    name: string;
+    authType: JiraAuthType;
+    siteUrl: string;
+    email: string;
+    apiToken?: string;
+    assetsWorkspaceId?: string;
+    cloudId?: string;
+    connectedUser?: UserRef;
+    allowPlaintextFallback?: boolean;
+    makeActive?: boolean;
+  }): Promise<AppConfigSnapshot | null> {
+    const bridge = getElectronBridge();
+    if (!bridge) return null;
+    return bridge.config.saveProfile(input);
+  },
+
+  async setActiveProfile(profileId: string): Promise<AppConfigSnapshot | null> {
+    const bridge = getElectronBridge();
+    if (!bridge) return null;
+    return bridge.config.setActiveProfile(profileId);
+  },
+
+  async deleteProfile(profileId: string): Promise<AppConfigSnapshot | null> {
+    const bridge = getElectronBridge();
+    if (!bridge) return null;
+    return bridge.config.deleteProfile(profileId);
   },
 
   async clearConnection(): Promise<void> {

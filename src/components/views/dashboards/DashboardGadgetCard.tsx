@@ -61,7 +61,7 @@ export const DashboardGadgetCard: React.FC<{
   gadget: ImportedDashboardGadget;
   dashboardViewUrl?: string;
 }> = ({ gadget, dashboardViewUrl }) => {
-  const { openIssue, setActiveView } = useAppStore();
+  const { openIssue, openExplorerWithJql } = useAppStore();
 
   const pieOrStatsData = useMemo(
     () => groupIssuesByStat(gadget.issues, gadget.statType),
@@ -91,18 +91,29 @@ export const DashboardGadgetCard: React.FC<{
   const createdVsResolvedData = useMemo(() => {
     if (gadget.kind !== 'created-vs-resolved') return [];
     const buckets = new Map<string, { day: string; created: number; resolved: number }>();
-    for (const iss of gadget.issues) {
-      const createdKey = iss.created.slice(0, 10);
-      const entry = buckets.get(createdKey) ?? { day: createdKey.slice(5), created: 0, resolved: 0 };
-      entry.created += 1;
-      if (iss.status.category === 'done') {
-        entry.resolved += 1;
+    const ensureBucket = (dateKey: string) => {
+      let entry = buckets.get(dateKey);
+      if (!entry) {
+        entry = { day: dateKey.slice(5), created: 0, resolved: 0 };
+        buckets.set(dateKey, entry);
       }
-      buckets.set(createdKey, entry);
+      return entry;
+    };
+    for (const iss of gadget.issues) {
+      const createdKey = iss.created?.slice(0, 10);
+      if (createdKey) {
+        ensureBucket(createdKey).created += 1;
+      }
+      if (iss.status.category === 'done') {
+        const resolvedKey = (iss.resolutionDate ?? iss.updated)?.slice(0, 10);
+        if (resolvedKey) {
+          ensureBucket(resolvedKey).resolved += 1;
+        }
+      }
     }
     return Array.from(buckets.entries())
       .sort((a, b) => a[0].localeCompare(b[0]))
-      .slice(-10)
+      .slice(-14)
       .map(([, v]) => v);
   }, [gadget.kind, gadget.issues]);
 
@@ -142,7 +153,7 @@ export const DashboardGadgetCard: React.FC<{
           {gadget.resolvedJql && (
             <button
               type="button"
-              onClick={() => setActiveView('explorer')}
+              onClick={() => openExplorerWithJql(gadget.resolvedJql!)}
               title="Open in JQL Explorer"
               className="inline-flex items-center gap-1 rounded-md border border-subtle bg-canvas px-2 py-1 text-[11px] text-txt-secondary hover:text-accent"
             >
@@ -166,7 +177,7 @@ export const DashboardGadgetCard: React.FC<{
       {/* Body */}
       <div className="flex-1 p-4">
         {gadget.error ? (
-          <div className="flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+          <div className="flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-200">
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{gadget.error}</span>
           </div>
@@ -193,11 +204,14 @@ export const DashboardGadgetCard: React.FC<{
                     </Pie>
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#151923',
-                        borderColor: 'rgba(255,255,255,0.12)',
+                        backgroundColor: 'var(--bg-surface)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
                         borderRadius: 10,
                         fontSize: 12,
                       }}
+                      itemStyle={{ color: 'var(--text-primary)' }}
+                      labelStyle={{ color: 'var(--text-secondary)' }}
                     />
                   </PieChart>
                 </ResponsiveContainer>
@@ -305,16 +319,19 @@ export const DashboardGadgetCard: React.FC<{
             <div className="h-56 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={createdVsResolvedData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.12)" />
-                  <XAxis dataKey="day" stroke="#64748B" fontSize={11} />
-                  <YAxis stroke="#64748B" fontSize={11} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border-subtle)" />
+                  <XAxis dataKey="day" stroke="var(--text-muted)" fontSize={11} />
+                  <YAxis stroke="var(--text-muted)" fontSize={11} allowDecimals={false} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#151923',
-                      borderColor: 'rgba(255,255,255,0.12)',
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
                       borderRadius: 10,
                       fontSize: 12,
                     }}
+                    itemStyle={{ color: 'var(--text-primary)' }}
+                    labelStyle={{ color: 'var(--text-secondary)' }}
                   />
                   <Area
                     type="monotone"

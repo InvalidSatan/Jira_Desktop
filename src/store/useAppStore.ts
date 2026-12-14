@@ -28,6 +28,7 @@ import type {
   AssetTypeAttributeDef,
   AttachmentUploadInput,
   Board,
+  ConnectionProfile,
   ConnectionTestResult,
   CreateAssetInput,
   CreateIssueInput,
@@ -38,6 +39,7 @@ import type {
   IssueDetailField,
   IssueLink,
   IssueStatus,
+  JiraAuthType,
   JiraConnectionConfig,
   JiraDashboardSummary,
   LiveWatchSettings,
@@ -112,6 +114,8 @@ interface AppState {
   initialized: boolean;
   workspaceMode: WorkspaceMode;
   connection: JiraConnectionConfig | null;
+  profiles: ConnectionProfile[];
+  activeProfileId: string | null;
   dpapiAvailable: boolean;
   isSyncing: boolean;
   isPollingUpdates: boolean;
@@ -376,14 +380,32 @@ interface AppState {
     email: string;
     apiToken?: string;
     assetsWorkspaceId?: string;
+    authType?: JiraAuthType;
+    profileId?: string;
   }) => Promise<ConnectionTestResult>;
   connectAndSyncLive: (input: {
+    profileId?: string;
+    profileName?: string;
+    authType?: JiraAuthType;
     siteUrl: string;
     email: string;
     apiToken?: string;
     assetsWorkspaceId?: string;
     allowPlaintextFallback?: boolean;
   }) => Promise<ConnectionTestResult>;
+  saveConnectionProfile: (input: {
+    id?: string;
+    name: string;
+    authType: JiraAuthType;
+    siteUrl: string;
+    email: string;
+    apiToken?: string;
+    assetsWorkspaceId?: string;
+    allowPlaintextFallback?: boolean;
+    makeActive?: boolean;
+  }) => Promise<ConnectionTestResult>;
+  switchConnectionProfile: (profileId: string) => Promise<void>;
+  deleteConnectionProfile: (profileId: string) => Promise<void>;
   syncLiveWorkspace: () => Promise<void>;
   disconnectLiveJira: () => Promise<void>;
   resetDemoData: () => void;
@@ -577,11 +599,28 @@ let queueLoadSeq = 0;
 let boardLoadSeq = 0;
 let assetScopeSeq = 0;
 let assetDetailSeq = 0;
+let sessionTabsPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersistSessionTabs(getState: () => AppState): void {
+  if (sessionTabsPersistTimer) {
+    clearTimeout(sessionTabsPersistTimer);
+  }
+  sessionTabsPersistTimer = setTimeout(() => {
+    const s = getState();
+    void dataService.saveSessionTabs({
+      tabs: s.openTabs,
+      activeTabId: s.activeTabId,
+      activeView: s.activeView,
+    });
+  }, 300);
+}
 
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   workspaceMode: 'demo',
   connection: null,
+  profiles: [],
+  activeProfileId: null,
   dpapiAvailable: false,
   isSyncing: false,
   isPollingUpdates: false,
@@ -650,6 +689,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     applyDomPreferences(cfg.preferences);
     const demo = loadDemoDataset();
     const isLiveStart = cfg.workspaceMode === 'live' && Boolean(cfg.connection?.hasStoredToken);
+    const shouldRestoreSession = cfg.preferences?.restoreTabsOnLaunch !== false;
+    const restoredTabs =
+      shouldRestoreSession && Array.isArray(cfg.savedTabs) ? cfg.savedTabs : [];
+    const candidateTabId = cfg.savedActiveTabId;
+    const restoredActiveTabId =
+      shouldRestoreSession &&
+      candidateTabId &&
+      (candidateTabId === WORKSPACE_TAB_ID || restoredTabs.some((t) => t.id === candidateTabId))
+        ? candidateTabId
+        : WORKSPACE_TAB_ID;
+    const restoredActiveTab = restoredTabs.find((t) => t.id === restoredActiveTabId);
+    const restoredView: NavView =
+      shouldRestoreSession && cfg.savedActiveView ? cfg.savedActiveView : 'my-work';
+    const restoredIssueKey =
+      restoredActiveTab?.kind === 'issue' ? restoredActiveTab.issueKey ?? null : null;
+    const defaultAssetId = isLiveStart
+      ? null
+      : demo.assetObjects.find((a) => a.status === 'Degraded')?.id ?? demo.assetObjects[0]?.id ?? null;
+    const restoredAssetId =
+      restoredActiveTab?.kind === 'asset' && restoredActiveTab.assetId
+        ? restoredActiveTab.assetId
+        : defaultAssetId;
 
     set({
       initialized: true,
@@ -659,8 +720,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         liveWatch: normalizeLiveWatch(cfg.preferences?.liveWatch),
       },
       connection: cfg.connection,
+      profiles: cfg.profiles ?? [],
+      activeProfileId: cfg.activeProfileId ?? cfg.connection?.profileId ?? null,
       dpapiAvailable: cfg.dpapiAvailable,
       workspaceMode: isLiveStart ? 'live' : 'demo',
+      activeView: restoredView,
+      openTabs: restoredTabs,
+      activeTabId: restoredActiveTabId,
+      selectedIssueKey: restoredIssueKey,
       currentUser: demo.currentUser,
       users: isLiveStart ? [] : demo.users,
       projects: isLiveStart ? [] : demo.projects,
@@ -692,18 +759,27 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? cfg.savedAssetSearches
           : DEFAULT_SAVED_ASSET_SEARCHES,
       activeTimer: cfg.activeTimer ?? null,
-      selectedAssetId: isLiveStart
-        ? null
-        : demo.assetObjects.find((a) => a.status === 'Degraded')?.id ?? demo.assetObjects[0]?.id ?? null,
+      selectedAssetId: restoredAssetId,
       activeAssetSchemaId: isLiveStart ? null : demo.assetSchemas[0]?.id ?? null,
     });
 
     if (isLiveStart) {
       await get().syncLiveWorkspace();
+      if (restoredActiveTab?.kind === 'issue' && restoredActiveTab.issueKey) {
+        const hasIssue = get().issues.some((i) => i.key === restoredActiveTab.issueKey);
+        if (!hasIssue) {
+          get().openIssue(restoredActiveTab.issueKey);
+        }
+      } else if (restoredActiveTab?.kind === 'asset' && restoredActiveTab.assetId) {
+        const hasAsset = get().assetObjects.some((a) => a.id === restoredActiveTab.assetId);
+        if (!hasAsset) {
+          void get().loadAssetDetails(restoredActiveTab.assetId);
+        }
+      }
     }
   },
 
-  setActiveView: (view) =>
+  setActiveView: (view) => {
     set((s) => {
       const viewTabId = makeViewTabId(view);
       const hasPinnedViewTab = s.openTabs.some((t) => t.id === viewTabId);
@@ -722,7 +798,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         issueDetailError: null,
         issueDetailLoading: false,
       };
-    }),
+    });
+    schedulePersistSessionTabs(get);
+  },
 
   openIssue: (issueKey) => {
     if (!issueKey) {
@@ -763,6 +841,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         viewedAt: new Date().toISOString(),
       }),
     }));
+    schedulePersistSessionTabs(get);
 
     if (get().workspaceMode !== 'live') return;
     if (existing) return;
@@ -876,6 +955,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         }),
       };
     });
+    schedulePersistSessionTabs(get);
     if (!target && get().workspaceMode === 'live') {
       void get().loadAssetDetails(assetId);
     }
@@ -890,6 +970,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         issueDetailError: null,
         issueDetailLoading: false,
       });
+      schedulePersistSessionTabs(get);
       return;
     }
     const { tabs, activeTabId } = upsertWorkspaceTab(state.openTabs, {
@@ -905,6 +986,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       issueDetailError: null,
       issueDetailLoading: false,
     });
+    schedulePersistSessionTabs(get);
   },
 
   activateTab: (tabId) => {
@@ -915,6 +997,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         issueDetailError: null,
         issueDetailLoading: false,
       });
+      schedulePersistSessionTabs(get);
       return;
     }
 
@@ -931,6 +1014,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         issueDetailError: null,
         issueDetailLoading: false,
       });
+      schedulePersistSessionTabs(get);
       if (state.workspaceMode === 'live' && !existing) {
         get().openIssue(issueKey);
       }
@@ -947,6 +1031,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         issueDetailError: null,
         issueDetailLoading: false,
       });
+      schedulePersistSessionTabs(get);
       return;
     }
 
@@ -956,6 +1041,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       issueDetailError: null,
       issueDetailLoading: false,
     });
+    schedulePersistSessionTabs(get);
   },
 
   closeTab: (tabId) => {
@@ -971,6 +1057,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
       };
     });
+    schedulePersistSessionTabs(get);
   },
 
   closeOtherTabs: (tabId) => {
@@ -984,6 +1071,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
       };
     });
+    schedulePersistSessionTabs(get);
   },
 
   closeAllTabs: () => {
@@ -997,6 +1085,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
       };
     });
+    schedulePersistSessionTabs(get);
   },
 
   reopenLastClosedTab: () => {
@@ -1025,7 +1114,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     state.activateTab(nextTabId);
   },
 
-  openExplorerWithJql: (jql) =>
+  openExplorerWithJql: (jql) => {
     set({
       activeView: 'explorer',
       activeTabId: WORKSPACE_TAB_ID,
@@ -1033,7 +1122,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedIssueKey: null,
       issueDetailError: null,
       issueDetailLoading: false,
-    }),
+    });
+    schedulePersistSessionTabs(get);
+  },
 
   clearPendingExplorerJql: () => set({ pendingExplorerJql: null }),
 
@@ -4296,6 +4387,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     let saved: JiraConnectionConfig | null = null;
     try {
       saved = await dataService.saveConnection({
+        profileId: input.profileId,
+        profileName: input.profileName,
+        authType: input.authType,
         siteUrl: input.siteUrl,
         email: input.email,
         apiToken: input.apiToken,
@@ -4315,7 +4409,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     clearAttachmentPreviewCache();
     const cfg = await dataService.loadInitialConfig();
     set({
-      connection: saved ?? {
+      connection: cfg.connection ?? saved ?? {
+        profileId: input.profileId,
+        profileName: input.profileName,
+        authType: input.authType ?? 'cloud-basic',
         siteUrl: input.siteUrl,
         email: input.email,
         assetsWorkspaceId: input.assetsWorkspaceId || testRes.assetsWorkspaceId,
@@ -4323,6 +4420,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         connectedUser: testRes.user,
         hasStoredToken: true,
       },
+      profiles: cfg.profiles ?? [],
+      activeProfileId: cfg.activeProfileId ?? cfg.connection?.profileId ?? null,
       workspaceMode: 'live',
       users: [],
       projects: [],
@@ -4354,9 +4453,206 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedAssetId: null,
       activeAssetSchemaId: null,
     });
+    schedulePersistSessionTabs(get);
 
     await get().syncLiveWorkspace();
     return testRes;
+  },
+
+  saveConnectionProfile: async (input) => {
+    set({ isSyncing: true });
+    const testRes = await dataService.testConnection({
+      siteUrl: input.siteUrl,
+      email: input.email,
+      apiToken: input.apiToken,
+      assetsWorkspaceId: input.assetsWorkspaceId,
+      authType: input.authType,
+      profileId: input.id,
+    });
+    if (!testRes.ok) {
+      set({ isSyncing: false });
+      get().pushToast({ type: 'error', title: 'Connection failed', description: testRes.error });
+      return testRes;
+    }
+
+    let snapshot;
+    try {
+      snapshot = await dataService.saveProfile({
+        id: input.id,
+        name: input.name,
+        authType: input.authType,
+        siteUrl: input.siteUrl,
+        email: input.email,
+        apiToken: input.apiToken,
+        assetsWorkspaceId: input.assetsWorkspaceId || testRes.assetsWorkspaceId,
+        cloudId: testRes.cloudId,
+        connectedUser: testRes.user,
+        allowPlaintextFallback: input.allowPlaintextFallback,
+        makeActive: input.makeActive,
+      });
+    } catch (err: any) {
+      set({ isSyncing: false });
+      const msg = err?.message ?? 'Failed to save connection profile securely.';
+      get().pushToast({ type: 'error', title: 'Credential storage error', description: msg });
+      return { ok: false, error: msg };
+    }
+
+    if (!snapshot) {
+      set({ isSyncing: false });
+      return testRes;
+    }
+
+    const shouldActivate = input.makeActive !== false;
+    if (shouldActivate) {
+      await dataService.saveWorkspaceMode('live');
+      clearAttachmentPreviewCache();
+      set({
+        connection: snapshot.connection,
+        profiles: snapshot.profiles ?? [],
+        activeProfileId: snapshot.activeProfileId ?? null,
+        workspaceMode: 'live',
+        users: [],
+        projects: [],
+        boards: [],
+        sprints: [],
+        serviceDesks: [],
+        queues: [],
+        queueIssuesByQueueId: {},
+        queueIssuesLoading: false,
+        queueIssuesLoadingMore: false,
+        queuesRefreshing: false,
+        boardIssueKeysByBoardId: {},
+        boardIssuesLoading: false,
+        assetSchemas: [],
+        assetObjectTypes: [],
+        assetObjects: [],
+        inspectedAssetById: {},
+        assetTypeAttributes: {},
+        assetReferenceOptionsCache: {},
+        issues: [],
+        savedFilters: snapshot.savedFilters ?? [],
+        issueAssignableUsersByKey: {},
+        openTabs: [],
+        activeTabId: WORKSPACE_TAB_ID,
+        closedTabsHistory: [],
+        recentlyViewedItems: [],
+        pendingExplorerJql: null,
+        selectedIssueKey: null,
+        selectedAssetId: null,
+        activeAssetSchemaId: null,
+      });
+      schedulePersistSessionTabs(get);
+      await get().syncLiveWorkspace();
+    } else {
+      set({
+        isSyncing: false,
+        profiles: snapshot.profiles ?? [],
+        activeProfileId: snapshot.activeProfileId ?? get().activeProfileId,
+        connection: snapshot.connection ?? get().connection,
+      });
+      get().pushToast({
+        type: 'success',
+        title: `Saved profile "${input.name}"`,
+      });
+    }
+
+    return testRes;
+  },
+
+  switchConnectionProfile: async (profileId) => {
+    const snapshot = await dataService.setActiveProfile(profileId);
+    if (!snapshot?.connection) return;
+    await dataService.saveWorkspaceMode('live');
+    clearAttachmentPreviewCache();
+    set({
+      connection: snapshot.connection,
+      profiles: snapshot.profiles ?? [],
+      activeProfileId: snapshot.activeProfileId ?? profileId,
+      workspaceMode: 'live',
+      lastSyncError: null,
+      lastSyncWarnings: [],
+      users: [],
+      projects: [],
+      boards: [],
+      sprints: [],
+      serviceDesks: [],
+      queues: [],
+      queueIssuesByQueueId: {},
+      queueIssuesLoading: false,
+      queueIssuesLoadingMore: false,
+      queuesRefreshing: false,
+      boardIssueKeysByBoardId: {},
+      boardIssuesLoading: false,
+      assetSchemas: [],
+      assetObjectTypes: [],
+      assetObjects: [],
+      inspectedAssetById: {},
+      assetTypeAttributes: {},
+      assetReferenceOptionsCache: {},
+      issues: [],
+      savedFilters: snapshot.savedFilters ?? [],
+      issueAssignableUsersByKey: {},
+      openTabs: [],
+      activeTabId: WORKSPACE_TAB_ID,
+      closedTabsHistory: [],
+      recentlyViewedItems: [],
+      pendingExplorerJql: null,
+      selectedIssueKey: null,
+      selectedAssetId: null,
+      activeAssetSchemaId: null,
+    });
+    schedulePersistSessionTabs(get);
+    await get().syncLiveWorkspace();
+  },
+
+  deleteConnectionProfile: async (profileId) => {
+    const prevActiveId = get().activeProfileId;
+    const snapshot = await dataService.deleteProfile(profileId);
+    if (!snapshot) return;
+
+    const nextProfiles = snapshot.profiles ?? [];
+    const nextActiveId = snapshot.activeProfileId ?? null;
+    set({
+      profiles: nextProfiles,
+      activeProfileId: nextActiveId,
+      connection: snapshot.connection,
+    });
+
+    if (!snapshot.connection) {
+      await get().switchWorkspaceMode('demo');
+      get().pushToast({
+        type: 'info',
+        title: 'Profile removed',
+        description: 'Reverted to Built-in Demo Workspace.',
+      });
+      return;
+    }
+
+    if (prevActiveId === profileId && get().workspaceMode === 'live') {
+      clearAttachmentPreviewCache();
+      set({
+        users: [],
+        projects: [],
+        boards: [],
+        sprints: [],
+        serviceDesks: [],
+        queues: [],
+        queueIssuesByQueueId: {},
+        boardIssueKeysByBoardId: {},
+        assetSchemas: [],
+        assetObjectTypes: [],
+        assetObjects: [],
+        inspectedAssetById: {},
+        issues: [],
+        openTabs: [],
+        activeTabId: WORKSPACE_TAB_ID,
+        selectedIssueKey: null,
+        selectedAssetId: null,
+      });
+      await get().syncLiveWorkspace();
+    } else {
+      get().pushToast({ type: 'info', title: 'Connection profile removed' });
+    }
   },
 
   syncLiveWorkspace: async () => {
@@ -4505,9 +4801,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   disconnectLiveJira: async () => {
     clearAttachmentPreviewCache();
     await dataService.clearConnection();
+    const cfg = await dataService.loadInitialConfig();
     const demo = loadDemoDataset();
     set({
-      connection: null,
+      connection: cfg.connection,
+      profiles: cfg.profiles ?? [],
+      activeProfileId: cfg.activeProfileId ?? null,
       workspaceMode: 'demo',
       lastSyncError: null,
       lastSyncWarnings: [],

@@ -25,12 +25,15 @@ export const TitleBar: React.FC = () => {
   const {
     workspaceMode,
     connection,
+    profiles,
+    activeProfileId,
     isSyncing,
     isPollingUpdates,
     liveWatchLastCheckedAt,
     preferences,
     activeTimer,
     switchWorkspaceMode,
+    switchConnectionProfile,
     syncLiveWorkspace,
     pollLiveUpdates,
     updateLiveWatch,
@@ -99,7 +102,7 @@ export const TitleBar: React.FC = () => {
           </span>
         </div>
 
-        <div className="h-4 w-px bg-white/10" />
+        <div className="h-4 w-px bg-[var(--border-subtle)]" />
 
         {/* Workspace Switcher */}
         <div className="relative">
@@ -110,12 +113,14 @@ export const TitleBar: React.FC = () => {
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                workspaceMode === 'live' ? 'bg-emerald-400' : 'bg-accent'
+                workspaceMode === 'live' ? 'bg-emerald-500' : 'bg-accent'
               }`}
             />
             <span className="max-w-[170px] truncate font-medium text-txt-primary">
               {workspaceMode === 'live'
-                ? connection?.siteUrl.replace(/^https?:\/\//, '') || 'Jira Cloud'
+                ? connection?.profileName ||
+                  connection?.siteUrl.replace(/^https?:\/\//, '') ||
+                  'Jira Live'
                 : 'NovaCorp Demo'}
             </span>
             <ChevronDown className="h-3 w-3 text-txt-muted" />
@@ -124,7 +129,7 @@ export const TitleBar: React.FC = () => {
           {wsMenuOpen && (
             <>
               <div className="fixed inset-0 z-40" onClick={() => setWsMenuOpen(false)} />
-              <div className="absolute left-0 top-8 z-50 w-64 rounded-xl border border-strong bg-elevated p-1.5 shadow-2xl animate-fade-scale">
+              <div className="absolute left-0 top-8 z-50 w-72 rounded-xl border border-strong bg-elevated p-1.5 shadow-2xl animate-fade-scale">
                 <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-txt-muted">
                   Active Workspace
                 </div>
@@ -140,33 +145,85 @@ export const TitleBar: React.FC = () => {
                     <div className="font-medium text-txt-primary">NovaCorp Enterprise (Demo)</div>
                     <div className="text-[11px] text-txt-muted">Full Software, JSM & Assets CMDB</div>
                   </div>
-                  {workspaceMode === 'demo' && <Check className="h-3.5 w-3.5 text-accent" />}
+                  {workspaceMode === 'demo' && <Check className="h-3.5 w-3.5 text-accent shrink-0" />}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setWsMenuOpen(false);
-                    if (connection?.hasStoredToken) {
-                      void switchWorkspaceMode('live');
-                    } else {
-                      setActiveView('connections');
-                    }
-                  }}
-                  className="mt-0.5 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs hover:bg-hover transition-colors"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium text-txt-primary truncate">
-                      {connection?.siteUrl
-                        ? connection.siteUrl.replace(/^https?:\/\//, '')
-                        : 'Connect Jira Cloud Site...'}
+                {profiles.length > 0 ? (
+                  profiles.map((prof) => {
+                    const isCurrentLive =
+                      workspaceMode === 'live' && activeProfileId === prof.id;
+                    const isDc = prof.authType === 'datacenter-pat';
+                    return (
+                      <button
+                        key={prof.id}
+                        type="button"
+                        onClick={() => {
+                          setWsMenuOpen(false);
+                          if (!prof.hasStoredToken) {
+                            setActiveView('connections');
+                            return;
+                          }
+                          if (activeProfileId === prof.id) {
+                            void switchWorkspaceMode('live');
+                          } else {
+                            void switchConnectionProfile(prof.id);
+                          }
+                        }}
+                        className="mt-0.5 flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-hover transition-colors"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-medium text-txt-primary truncate">
+                              {prof.name}
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.2 text-[9px] font-semibold uppercase ${
+                                isDc
+                                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                                  : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                              }`}
+                            >
+                              {isDc ? 'DC' : 'Cloud'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-txt-muted truncate">
+                            {prof.siteUrl.replace(/^https?:\/\//, '')}
+                          </div>
+                        </div>
+                        {isCurrentLive && (
+                          <Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWsMenuOpen(false);
+                      if (connection?.hasStoredToken) {
+                        void switchWorkspaceMode('live');
+                      } else {
+                        setActiveView('connections');
+                      }
+                    }}
+                    className="mt-0.5 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs hover:bg-hover transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium text-txt-primary truncate">
+                        {connection?.siteUrl
+                          ? connection.siteUrl.replace(/^https?:\/\//, '')
+                          : 'Connect Jira Site...'}
+                      </div>
+                      <div className="text-[11px] text-txt-muted truncate">
+                        {connection?.email || 'Cloud API Token or Data Center PAT'}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-txt-muted truncate">
-                      {connection?.email || 'Email + API Token (DPAPI secured)'}
-                    </div>
-                  </div>
-                  {workspaceMode === 'live' && <Check className="h-3.5 w-3.5 text-emerald-400" />}
-                </button>
+                    {workspaceMode === 'live' && (
+                      <Check className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                    )}
+                  </button>
+                )}
 
                 <div className="my-1 border-t border-subtle" />
                 <button
@@ -177,7 +234,7 @@ export const TitleBar: React.FC = () => {
                   }}
                   className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-accent hover:bg-accent-subtle transition-colors"
                 >
-                  Manage Jira Cloud Connections
+                  Manage Jira Connections & Profiles
                 </button>
               </div>
             </>

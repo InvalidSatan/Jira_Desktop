@@ -593,17 +593,51 @@ export interface CannedResponse {
   updatedAt?: string;
 }
 
+export type JiraAuthType = 'cloud-basic' | 'datacenter-pat';
+
+export interface ProxyConfig {
+  mode: 'system' | 'direct' | 'custom';
+  url?: string;
+}
+
+export interface WindowBoundsState {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  isMaximized?: boolean;
+}
+
+export interface ConnectionProfile {
+  id: string;
+  name: string;
+  authType: JiraAuthType;
+  siteUrl: string;
+  email: string;
+  assetsWorkspaceId?: string;
+  cloudId?: string;
+  connectedUser?: UserRef;
+  lastSyncedAt?: string;
+  hasStoredToken?: boolean;
+}
+
 export interface AppPreferences {
   theme: ThemeMode;
   accent: AccentPalette;
   density: DensityMode;
   autoRefreshMinutes: number;
   sidebarCollapsed: boolean;
+  minimizeToTray?: boolean;
+  restoreTabsOnLaunch?: boolean;
+  proxy?: ProxyConfig;
   liveWatch?: LiveWatchSettings;
   cannedResponses?: CannedResponse[];
 }
 
 export interface JiraConnectionConfig {
+  profileId?: string;
+  profileName?: string;
+  authType?: JiraAuthType;
   siteUrl: string;
   email: string;
   assetsWorkspaceId?: string;
@@ -726,12 +760,17 @@ export interface ToastMessage {
 export interface AppConfigSnapshot {
   preferences: AppPreferences;
   connection: JiraConnectionConfig | null;
+  profiles?: ConnectionProfile[];
+  activeProfileId?: string;
   workspaceMode: WorkspaceMode;
   dpapiAvailable: boolean;
   importedDashboards?: ImportedDashboard[];
   savedAssetSearches?: SavedAssetSearch[];
   savedFilters?: SavedFilter[];
   activeTimer?: ActiveTimer | null;
+  savedTabs?: WorkspaceTab[];
+  savedActiveTabId?: string;
+  savedActiveView?: NavView;
 }
 
 export interface JiraDesktopBridge {
@@ -748,6 +787,7 @@ export interface JiraDesktopBridge {
     getVersion: () => Promise<string>;
     showNotification: (payload: DesktopNotificationPayload) => Promise<boolean>;
     onNotificationClick: (cb: (issueKey: string) => void) => () => void;
+    onTrayAction: (cb: (action: 'sync-now' | 'new-issue') => void) => () => void;
   };
   config: {
     get: () => Promise<AppConfigSnapshot>;
@@ -757,7 +797,30 @@ export interface JiraDesktopBridge {
     saveAssetSearches: (searches: SavedAssetSearch[]) => Promise<void>;
     saveFilters: (filters: SavedFilter[]) => Promise<void>;
     saveActiveTimer: (timer: ActiveTimer | null) => Promise<void>;
+    saveSessionTabs: (session: {
+      tabs: WorkspaceTab[];
+      activeTabId: string;
+      activeView: NavView;
+    }) => Promise<void>;
+    saveProfile: (input: {
+      id?: string;
+      name: string;
+      authType: JiraAuthType;
+      siteUrl: string;
+      email: string;
+      apiToken?: string;
+      assetsWorkspaceId?: string;
+      cloudId?: string;
+      connectedUser?: UserRef;
+      allowPlaintextFallback?: boolean;
+      makeActive?: boolean;
+    }) => Promise<AppConfigSnapshot>;
+    setActiveProfile: (profileId: string) => Promise<AppConfigSnapshot>;
+    deleteProfile: (profileId: string) => Promise<AppConfigSnapshot>;
     saveConnection: (input: {
+      profileId?: string;
+      profileName?: string;
+      authType?: JiraAuthType;
       siteUrl: string;
       email: string;
       apiToken?: string;
@@ -774,6 +837,8 @@ export interface JiraDesktopBridge {
       email: string;
       apiToken?: string;
       assetsWorkspaceId?: string;
+      authType?: JiraAuthType;
+      profileId?: string;
     }) => Promise<ConnectionTestResult>;
     syncWorkspace: () => Promise<LiveWorkspaceSyncResult>;
     pollUpdates: (

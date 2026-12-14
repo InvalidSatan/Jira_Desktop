@@ -1,4 +1,18 @@
-import { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  net,
+  Notification,
+  safeStorage,
+  screen,
+  session,
+  shell,
+  Tray,
+} from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { JiraCloudClient, normalizeSiteUrl } from './jiraCloudClient';
@@ -10,32 +24,50 @@ import type {
   AppPreferences,
   AssetReferenceSearchRequest,
   AttachmentUploadInput,
+  ConnectionProfile,
   CreateAssetInput,
   CreateIssueInput,
   DesktopNotificationPayload,
   ImportedDashboard,
   Issue,
+  JiraAuthType,
   JiraConnectionConfig,
   JiraDashboardSummary,
   LiveWatchPollRequest,
+  NavView,
+  ProxyConfig,
   SavedAssetSearch,
   SavedFilter,
   UserRef,
+  WindowBoundsState,
   WorkspaceMode,
+  WorkspaceTab,
 } from '../src/shared/types';
 
 interface StoredConfigFile {
   preferences: AppPreferences;
   connection: JiraConnectionConfig | null;
+  profiles?: ConnectionProfile[];
+  activeProfileId?: string;
   workspaceMode: WorkspaceMode;
   savedAssetSearches?: SavedAssetSearch[];
   savedFilters?: SavedFilter[];
   activeTimer?: ActiveTimer | null;
+  windowBounds?: WindowBoundsState;
+  savedTabs?: WorkspaceTab[];
+  savedActiveTabId?: string;
+  savedActiveView?: NavView;
+}
+
+interface StoredSecretEntry {
+  encryptedBase64?: string;
+  plainFallback?: string;
 }
 
 interface StoredSecretFile {
   encryptedBase64?: string;
   plainFallback?: string;
+  tokensByProfile?: Record<string, StoredSecretEntry>;
 }
 
 const DEFAULT_PREFERENCES: AppPreferences = {
@@ -44,10 +76,15 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   density: 'comfortable',
   autoRefreshMinutes: 5,
   sidebarCollapsed: false,
+  minimizeToTray: false,
+  restoreTabsOnLaunch: true,
+  proxy: { mode: 'system' },
   liveWatch: { ...DEFAULT_LIVE_WATCH },
 };
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
 let cachedConfig: StoredConfigFile | null = null;
 let cachedDashboards: ImportedDashboard[] | null = null;
 let cachedLiveClient: {
@@ -55,6 +92,9 @@ let cachedLiveClient: {
   client: JiraCloudClient;
   connection: JiraConnectionConfig;
 } | null = null;
+
+const electronFetch: typeof fetch = (input, init) =>
+  net.fetch(input as Parameters<typeof net.fetch>[0], init as Parameters<typeof net.fetch>[1]);
 
 function getConfigPath(): string {
   return path.join(app.getPath('userData'), 'config.json');
@@ -91,6 +131,45 @@ function writeConfigFile(cfg: StoredConfigFile): void {
   writeAtomicJson(getConfigPath(), cfg);
 }
 
+function profileFromConnection(conn: JiraConnectionConfig): ConnectionProfile {
+  let hostName = 'Primary Jira';
+  try {
+    hostName = new URL(conn.siteUrl).hostname || 'Primary Jira';
+  } catch {
+    // keep default
+  }
+  return {
+    id: conn.profileId || 'default',
+    name: conn.profileName || hostName,
+    authType: conn.authType === 'datacenter-pat' ? 'datacenter-pat' : 'cloud-basic',
+    siteUrl: conn.siteUrl,
+    email: conn.email,
+    assetsWorkspaceId: conn.assetsWorkspaceId,
+    cloudId: conn.cloudId,
+    connectedUser: conn.connectedUser,
+    lastSyncedAt: conn.lastSyncedAt,
+    hasStoredToken: conn.hasStoredToken,
+  };
+}
+
+function connectionFromProfile(
+  profile: ConnectionProfile,
+  hasStoredToken: boolean
+): JiraConnectionConfig {
+  return {
+    profileId: profile.id,
+    profileName: profile.name,
+    authType: profile.authType,
+    siteUrl: profile.siteUrl,
+    email: profile.email,
+    assetsWorkspaceId: profile.assetsWorkspaceId,
+    cloudId: profile.cloudId,
+    connectedUser: profile.connectedUser,
+    lastSyncedAt: profile.lastSyncedAt,
+    hasStoredToken,
+  };
+}
+
 function readConfigFile(): StoredConfigFile {
   if (cachedConfig) return cachedConfig;
   try {
@@ -107,17 +186,45 @@ function readConfigFile(): StoredConfigFile {
       writeDashboardsCache(parsed.importedDashboards);
     }
 
+    let profiles = Array.isArray(parsed.profiles) ? [...parsed.profiles] : [];
+    let activeProfileId = parsed.activeProfileId;
+    let connection = parsed.connection ?? null;
+
+    if (profiles.length === 0 && connection) {
+      const migrated = profileFromConnection(connection);
+      profiles = [migrated];
+      activeProfileId = migrated.id;
+      connection = {
+        ...connection,
+        profileId: migrated.id,
+        profileName: migrated.name,
+        authType: migrated.authType,
+      };
+    } else if (profiles.length > 0) {
+      const active =
+        profiles.find((p) => p.id === activeProfileId) ?? profiles[0];
+      activeProfileId = active.id;
+      connection = connectionFromProfile(active, Boolean(active.hasStoredToken));
+    }
+
     const normalized: StoredConfigFile = {
       preferences: {
         ...DEFAULT_PREFERENCES,
         ...(parsed.preferences ?? {}),
+        proxy: parsed.preferences?.proxy ?? DEFAULT_PREFERENCES.proxy,
         liveWatch: normalizeLiveWatch(parsed.preferences?.liveWatch),
       },
-      connection: parsed.connection ?? null,
+      connection,
+      profiles,
+      activeProfileId,
       workspaceMode: parsed.workspaceMode === 'live' ? 'live' : 'demo',
       savedAssetSearches: Array.isArray(parsed.savedAssetSearches) ? parsed.savedAssetSearches : [],
       savedFilters: Array.isArray(parsed.savedFilters) ? parsed.savedFilters : [],
       activeTimer: parsed.activeTimer ?? null,
+      windowBounds: parsed.windowBounds,
+      savedTabs: Array.isArray(parsed.savedTabs) ? parsed.savedTabs : [],
+      savedActiveTabId: parsed.savedActiveTabId,
+      savedActiveView: parsed.savedActiveView,
     };
 
     if ('importedDashboards' in parsed) {
@@ -129,10 +236,12 @@ function readConfigFile(): StoredConfigFile {
     cachedConfig = {
       preferences: { ...DEFAULT_PREFERENCES },
       connection: null,
+      profiles: [],
       workspaceMode: 'demo',
       savedAssetSearches: [],
       savedFilters: [],
       activeTimer: null,
+      savedTabs: [],
     };
     return cachedConfig;
   }
@@ -156,36 +265,100 @@ function writeAtomicJson(targetPath: string, data: unknown): void {
   }
 }
 
-function saveEncryptedToken(token: string, allowPlaintextFallback = false): void {
-  if (safeStorage.isEncryptionAvailable()) {
-    const encrypted = safeStorage.encryptString(token);
-    writeAtomicJson(getSecretPath(), { encryptedBase64: encrypted.toString('base64') } satisfies StoredSecretFile);
-  } else {
-    if (!allowPlaintextFallback) {
-      throw new Error(
-        'OS credential encryption (safeStorage) is unavailable. Confirm plaintext fallback before saving your API token.'
-      );
-    }
-    writeAtomicJson(getSecretPath(), { plainFallback: token } satisfies StoredSecretFile);
+function readSecretFile(): StoredSecretFile {
+  try {
+    const raw = fs.readFileSync(getSecretPath(), 'utf8');
+    return JSON.parse(raw) as StoredSecretFile;
+  } catch {
+    return {};
   }
 }
 
-function readEncryptedToken(): string | null {
+function encodeSecretEntry(
+  token: string,
+  allowPlaintextFallback = false
+): StoredSecretEntry {
+  if (safeStorage.isEncryptionAvailable()) {
+    const encrypted = safeStorage.encryptString(token);
+    return { encryptedBase64: encrypted.toString('base64') };
+  }
+  if (!allowPlaintextFallback) {
+    throw new Error(
+      'OS credential encryption (safeStorage) is unavailable. Confirm plaintext fallback before saving your API token.'
+    );
+  }
+  return { plainFallback: token };
+}
+
+function decodeSecretEntry(entry?: StoredSecretEntry): string | null {
+  if (!entry) return null;
+  if (entry.encryptedBase64 && safeStorage.isEncryptionAvailable()) {
+    return safeStorage.decryptString(Buffer.from(entry.encryptedBase64, 'base64'));
+  }
+  return entry.plainFallback ?? null;
+}
+
+function saveEncryptedToken(
+  token: string,
+  allowPlaintextFallback = false,
+  profileId = 'default'
+): void {
+  const existing = readSecretFile();
+  const entry = encodeSecretEntry(token, allowPlaintextFallback);
+  const existingMap: Record<string, StoredSecretEntry> = existing.tokensByProfile
+    ? { ...existing.tokensByProfile }
+    : {};
+  if (
+    !existing.tokensByProfile &&
+    (existing.encryptedBase64 || existing.plainFallback)
+  ) {
+    const legacyProfileId = readConfigFile().activeProfileId || 'default';
+    existingMap[legacyProfileId] = {
+      ...(existing.encryptedBase64 ? { encryptedBase64: existing.encryptedBase64 } : {}),
+      ...(existing.plainFallback ? { plainFallback: existing.plainFallback } : {}),
+    };
+  }
+  const tokensByProfile = {
+    ...existingMap,
+    [profileId]: entry,
+  };
+  writeAtomicJson(getSecretPath(), {
+    tokensByProfile,
+  } satisfies StoredSecretFile);
+}
+
+function readEncryptedToken(profileId?: string): string | null {
   try {
-    const raw = fs.readFileSync(getSecretPath(), 'utf8');
-    const parsed = JSON.parse(raw) as StoredSecretFile;
-    if (parsed.encryptedBase64 && safeStorage.isEncryptionAvailable()) {
-      return safeStorage.decryptString(Buffer.from(parsed.encryptedBase64, 'base64'));
+    const parsed = readSecretFile();
+    const targetId = profileId || readConfigFile().activeProfileId || 'default';
+    if (parsed.tokensByProfile && parsed.tokensByProfile[targetId]) {
+      return decodeSecretEntry(parsed.tokensByProfile[targetId]);
     }
-    return parsed.plainFallback ?? null;
+    // Backward-compatible fallback for pre-profile single-secret files
+    return decodeSecretEntry(parsed);
   } catch {
     return null;
   }
 }
 
-function deleteEncryptedToken(): void {
+function deleteEncryptedToken(profileId?: string): void {
   try {
-    fs.unlinkSync(getSecretPath());
+    if (!profileId) {
+      fs.unlinkSync(getSecretPath());
+      return;
+    }
+    const parsed = readSecretFile();
+    if (!parsed.tokensByProfile) {
+      fs.unlinkSync(getSecretPath());
+      return;
+    }
+    const nextTokens = { ...parsed.tokensByProfile };
+    delete nextTokens[profileId];
+    if (Object.keys(nextTokens).length === 0) {
+      fs.unlinkSync(getSecretPath());
+    } else {
+      writeAtomicJson(getSecretPath(), { tokensByProfile: nextTokens } satisfies StoredSecretFile);
+    }
   } catch {
     // ignore missing file
   }
@@ -197,6 +370,7 @@ function invalidateLiveClient(): void {
 
 function buildClientFingerprint(connection: JiraConnectionConfig, token: string): string {
   return JSON.stringify([
+    connection.authType ?? 'cloud-basic',
     connection.siteUrl,
     connection.email,
     token,
@@ -207,9 +381,10 @@ function buildClientFingerprint(connection: JiraConnectionConfig, token: string)
 
 function getLiveClient(): { client: JiraCloudClient; connection: JiraConnectionConfig } {
   const cfg = readConfigFile();
-  const token = readEncryptedToken();
+  const profileId = cfg.activeProfileId ?? cfg.connection?.profileId ?? 'default';
+  const token = readEncryptedToken(profileId);
   if (!cfg.connection || !token) {
-    throw new Error('No live Jira Cloud connection configured. Please connect in Connections.');
+    throw new Error('No live Jira connection configured. Please connect in Connections.');
   }
   const fingerprint = buildClientFingerprint(cfg.connection, token);
   if (cachedLiveClient && cachedLiveClient.fingerprint === fingerprint) {
@@ -219,11 +394,13 @@ function getLiveClient(): { client: JiraCloudClient; connection: JiraConnectionC
     };
   }
   const client = new JiraCloudClient({
+    authType: cfg.connection.authType ?? 'cloud-basic',
     siteUrl: cfg.connection.siteUrl,
     email: cfg.connection.email,
     apiToken: token,
     assetsWorkspaceId: cfg.connection.assetsWorkspaceId,
     cloudId: cfg.connection.cloudId,
+    fetchImpl: electronFetch,
   });
   cachedLiveClient = {
     fingerprint,
@@ -236,13 +413,161 @@ function getLiveClient(): { client: JiraCloudClient; connection: JiraConnectionC
   };
 }
 
+async function applyProxyConfig(proxy?: ProxyConfig): Promise<void> {
+  try {
+    if (proxy?.mode === 'direct') {
+      await session.defaultSession.setProxy({ mode: 'direct' });
+    } else if (proxy?.mode === 'custom' && proxy.url?.trim()) {
+      await session.defaultSession.setProxy({
+        mode: 'fixed_servers',
+        proxyRules: proxy.url.trim(),
+      });
+    } else {
+      await session.defaultSession.setProxy({ mode: 'system' });
+    }
+  } catch {
+    // Ignore proxy errors if network service not ready yet
+  }
+}
+
+function getSafeInitialWindowBounds(saved?: WindowBoundsState): WindowBoundsState {
+  const defaults: WindowBoundsState = { width: 1480, height: 920 };
+  if (!saved || typeof saved.width !== 'number' || typeof saved.height !== 'number') {
+    return defaults;
+  }
+  const width = Math.max(saved.width, 1100);
+  const height = Math.max(saved.height, 700);
+  const hasPos = typeof saved.x === 'number' && typeof saved.y === 'number';
+  if (hasPos && saved.x !== undefined && saved.y !== undefined) {
+    const centerX = saved.x + width / 2;
+    const centerY = saved.y + height / 2;
+    const onDisplay = screen.getAllDisplays().some((d) => {
+      const wa = d.workArea;
+      return (
+        centerX >= wa.x &&
+        centerX <= wa.x + wa.width &&
+        centerY >= wa.y &&
+        centerY <= wa.y + wa.height
+      );
+    });
+    if (onDisplay) {
+      return {
+        x: saved.x,
+        y: saved.y,
+        width,
+        height,
+        isMaximized: saved.isMaximized,
+      };
+    }
+  }
+  return {
+    width,
+    height,
+    isMaximized: saved.isMaximized,
+  };
+}
+
+let boundsSaveTimer: NodeJS.Timeout | null = null;
+
+function persistWindowBoundsNow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const cfg = readConfigFile();
+  const isMax = mainWindow.isMaximized();
+  const currentNormalBounds = !isMax && !mainWindow.isMinimized() ? mainWindow.getBounds() : null;
+  const nextBounds: WindowBoundsState = {
+    x: currentNormalBounds?.x ?? cfg.windowBounds?.x,
+    y: currentNormalBounds?.y ?? cfg.windowBounds?.y,
+    width: currentNormalBounds?.width ?? cfg.windowBounds?.width ?? 1480,
+    height: currentNormalBounds?.height ?? cfg.windowBounds?.height ?? 920,
+    isMaximized: isMax,
+  };
+  writeConfigFile({
+    ...cfg,
+    windowBounds: nextBounds,
+  });
+}
+
+function scheduleSaveWindowBounds(): void {
+  if (boundsSaveTimer) clearTimeout(boundsSaveTimer);
+  boundsSaveTimer = setTimeout(() => {
+    persistWindowBoundsNow();
+  }, 400);
+}
+
+function resolveAppIconPath(): string | undefined {
+  const candidates = [
+    path.join(__dirname, '../build/icon.png'),
+    path.join(app.getAppPath(), 'build/icon.png'),
+    path.join(process.resourcesPath || '', 'build/icon.png'),
+  ];
+  return candidates.find((p) => p && fs.existsSync(p));
+}
+
+function showAndFocusMainWindow(): void {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
+}
+
+function ensureSystemTray(): void {
+  if (tray) return;
+  const iconPath = resolveAppIconPath();
+  let img = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+  if (!img.isEmpty()) {
+    img = img.resize({ width: 16, height: 16 });
+  }
+  tray = new Tray(img);
+  tray.setToolTip('JIRA Desktop');
+
+  const contextMenu = Menu.buildFromTemplate([
+    {
+      label: 'Open JIRA Desktop',
+      click: () => showAndFocusMainWindow(),
+    },
+    {
+      label: 'Sync Live Workspace',
+      click: () => {
+        showAndFocusMainWindow();
+        mainWindow?.webContents.send('app:tray-action', 'sync-now');
+      },
+    },
+    {
+      label: 'Create New Issue',
+      click: () => {
+        showAndFocusMainWindow();
+        mainWindow?.webContents.send('app:tray-action', 'new-issue');
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit JIRA Desktop',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+
+  tray.setContextMenu(contextMenu);
+  tray.on('click', () => showAndFocusMainWindow());
+  tray.on('double-click', () => showAndFocusMainWindow());
+}
+
 function createWindow(): void {
+  const cfg = readConfigFile();
+  const initialBounds = getSafeInitialWindowBounds(cfg.windowBounds);
+  const iconPath = resolveAppIconPath();
+
   mainWindow = new BrowserWindow({
-    width: 1480,
-    height: 920,
+    x: initialBounds.x,
+    y: initialBounds.y,
+    width: initialBounds.width,
+    height: initialBounds.height,
     minWidth: 1100,
     minHeight: 700,
     frame: false,
+    icon: iconPath,
     backgroundColor: '#0B0D12',
     show: false,
     webPreferences: {
@@ -254,15 +579,33 @@ function createWindow(): void {
   });
 
   mainWindow.once('ready-to-show', () => {
+    if (initialBounds.isMaximized) {
+      mainWindow?.maximize();
+    }
     mainWindow?.show();
   });
 
+  mainWindow.on('resize', scheduleSaveWindowBounds);
+  mainWindow.on('move', scheduleSaveWindowBounds);
+
   mainWindow.on('maximize', () => {
+    scheduleSaveWindowBounds();
     mainWindow?.webContents.send('window:maximized-changed', true);
   });
 
   mainWindow.on('unmaximize', () => {
+    scheduleSaveWindowBounds();
     mainWindow?.webContents.send('window:maximized-changed', false);
+  });
+
+  mainWindow.on('close', (event) => {
+    persistWindowBoundsNow();
+    const latestCfg = readConfigFile();
+    if (latestCfg.preferences.minimizeToTray && !isQuitting) {
+      event.preventDefault();
+      ensureSystemTray();
+      mainWindow?.hide();
+    }
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -289,6 +632,39 @@ function createWindow(): void {
   } else {
     void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
+}
+
+function buildConfigSnapshot(): AppConfigSnapshot {
+  const cfg = readConfigFile();
+  const profiles: ConnectionProfile[] = (cfg.profiles ?? []).map((p) => ({
+    ...p,
+    hasStoredToken: Boolean(readEncryptedToken(p.id)),
+  }));
+  const activeProfile =
+    profiles.find((p) => p.id === cfg.activeProfileId) ?? profiles[0] ?? null;
+  const activeTokenPresent = activeProfile
+    ? Boolean(readEncryptedToken(activeProfile.id))
+    : Boolean(readEncryptedToken());
+
+  return {
+    preferences: cfg.preferences,
+    connection: activeProfile
+      ? connectionFromProfile(activeProfile, activeTokenPresent)
+      : cfg.connection
+        ? { ...cfg.connection, hasStoredToken: activeTokenPresent }
+        : null,
+    profiles,
+    activeProfileId: activeProfile?.id ?? cfg.activeProfileId,
+    workspaceMode: cfg.workspaceMode,
+    dpapiAvailable: safeStorage.isEncryptionAvailable(),
+    importedDashboards: readDashboardsCache(),
+    savedAssetSearches: cfg.savedAssetSearches ?? [],
+    savedFilters: cfg.savedFilters ?? [],
+    activeTimer: cfg.activeTimer ?? null,
+    savedTabs: cfg.savedTabs ?? [],
+    savedActiveTabId: cfg.savedActiveTabId,
+    savedActiveView: cfg.savedActiveView,
+  };
 }
 
 function registerIpcHandlers(): void {
@@ -349,30 +725,25 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('config:get', (): AppConfigSnapshot => {
-    const cfg = readConfigFile();
-    const hasToken = Boolean(readEncryptedToken());
-    return {
-      preferences: cfg.preferences,
-      connection: cfg.connection ? { ...cfg.connection, hasStoredToken: hasToken } : null,
-      workspaceMode: cfg.workspaceMode,
-      dpapiAvailable: safeStorage.isEncryptionAvailable(),
-      importedDashboards: readDashboardsCache(),
-      savedAssetSearches: cfg.savedAssetSearches ?? [],
-      savedFilters: cfg.savedFilters ?? [],
-      activeTimer: cfg.activeTimer ?? null,
-    };
+    return buildConfigSnapshot();
   });
 
-  ipcMain.handle('config:savePreferences', (_event, prefs: AppPreferences) => {
+  ipcMain.handle('config:savePreferences', async (_event, prefs: AppPreferences) => {
     const cfg = readConfigFile();
+    const nextPrefs: AppPreferences = {
+      ...DEFAULT_PREFERENCES,
+      ...prefs,
+      proxy: prefs?.proxy ?? cfg.preferences.proxy ?? DEFAULT_PREFERENCES.proxy,
+      liveWatch: normalizeLiveWatch(prefs?.liveWatch),
+    };
     writeConfigFile({
       ...cfg,
-      preferences: {
-        ...DEFAULT_PREFERENCES,
-        ...prefs,
-        liveWatch: normalizeLiveWatch(prefs?.liveWatch),
-      },
+      preferences: nextPrefs,
     });
+    await applyProxyConfig(nextPrefs.proxy);
+    if (nextPrefs.minimizeToTray) {
+      ensureSystemTray();
+    }
   });
 
   ipcMain.handle('config:saveWorkspaceMode', (_event, mode: WorkspaceMode) => {
@@ -412,10 +783,155 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(
+    'config:saveSessionTabs',
+    (
+      _event,
+      sessionData: {
+        tabs: WorkspaceTab[];
+        activeTabId: string;
+        activeView: NavView;
+      }
+    ) => {
+      const cfg = readConfigFile();
+      writeConfigFile({
+        ...cfg,
+        savedTabs: Array.isArray(sessionData?.tabs) ? sessionData.tabs.slice(0, 20) : [],
+        savedActiveTabId: sessionData?.activeTabId || 'workspace',
+        savedActiveView: sessionData?.activeView || 'my-work',
+      });
+    }
+  );
+
+  ipcMain.handle(
+    'config:saveProfile',
+    (
+      _event,
+      input: {
+        id?: string;
+        name: string;
+        authType: JiraAuthType;
+        siteUrl: string;
+        email: string;
+        apiToken?: string;
+        assetsWorkspaceId?: string;
+        cloudId?: string;
+        connectedUser?: UserRef;
+        allowPlaintextFallback?: boolean;
+        makeActive?: boolean;
+      }
+    ): AppConfigSnapshot => {
+      const cfg = readConfigFile();
+      const existingProfiles = [...(cfg.profiles ?? [])];
+      const profileId =
+        input.id?.trim() ||
+        `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const authType: JiraAuthType =
+        input.authType === 'datacenter-pat' ? 'datacenter-pat' : 'cloud-basic';
+      const normalizedUrl = normalizeSiteUrl(input.siteUrl, authType === 'datacenter-pat');
+
+      if (input.apiToken && input.apiToken.trim().length > 0) {
+        saveEncryptedToken(
+          input.apiToken.trim(),
+          Boolean(input.allowPlaintextFallback),
+          profileId
+        );
+      }
+
+      const prev = existingProfiles.find((p) => p.id === profileId);
+      const hasToken = Boolean(input.apiToken?.trim() || readEncryptedToken(profileId));
+      const profile: ConnectionProfile = {
+        id: profileId,
+        name: input.name.trim() || normalizedUrl,
+        authType,
+        siteUrl: normalizedUrl,
+        email: input.email.trim(),
+        assetsWorkspaceId: input.assetsWorkspaceId?.trim() || undefined,
+        cloudId: input.cloudId?.trim() || undefined,
+        connectedUser: input.connectedUser ?? prev?.connectedUser,
+        lastSyncedAt: prev?.lastSyncedAt,
+        hasStoredToken: hasToken,
+      };
+
+      const idx = existingProfiles.findIndex((p) => p.id === profileId);
+      if (idx >= 0) {
+        existingProfiles[idx] = profile;
+      } else {
+        existingProfiles.push(profile);
+      }
+
+      const shouldActivate =
+        input.makeActive !== false ||
+        !cfg.activeProfileId ||
+        cfg.activeProfileId === profileId;
+
+      const nextActiveId = shouldActivate ? profile.id : cfg.activeProfileId;
+      const activeProfile =
+        existingProfiles.find((p) => p.id === nextActiveId) ?? profile;
+      const nextConnection = connectionFromProfile(
+        activeProfile,
+        Boolean(readEncryptedToken(activeProfile.id))
+      );
+
+      writeConfigFile({
+        ...cfg,
+        profiles: existingProfiles,
+        activeProfileId: activeProfile.id,
+        connection: nextConnection,
+      });
+      invalidateLiveClient();
+      return buildConfigSnapshot();
+    }
+  );
+
+  ipcMain.handle('config:setActiveProfile', (_event, profileId: string): AppConfigSnapshot => {
+    const cfg = readConfigFile();
+    const target = (cfg.profiles ?? []).find((p) => p.id === profileId);
+    if (!target) {
+      return buildConfigSnapshot();
+    }
+    const nextConnection = connectionFromProfile(
+      target,
+      Boolean(readEncryptedToken(target.id))
+    );
+    writeConfigFile({
+      ...cfg,
+      activeProfileId: target.id,
+      connection: nextConnection,
+    });
+    invalidateLiveClient();
+    return buildConfigSnapshot();
+  });
+
+  ipcMain.handle('config:deleteProfile', (_event, profileId: string): AppConfigSnapshot => {
+    const cfg = readConfigFile();
+    const nextProfiles = (cfg.profiles ?? []).filter((p) => p.id !== profileId);
+    deleteEncryptedToken(profileId);
+
+    const nextActive =
+      nextProfiles.find((p) => p.id === cfg.activeProfileId) ?? nextProfiles[0] ?? null;
+    const nextConnection = nextActive
+      ? connectionFromProfile(nextActive, Boolean(readEncryptedToken(nextActive.id)))
+      : null;
+
+    writeConfigFile({
+      ...cfg,
+      profiles: nextProfiles,
+      activeProfileId: nextActive?.id,
+      connection: nextConnection,
+      workspaceMode: nextConnection ? cfg.workspaceMode : 'demo',
+    });
+    invalidateLiveClient();
+    return buildConfigSnapshot();
+  });
+
+  ipcMain.handle(
     'config:saveConnection',
     (
       _event,
       input: {
+        profileId?: string;
+        profileName?: string;
+        authType?: JiraAuthType;
         siteUrl: string;
         email: string;
         apiToken?: string;
@@ -426,20 +942,49 @@ function registerIpcHandlers(): void {
       }
     ): JiraConnectionConfig => {
       const cfg = readConfigFile();
+      const authType: JiraAuthType =
+        input.authType === 'datacenter-pat' ? 'datacenter-pat' : 'cloud-basic';
+      const profileId = input.profileId?.trim() || cfg.activeProfileId || 'default';
       if (input.apiToken && input.apiToken.trim().length > 0) {
-        saveEncryptedToken(input.apiToken.trim(), Boolean(input.allowPlaintextFallback));
+        saveEncryptedToken(
+          input.apiToken.trim(),
+          Boolean(input.allowPlaintextFallback),
+          profileId
+        );
       }
-      const nextConnection: JiraConnectionConfig = {
-        siteUrl: normalizeSiteUrl(input.siteUrl),
+      const normalizedUrl = normalizeSiteUrl(input.siteUrl, authType === 'datacenter-pat');
+      const prevProfile = (cfg.profiles ?? []).find((p) => p.id === profileId);
+      let fallbackHost = 'Primary Jira';
+      try {
+        fallbackHost = new URL(normalizedUrl).hostname || 'Primary Jira';
+      } catch {
+        // ignore
+      }
+      const nextProfile: ConnectionProfile = {
+        id: profileId,
+        name: input.profileName?.trim() || prevProfile?.name || fallbackHost,
+        authType,
+        siteUrl: normalizedUrl,
         email: input.email.trim(),
         assetsWorkspaceId: input.assetsWorkspaceId?.trim() || undefined,
         cloudId: input.cloudId?.trim() || undefined,
         connectedUser: input.connectedUser ?? cfg.connection?.connectedUser,
-        lastSyncedAt: cfg.connection?.lastSyncedAt,
-        hasStoredToken: Boolean(input.apiToken?.trim() || readEncryptedToken()),
+        lastSyncedAt: prevProfile?.lastSyncedAt ?? cfg.connection?.lastSyncedAt,
+        hasStoredToken: Boolean(input.apiToken?.trim() || readEncryptedToken(profileId)),
       };
+      const existingProfiles = [...(cfg.profiles ?? [])];
+      const idx = existingProfiles.findIndex((p) => p.id === profileId);
+      if (idx >= 0) existingProfiles[idx] = nextProfile;
+      else existingProfiles.push(nextProfile);
+
+      const nextConnection = connectionFromProfile(
+        nextProfile,
+        Boolean(nextProfile.hasStoredToken)
+      );
       writeConfigFile({
         ...cfg,
+        profiles: existingProfiles,
+        activeProfileId: profileId,
         connection: nextConnection,
       });
       invalidateLiveClient();
@@ -449,12 +994,25 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('config:clearConnection', () => {
     const cfg = readConfigFile();
+    const activeId = cfg.activeProfileId;
+    const remainingProfiles = activeId
+      ? (cfg.profiles ?? []).filter((p) => p.id !== activeId)
+      : [];
+    if (activeId) {
+      deleteEncryptedToken(activeId);
+    } else {
+      deleteEncryptedToken();
+    }
+    const nextActive = remainingProfiles[0] ?? null;
     writeConfigFile({
       ...cfg,
-      connection: null,
+      profiles: remainingProfiles,
+      activeProfileId: nextActive?.id,
+      connection: nextActive
+        ? connectionFromProfile(nextActive, Boolean(readEncryptedToken(nextActive.id)))
+        : null,
       workspaceMode: 'demo',
     });
-    deleteEncryptedToken();
     invalidateLiveClient();
   });
 
@@ -462,17 +1020,35 @@ function registerIpcHandlers(): void {
     'jira:testConnection',
     async (
       _event,
-      input: { siteUrl: string; email: string; apiToken?: string; assetsWorkspaceId?: string }
+      input: {
+        siteUrl: string;
+        email: string;
+        apiToken?: string;
+        assetsWorkspaceId?: string;
+        authType?: JiraAuthType;
+        profileId?: string;
+      }
     ) => {
-      const token = input.apiToken?.trim() || readEncryptedToken();
+      const cfg = readConfigFile();
+      const token =
+        input.apiToken?.trim() ||
+        readEncryptedToken(input.profileId ?? cfg.activeProfileId);
       if (!token) {
-        return { ok: false, error: 'Please enter a Jira Cloud API token.' };
+        return {
+          ok: false,
+          error:
+            input.authType === 'datacenter-pat'
+              ? 'Please enter a Personal Access Token.'
+              : 'Please enter a Jira Cloud API token.',
+        };
       }
       const client = new JiraCloudClient({
+        authType: input.authType ?? 'cloud-basic',
         siteUrl: input.siteUrl,
         email: input.email,
         apiToken: token,
         assetsWorkspaceId: input.assetsWorkspaceId,
+        fetchImpl: electronFetch,
       });
       return client.testConnection();
     }
@@ -485,19 +1061,32 @@ function registerIpcHandlers(): void {
       if (result.ok) {
         const discovered = client.getDiscoveredMetadata();
         const cfg = readConfigFile();
+        const syncedAt = new Date().toISOString();
         const nextConnection: JiraConnectionConfig = {
           ...connection,
           cloudId: discovered.cloudId ?? connection.cloudId,
           assetsWorkspaceId: discovered.assetsWorkspaceId ?? connection.assetsWorkspaceId,
           connectedUser: result.user ?? connection.connectedUser,
-          lastSyncedAt: new Date().toISOString(),
+          lastSyncedAt: syncedAt,
         };
+        const nextProfiles = (cfg.profiles ?? []).map((p) =>
+          p.id === (nextConnection.profileId ?? cfg.activeProfileId)
+            ? {
+                ...p,
+                cloudId: nextConnection.cloudId,
+                assetsWorkspaceId: nextConnection.assetsWorkspaceId,
+                connectedUser: nextConnection.connectedUser,
+                lastSyncedAt: syncedAt,
+              }
+            : p
+        );
         writeConfigFile({
           ...cfg,
+          profiles: nextProfiles,
           connection: nextConnection,
         });
         if (cachedLiveClient && cachedLiveClient.client === client) {
-          const token = readEncryptedToken();
+          const token = readEncryptedToken(nextConnection.profileId ?? cfg.activeProfileId);
           if (token) {
             cachedLiveClient = {
               fingerprint: buildClientFingerprint(nextConnection, token),
@@ -1388,24 +1977,37 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    showAndFocusMainWindow();
   });
 
-  app.whenReady().then(() => {
+  app.on('before-quit', () => {
+    isQuitting = true;
+    persistWindowBoundsNow();
+  });
+
+  app.whenReady().then(async () => {
+    const initialCfg = readConfigFile();
+    await applyProxyConfig(initialCfg.preferences.proxy);
     registerIpcHandlers();
     createWindow();
+    if (initialCfg.preferences.minimizeToTray) {
+      ensureSystemTray();
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
         createWindow();
+      } else {
+        showAndFocusMainWindow();
       }
     });
   });
 
   app.on('window-all-closed', () => {
+    const cfg = readConfigFile();
+    if (cfg.preferences.minimizeToTray && !isQuitting) {
+      return;
+    }
     if (process.platform !== 'darwin') {
       app.quit();
     }

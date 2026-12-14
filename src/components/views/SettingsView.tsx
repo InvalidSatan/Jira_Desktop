@@ -6,6 +6,7 @@ import {
   Keyboard,
   Lock,
   MessageSquare,
+  Monitor,
   Moon,
   Plus,
   RotateCcw,
@@ -248,6 +249,59 @@ export const SettingsView: React.FC = () => {
                 </button>
               );
             })}
+          </div>
+        </div>
+
+        {/* Desktop Shell & Startup */}
+        <div className="rounded-2xl border border-subtle bg-surface p-5 space-y-4">
+          <div className="flex items-start gap-2.5">
+            <Monitor className="h-4 w-4 text-accent mt-0.5 shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-txt-primary">
+                Desktop Shell & Startup
+              </h2>
+              <p className="text-[11px] text-txt-muted">
+                Control system tray behavior and session state continuity (window bounds &
+                maximized state are saved automatically)
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 border-t border-subtle pt-3">
+            <label className="flex items-center justify-between rounded-xl border border-subtle bg-canvas/50 px-3.5 py-2.5 text-xs cursor-pointer hover:border-strong">
+              <div>
+                <div className="font-medium text-txt-primary">
+                  Minimize to system tray when closing window
+                </div>
+                <div className="text-[11px] text-txt-muted">
+                  Keep Live Watch running in the background; quit cleanly from the tray icon menu
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(preferences.minimizeToTray)}
+                onChange={(e) => updatePreferences({ minimizeToTray: e.target.checked })}
+                className="h-4 w-4 rounded border-subtle accent-[var(--accent)] shrink-0 ml-3"
+              />
+            </label>
+
+            <label className="flex items-center justify-between rounded-xl border border-subtle bg-canvas/50 px-3.5 py-2.5 text-xs cursor-pointer hover:border-strong">
+              <div>
+                <div className="font-medium text-txt-primary">
+                  Restore open tabs & last view on launch
+                </div>
+                <div className="text-[11px] text-txt-muted">
+                  Re-open previously pinned issues, assets, and workspace view when launching JIRA
+                  Desktop
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={preferences.restoreTabsOnLaunch !== false}
+                onChange={(e) => updatePreferences({ restoreTabsOnLaunch: e.target.checked })}
+                className="h-4 w-4 rounded border-subtle accent-[var(--accent)] shrink-0 ml-3"
+              />
+            </label>
           </div>
         </div>
 

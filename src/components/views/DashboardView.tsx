@@ -17,6 +17,7 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Database,
   Download,
   ExternalLink,
@@ -28,9 +29,24 @@ import {
 } from 'lucide-react';
 import { dataService } from '../../services/dataService';
 import { useAppStore } from '../../store/useAppStore';
-import { formatRelativeTime } from '../../utils/formatters';
+import {
+  buildSlaAnalytics,
+  buildSprintBurndownSeries,
+  buildThroughputSeries,
+  buildWorkloadSeries,
+} from '../../utils/dashboardAnalytics';
+import { formatRelativeTime, formatSlaRemaining } from '../../utils/formatters';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 import { DashboardGadgetCard } from './dashboards/DashboardGadgetCard';
 import { ImportDashboardModal } from './dashboards/ImportDashboardModal';
+
+const CHART_TOOLTIP_STYLE: React.CSSProperties = {
+  backgroundColor: 'var(--bg-surface)',
+  borderColor: 'var(--border-strong)',
+  color: 'var(--text-primary)',
+  borderRadius: 10,
+  fontSize: 12,
+};
 
 export const DashboardView: React.FC = () => {
   const {
@@ -49,51 +65,54 @@ export const DashboardView: React.FC = () => {
 
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [selectedSprintId, setSelectedSprintId] = useState<string>('');
+  const [pendingDeleteDashboard, setPendingDeleteDashboard] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
 
   const selectedImported = importedDashboards.find((d) => d.id === activeDashboardId) ?? null;
 
-  const openIssues = issues.filter((i) => i.status.category !== 'done');
-  const criticalIncidents = openIssues.filter(
-    (i) => i.priority === 'Highest' || i.issueType === 'Incident'
+  const openIssues = useMemo(
+    () => issues.filter((i) => i.status.category !== 'done'),
+    [issues]
+  );
+  const criticalIncidents = useMemo(
+    () =>
+      openIssues.filter(
+        (i) => i.priority === 'Highest' || i.issueType === 'Incident'
+      ),
+    [openIssues]
   );
 
-  const activeSprint = sprints.find((s) => s.state === 'active');
-  const sprintIssues = activeSprint
-    ? issues.filter((i) => i.sprintId === activeSprint.id)
-    : [];
-  const totalSprintPts = sprintIssues.reduce((sum, i) => sum + (i.storyPoints ?? 0), 0);
-  const doneSprintPts = sprintIssues
-    .filter((i) => i.status.category === 'done')
-    .reduce((sum, i) => sum + (i.storyPoints ?? 0), 0);
-  const sprintPct = totalSprintPts > 0 ? Math.round((doneSprintPts / totalSprintPts) * 100) : 0;
+  const defaultSprint = useMemo(
+    () =>
+      sprints.find((s) => s.state === 'active') ??
+      sprints.find((s) => s.state === 'closed') ??
+      sprints[0],
+    [sprints]
+  );
+
+  const selectedSprint = useMemo(
+    () => sprints.find((s) => s.id === selectedSprintId) ?? defaultSprint,
+    [sprints, selectedSprintId, defaultSprint]
+  );
+
+  const burndownResult = useMemo(
+    () => buildSprintBurndownSeries(selectedSprint, issues),
+    [selectedSprint, issues]
+  );
+
+  const throughputData = useMemo(
+    () => buildThroughputSeries(issues, 14),
+    [issues]
+  );
+
+  const slaAnalytics = useMemo(() => buildSlaAnalytics(issues), [issues]);
 
   const operationalAssets = assetObjects.filter((a) => a.status === 'Operational').length;
   const assetHealthPct =
     assetObjects.length > 0 ? Math.round((operationalAssets / assetObjects.length) * 100) : 100;
-
-  const slaIssues = issues.filter((i) => i.slas && i.slas.length > 0);
-  const breachedSlaCount = slaIssues.filter((i) =>
-    i.slas?.some((s) => s.ongoingCycle?.breached)
-  ).length;
-  const slaCompliancePct =
-    slaIssues.length > 0
-      ? Math.round(((slaIssues.length - breachedSlaCount) / slaIssues.length) * 100)
-      : 100;
-
-  // Burndown series anchored cleanly to active sprint story points
-  const burndownData = useMemo(() => {
-    const startPts = Math.max(totalSprintPts, 31);
-    const currentRem = Math.max(startPts - doneSprintPts, 0);
-    return [
-      { day: 'Day 1', ideal: startPts, actual: startPts },
-      { day: 'Day 3', ideal: Math.round(startPts * 0.8), actual: Math.round(startPts * 0.9) },
-      { day: 'Day 5', ideal: Math.round(startPts * 0.6), actual: Math.round(startPts * 0.72) },
-      { day: 'Day 7', ideal: Math.round(startPts * 0.42), actual: Math.round((startPts + currentRem) / 2) },
-      { day: 'Day 9', ideal: Math.round(startPts * 0.25), actual: currentRem },
-      { day: 'Day 12', ideal: Math.round(startPts * 0.1), actual: null },
-      { day: 'Day 14', ideal: 0, actual: null },
-    ];
-  }, [totalSprintPts, doneSprintPts]);
 
   const statusDistData = useMemo(() => {
     const todo = issues.filter((i) => i.status.category === 'todo').length;
@@ -107,17 +126,12 @@ export const DashboardView: React.FC = () => {
   }, [issues]);
 
   const workloadData = useMemo(
-    () =>
-      users.map((u) => {
-        const assigned = issues.filter((i) => i.assignee?.accountId === u.accountId);
-        return {
-          name: u.displayName.split(' ')[0],
-          open: assigned.filter((i) => i.status.category !== 'done').length,
-          done: assigned.filter((i) => i.status.category === 'done').length,
-        };
-      }),
-    [users, issues]
+    () => buildWorkloadSeries(issues, users),
+    [issues, users]
   );
+
+  const totalThroughputCreated = throughputData.reduce((sum, pt) => sum + pt.created, 0);
+  const totalThroughputResolved = throughputData.reduce((sum, pt) => sum + pt.resolved, 0);
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -177,7 +191,7 @@ export const DashboardView: React.FC = () => {
                 {selectedImported.name}
               </h1>
               <p className="mt-0.5 text-xs text-txt-secondary">
-                {selectedImported.description || 'Imported Jira Cloud Dashboard'} ·{' '}
+                {selectedImported.description || 'Imported Jira Dashboard'} ·{' '}
                 {selectedImported.ownerName ? `Owner: ${selectedImported.ownerName} · ` : ''}
                 Synced {formatRelativeTime(selectedImported.importedAt)}
               </p>
@@ -213,8 +227,13 @@ export const DashboardView: React.FC = () => {
               )}
               <button
                 type="button"
-                onClick={() => removeImportedDashboard(selectedImported.id)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                onClick={() =>
+                  setPendingDeleteDashboard({
+                    id: selectedImported.id,
+                    name: selectedImported.name,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Remove
@@ -267,231 +286,431 @@ export const DashboardView: React.FC = () => {
             </div>
           </div>
 
-      {/* 5 KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3.5">
-        <div className="rounded-xl border border-subtle bg-surface p-4">
-          <div className="flex items-center justify-between text-[11px] text-txt-muted">
-            <span>Open Backlog</span>
-            <Layers className="h-3.5 w-3.5 text-accent" />
-          </div>
-          <div className="mt-2 text-2xl font-semibold tabular-nums">{openIssues.length}</div>
-          <div className="mt-1 text-[11px] text-txt-muted">{issues.length} total tracked</div>
-        </div>
-
-        <div className="rounded-xl border border-subtle bg-surface p-4">
-          <div className="flex items-center justify-between text-[11px] text-txt-muted">
-            <span>Sprint Progress</span>
-            <Activity className="h-3.5 w-3.5 text-sky-400" />
-          </div>
-          <div className="mt-2 text-2xl font-semibold tabular-nums text-sky-400">
-            {sprintPct}%
-          </div>
-          <div className="mt-1 text-[11px] text-txt-muted">
-            {doneSprintPts}/{totalSprintPts} story pts
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-subtle bg-surface p-4">
-          <div className="flex items-center justify-between text-[11px] text-txt-muted">
-            <span>SLA Compliance</span>
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-          </div>
-          <div className="mt-2 text-2xl font-semibold tabular-nums text-emerald-400">
-            {slaCompliancePct}%
-          </div>
-          <div className="mt-1 text-[11px] text-txt-muted">{breachedSlaCount} breached active</div>
-        </div>
-
-        <div className="rounded-xl border border-subtle bg-surface p-4">
-          <div className="flex items-center justify-between text-[11px] text-txt-muted">
-            <span>Asset Health</span>
-            <Database className="h-3.5 w-3.5 text-amber-400" />
-          </div>
-          <div className="mt-2 text-2xl font-semibold tabular-nums text-txt-primary">
-            {assetHealthPct}%
-          </div>
-          <div className="mt-1 text-[11px] text-txt-muted">
-            {operationalAssets}/{assetObjects.length} operational
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-subtle bg-surface p-4">
-          <div className="flex items-center justify-between text-[11px] text-txt-muted">
-            <span>Critical & Sev-1</span>
-            <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
-          </div>
-          <div className="mt-2 text-2xl font-semibold tabular-nums text-rose-400">
-            {criticalIncidents.length}
-          </div>
-          <div className="mt-1 text-[11px] text-txt-muted">Active urgent items</div>
-        </div>
-      </div>
-
-      {/* Charts Row 1 */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <div className="lg:col-span-2 rounded-2xl border border-subtle bg-surface p-5">
-          <div className="mb-4 flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-semibold text-txt-primary">
-                Sprint Burndown — {activeSprint?.name ?? 'Current Sprint'}
-              </h3>
-              <p className="text-[11px] text-txt-muted">
-                Ideal guideline vs remaining story points
-              </p>
-            </div>
-            <span className="rounded-full bg-accent-subtle px-2.5 py-0.5 text-[11px] font-medium text-accent">
-              {totalSprintPts - doneSprintPts} pts remaining
-            </span>
-          </div>
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={burndownData}>
-                <defs>
-                  <linearGradient id="actualGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#3B82F6" stopOpacity={0.35} />
-                    <stop offset="95%" stopColor="#3B82F6" stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.12)" />
-                <XAxis dataKey="day" stroke="#64748B" fontSize={11} />
-                <YAxis stroke="#64748B" fontSize={11} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#151923',
-                    borderColor: 'rgba(255,255,255,0.12)',
-                    borderRadius: 10,
-                    fontSize: 12,
-                  }}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="ideal"
-                  name="Ideal Remaining"
-                  stroke="#64748B"
-                  strokeDasharray="4 4"
-                  fill="transparent"
-                />
-                <Area
-                  type="monotone"
-                  dataKey="actual"
-                  name="Actual Remaining"
-                  stroke="#3B82F6"
-                  strokeWidth={2.5}
-                  fill="url(#actualGrad)"
-                  connectNulls={false}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-subtle bg-surface p-5 flex flex-col">
-          <h3 className="text-sm font-semibold text-txt-primary">Issue Lifecycle Distribution</h3>
-          <p className="text-[11px] text-txt-muted mb-2">Breakdown across all tracked projects</p>
-          <div className="h-52 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie
-                  data={statusDistData}
-                  cx="50%"
-                  cy="50%"
-                  innerRadius={52}
-                  outerRadius={78}
-                  paddingAngle={4}
-                  dataKey="value"
-                >
-                  {statusDistData.map((entry) => (
-                    <Cell key={entry.name} fill={entry.color} />
-                  ))}
-                </Pie>
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#151923',
-                    borderColor: 'rgba(255,255,255,0.12)',
-                    borderRadius: 10,
-                    fontSize: 12,
-                  }}
-                />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-          <div className="space-y-1.5 pt-2 border-t border-subtle">
-            {statusDistData.map((d) => (
-              <div key={d.name} className="flex items-center justify-between text-xs">
-                <span className="flex items-center gap-2 text-txt-secondary">
-                  <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: d.color }} />
-                  {d.name}
-                </span>
-                <span className="font-mono font-semibold text-txt-primary">{d.value}</span>
+          {/* 5 KPI Cards */}
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3.5">
+            <div className="rounded-xl border border-subtle bg-surface p-4">
+              <div className="flex items-center justify-between text-[11px] text-txt-muted">
+                <span>Open Backlog</span>
+                <Layers className="h-3.5 w-3.5 text-accent" />
               </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Charts Row 2 */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <div className="rounded-2xl border border-subtle bg-surface p-5">
-          <h3 className="text-sm font-semibold text-txt-primary">Team Workload Balance</h3>
-          <p className="text-[11px] text-txt-muted mb-4">Open vs completed issues per engineer</p>
-          <div className="h-60 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={workloadData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.12)" />
-                <XAxis dataKey="name" stroke="#64748B" fontSize={11} />
-                <YAxis stroke="#64748B" fontSize={11} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#151923',
-                    borderColor: 'rgba(255,255,255,0.12)',
-                    borderRadius: 10,
-                    fontSize: 12,
-                  }}
-                />
-                <Bar dataKey="open" name="Open" fill="#3B82F6" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="done" name="Completed" fill="#10B981" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-subtle bg-surface p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-semibold text-txt-primary">Critical Escalations</h3>
-              <p className="text-[11px] text-txt-muted">Highest priority & active incidents</p>
+              <div className="mt-2 text-2xl font-semibold tabular-nums text-txt-primary">
+                {openIssues.length}
+              </div>
+              <div className="mt-1 text-[11px] text-txt-muted">{issues.length} total tracked</div>
             </div>
-            <CheckCircle2 className="h-4 w-4 text-accent" />
+
+            <div className="rounded-xl border border-subtle bg-surface p-4">
+              <div className="flex items-center justify-between text-[11px] text-txt-muted">
+                <span>Sprint Progress</span>
+                <Activity className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              </div>
+              <div className="mt-2 text-2xl font-semibold tabular-nums text-sky-600 dark:text-sky-400">
+                {burndownResult.sprintPct}%
+              </div>
+              <div className="mt-1 text-[11px] text-txt-muted">
+                {burndownResult.completedPoints}/{burndownResult.totalPoints}{' '}
+                {burndownResult.unit === 'pts' ? 'story pts' : 'issues'}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-subtle bg-surface p-4">
+              <div className="flex items-center justify-between text-[11px] text-txt-muted">
+                <span>SLA Compliance</span>
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              </div>
+              <div className="mt-2 text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {slaAnalytics.compliancePct}%
+              </div>
+              <div className="mt-1 text-[11px] text-txt-muted">
+                {slaAnalytics.breachedIssueCount} breached ({slaAnalytics.trackedIssueCount} tracked)
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-subtle bg-surface p-4">
+              <div className="flex items-center justify-between text-[11px] text-txt-muted">
+                <span>Asset Health</span>
+                <Database className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+              </div>
+              <div className="mt-2 text-2xl font-semibold tabular-nums text-txt-primary">
+                {assetHealthPct}%
+              </div>
+              <div className="mt-1 text-[11px] text-txt-muted">
+                {operationalAssets}/{assetObjects.length} operational
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-subtle bg-surface p-4">
+              <div className="flex items-center justify-between text-[11px] text-txt-muted">
+                <span>Critical & Sev-1</span>
+                <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+              </div>
+              <div className="mt-2 text-2xl font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                {criticalIncidents.length}
+              </div>
+              <div className="mt-1 text-[11px] text-txt-muted">Active urgent items</div>
+            </div>
           </div>
-          <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-            {criticalIncidents.map((iss) => (
-              <button
-                key={iss.key}
-                type="button"
-                onClick={() => openIssue(iss.key)}
-                className="flex w-full items-center justify-between rounded-xl border border-subtle bg-canvas/60 px-3 py-2.5 text-left hover:border-accent/40 hover:bg-hover transition-colors"
-              >
-                <div className="min-w-0 pr-3">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs font-semibold text-rose-400">{iss.key}</span>
-                    <span className="text-[11px] text-txt-muted">{iss.issueType}</span>
-                  </div>
-                  <div className="truncate text-xs font-medium text-txt-primary mt-0.5">
-                    {iss.summary}
-                  </div>
+
+          {/* Charts Row 1: Sprint Burndown + Issue Lifecycle */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            <div className="lg:col-span-2 rounded-2xl border border-subtle bg-surface p-5">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-txt-primary">
+                    Sprint Burndown — {selectedSprint?.name ?? 'No Sprint Selected'}
+                  </h3>
+                  <p className="text-[11px] text-txt-muted">
+                    {burndownResult.hasRealSchedule
+                      ? 'Computed from sprint schedule dates & resolved timestamps'
+                      : 'Computed from sprint issue completion history'}
+                  </p>
                 </div>
-                <span className="rounded bg-elevated px-2 py-0.5 text-[11px] text-txt-secondary shrink-0">
-                  {iss.status.name}
-                </span>
-              </button>
-            ))}
+
+                <div className="flex items-center gap-2">
+                  {sprints.length > 0 && (
+                    <select
+                      aria-label="Select sprint for burndown"
+                      value={selectedSprint?.id ?? ''}
+                      onChange={(e) => setSelectedSprintId(e.target.value)}
+                      className="rounded-lg border border-subtle bg-canvas px-2.5 py-1 text-xs text-txt-primary outline-none focus:border-accent"
+                    >
+                      {sprints.map((sp) => (
+                        <option key={sp.id} value={sp.id}>
+                          {sp.name} ({sp.state})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <span className="rounded-full bg-accent-subtle px-2.5 py-0.5 text-[11px] font-medium text-accent">
+                    {burndownResult.remainingPoints}{' '}
+                    {burndownResult.unit === 'pts' ? 'pts' : 'issues'} remaining
+                  </span>
+                </div>
+              </div>
+
+              {burndownResult.points.length === 0 ? (
+                <div className="flex h-64 items-center justify-center rounded-xl border border-dashed border-subtle bg-canvas/40 text-xs text-txt-muted">
+                  No issues assigned to {selectedSprint?.name ?? 'an active sprint'} yet.
+                </div>
+              ) : (
+                <div className="h-64 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={burndownResult.points}>
+                      <defs>
+                        <linearGradient id="actualGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#3B82F6" stopOpacity={0.35} />
+                          <stop offset="95%" stopColor="#3B82F6" stopOpacity={0} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--border-subtle)" />
+                      <XAxis dataKey="day" stroke="var(--text-muted)" fontSize={11} />
+                      <YAxis stroke="var(--text-muted)" fontSize={11} />
+                      <Tooltip
+                        contentStyle={CHART_TOOLTIP_STYLE}
+                        itemStyle={{ color: 'var(--text-primary)' }}
+                        labelStyle={{ color: 'var(--text-secondary)' }}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="ideal"
+                        name="Ideal Remaining"
+                        stroke="#64748B"
+                        strokeDasharray="4 4"
+                        fill="transparent"
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="actual"
+                        name="Actual Remaining"
+                        stroke="#3B82F6"
+                        strokeWidth={2.5}
+                        fill="url(#actualGrad)"
+                        connectNulls={false}
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-2xl border border-subtle bg-surface p-5 flex flex-col">
+              <h3 className="text-sm font-semibold text-txt-primary">Issue Lifecycle Distribution</h3>
+              <p className="text-[11px] text-txt-muted mb-2">Breakdown across all tracked projects</p>
+              <div className="h-52 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={statusDistData}
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={52}
+                      outerRadius={78}
+                      paddingAngle={4}
+                      dataKey="value"
+                    >
+                      {statusDistData.map((entry) => (
+                        <Cell key={entry.name} fill={entry.color} />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      contentStyle={CHART_TOOLTIP_STYLE}
+                      itemStyle={{ color: 'var(--text-primary)' }}
+                      labelStyle={{ color: 'var(--text-secondary)' }}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="space-y-1.5 pt-2 border-t border-subtle">
+                {statusDistData.map((d) => (
+                  <div key={d.name} className="flex items-center justify-between text-xs">
+                    <span className="flex items-center gap-2 text-txt-secondary">
+                      <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: d.color }} />
+                      {d.name}
+                    </span>
+                    <span className="font-mono font-semibold text-txt-primary">{d.value}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Charts Row 2: 14-Day Created vs Resolved Throughput + JSM SLA Analytics */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="rounded-2xl border border-subtle bg-surface p-5">
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-txt-primary">
+                    14-Day Delivery Throughput
+                  </h3>
+                  <p className="text-[11px] text-txt-muted">
+                    Daily issues created vs resolved across synced projects
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 text-[11px] font-medium">
+                  <span className="rounded-md bg-rose-500/10 px-2 py-0.5 text-rose-700 dark:text-rose-300">
+                    +{totalThroughputCreated} created
+                  </span>
+                  <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
+                    {totalThroughputResolved} resolved
+                  </span>
+                </div>
+              </div>
+              <div className="h-60 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={throughputData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border-subtle)" />
+                    <XAxis dataKey="day" stroke="var(--text-muted)" fontSize={11} />
+                    <YAxis stroke="var(--text-muted)" fontSize={11} allowDecimals={false} />
+                    <Tooltip
+                      contentStyle={CHART_TOOLTIP_STYLE}
+                      itemStyle={{ color: 'var(--text-primary)' }}
+                      labelStyle={{ color: 'var(--text-secondary)' }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="created"
+                      name="Created"
+                      stroke="#F43F5E"
+                      fill="rgba(244,63,94,0.16)"
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="resolved"
+                      name="Resolved"
+                      stroke="#10B981"
+                      fill="rgba(16,185,129,0.22)"
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-subtle bg-surface p-5 flex flex-col gap-3.5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-semibold text-txt-primary">
+                    JSM SLA Performance Breakdown
+                  </h3>
+                  <p className="text-[11px] text-txt-muted">
+                    Target attainment and active clock pressure
+                  </p>
+                </div>
+                <Clock className="h-4 w-4 text-accent" />
+              </div>
+
+              {slaAnalytics.metrics.length === 0 ? (
+                <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-subtle bg-canvas/40 py-10 text-xs text-txt-muted">
+                  No SLA metrics tracked in the current workspace.
+                </div>
+              ) : (
+                <div className="space-y-3 overflow-y-auto max-h-60 pr-1">
+                  {slaAnalytics.metrics.map((metric) => (
+                    <div
+                      key={metric.name}
+                      className="rounded-xl border border-subtle bg-canvas/60 p-3 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-txt-primary">{metric.name}</span>
+                        <span
+                          className={`font-mono font-semibold ${
+                            metric.compliancePct >= 90
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : metric.compliancePct >= 75
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {metric.compliancePct}% met ({metric.met}/{metric.total})
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                        <div
+                          className={`h-full rounded-full ${
+                            metric.compliancePct >= 90
+                              ? 'bg-emerald-500'
+                              : metric.compliancePct >= 75
+                                ? 'bg-amber-500'
+                                : 'bg-rose-500'
+                          }`}
+                          style={{ width: `${metric.compliancePct}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-txt-muted">
+                        <span>Avg elapsed: {metric.avgElapsedMinutes}m</span>
+                        <span>Goal avg: {metric.avgGoalMinutes}m</span>
+                      </div>
+                    </div>
+                  ))}
+
+                  {slaAnalytics.atRiskIssues.length > 0 && (
+                    <div className="pt-1 space-y-1.5">
+                      <div className="text-[11px] font-semibold uppercase tracking-wide text-txt-muted">
+                        Urgent Open SLA Clocks
+                      </div>
+                      {slaAnalytics.atRiskIssues.slice(0, 3).map((iss) => {
+                        const primaryCycle = iss.slas?.find((s) => s.ongoingCycle)?.ongoingCycle;
+                        const remainingLabel = primaryCycle
+                          ? formatSlaRemaining(primaryCycle.remainingMillis)
+                          : 'Active';
+                        return (
+                          <button
+                            key={iss.key}
+                            type="button"
+                            onClick={() => openIssue(iss.key)}
+                            className="flex w-full items-center justify-between rounded-lg border border-subtle bg-canvas/40 px-2.5 py-1.5 text-left text-xs hover:bg-hover transition-colors"
+                          >
+                            <span className="truncate font-medium text-txt-primary">
+                              <span className="font-mono font-semibold text-accent mr-2">
+                                {iss.key}
+                              </span>
+                              {iss.summary}
+                            </span>
+                            <span
+                              className={`ml-2 shrink-0 font-mono text-[11px] font-semibold ${
+                                primaryCycle?.breached
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {remainingLabel}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Charts Row 3: Team Workload + Critical Escalations */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="rounded-2xl border border-subtle bg-surface p-5">
+              <h3 className="text-sm font-semibold text-txt-primary">Team Workload Balance</h3>
+              <p className="text-[11px] text-txt-muted mb-4">Open vs completed issues per engineer</p>
+              <div className="h-60 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={workloadData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border-subtle)" />
+                    <XAxis dataKey="name" stroke="var(--text-muted)" fontSize={11} />
+                    <YAxis stroke="var(--text-muted)" fontSize={11} allowDecimals={false} />
+                    <Tooltip
+                      contentStyle={CHART_TOOLTIP_STYLE}
+                      itemStyle={{ color: 'var(--text-primary)' }}
+                      labelStyle={{ color: 'var(--text-secondary)' }}
+                    />
+                    <Bar dataKey="open" name="Open" fill="#3B82F6" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="done" name="Completed" fill="#10B981" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-subtle bg-surface p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-semibold text-txt-primary">Critical Escalations</h3>
+                  <p className="text-[11px] text-txt-muted">Highest priority & active incidents</p>
+                </div>
+                <CheckCircle2 className="h-4 w-4 text-accent" />
+              </div>
+              {criticalIncidents.length === 0 ? (
+                <div className="flex h-52 items-center justify-center rounded-xl border border-dashed border-subtle bg-canvas/40 text-xs text-txt-muted">
+                  No active Highest priority or Sev-1 incidents.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                  {criticalIncidents.map((iss) => (
+                    <button
+                      key={iss.key}
+                      type="button"
+                      onClick={() => openIssue(iss.key)}
+                      className="flex w-full items-center justify-between rounded-xl border border-subtle bg-canvas/60 px-3 py-2.5 text-left hover:border-accent/40 hover:bg-hover transition-colors"
+                    >
+                      <div className="min-w-0 pr-3">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-rose-600 dark:text-rose-400">
+                            {iss.key}
+                          </span>
+                          <span className="text-[11px] text-txt-muted">{iss.issueType}</span>
+                        </div>
+                        <div className="truncate text-xs font-medium text-txt-primary mt-0.5">
+                          {iss.summary}
+                        </div>
+                      </div>
+                      <span className="rounded bg-elevated px-2 py-0.5 text-[11px] text-txt-secondary shrink-0">
+                        {iss.status.name}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
-      </div>
-      </div>
       )}
 
       <ImportDashboardModal open={importModalOpen} onClose={() => setImportModalOpen(false)} />
+
+      <ConfirmDialog
+        open={pendingDeleteDashboard !== null}
+        tone="danger"
+        title="Remove imported dashboard?"
+        description={
+          pendingDeleteDashboard
+            ? `"${pendingDeleteDashboard.name}" will be removed from your saved dashboards in this workspace.`
+            : ''
+        }
+        confirmLabel="Remove Dashboard"
+        onCancel={() => setPendingDeleteDashboard(null)}
+        onConfirm={() => {
+          if (pendingDeleteDashboard) {
+            removeImportedDashboard(pendingDeleteDashboard.id);
+            setPendingDeleteDashboard(null);
+          }
+        }}
+      />
     </div>
   );
 };

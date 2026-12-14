@@ -1102,3 +1102,213 @@ describe('JiraCloudClient Phase 3 ticket operations & createmeta', () => {
     );
   });
 });
+
+describe('JiraCloudClient Data Center PAT & fetchImpl support', () => {
+  it('preserves context path when normalizeSiteUrl preservePath=true', () => {
+    expect(normalizeSiteUrl('https://jira.corp.local/jira/', true)).toBe(
+      'https://jira.corp.local/jira'
+    );
+    expect(normalizeSiteUrl('jira.corp.local/jira/', true)).toBe('https://jira.corp.local/jira');
+    expect(normalizeSiteUrl('https://mycompany.atlassian.net/jira/your-work')).toBe(
+      'https://mycompany.atlassian.net'
+    );
+  });
+
+  it('uses Bearer auth, REST v2 paths, startAt pagination, and plain text payloads in datacenter-pat mode', async () => {
+    const injectedFetch = vi
+      .fn()
+      // 1. ensureDiscoveredFields -> /rest/api/2/field
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      // 2. POST /rest/api/2/search page 1
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            startAt: 0,
+            maxResults: 100,
+            total: 2,
+            issues: [
+              {
+                id: '101',
+                key: 'DC-1',
+                fields: {
+                  summary: 'On-prem cluster issue',
+                  description: 'Plain text v2 description',
+                  project: { key: 'DC' },
+                  status: { id: '1', name: 'Open', statusCategory: { key: 'todo' } },
+                  priority: { name: 'High' },
+                  issuetype: { name: 'Bug' },
+                  reporter: { name: 'jdoe', displayName: 'Jane Doe' },
+                  labels: [],
+                  created: '2026-12-10T10:00:00.000Z',
+                  updated: '2026-12-12T10:00:00.000Z',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      // 3. POST /rest/api/2/search page 2
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            startAt: 1,
+            maxResults: 100,
+            total: 2,
+            issues: [
+              {
+                id: '102',
+                key: 'DC-2',
+                fields: {
+                  summary: 'Second DC item',
+                  project: { key: 'DC' },
+                  status: { id: '3', name: 'Done', statusCategory: { key: 'done' } },
+                  priority: { name: 'Low' },
+                  issuetype: { name: 'Task' },
+                  reporter: { key: 'jdoe', displayName: 'Jane Doe' },
+                  labels: [],
+                  created: '2026-12-11T10:00:00.000Z',
+                  updated: '2026-12-12T10:00:00.000Z',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      // 4. POST /rest/api/2/issue createIssue
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: '103', key: 'DC-3' }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      // 5. POST /rest/api/2/search reload DC-3
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            startAt: 0,
+            maxResults: 1,
+            total: 1,
+            issues: [
+              {
+                id: '103',
+                key: 'DC-3',
+                fields: {
+                  summary: 'Created DC ticket',
+                  description: 'Plain DC body',
+                  project: { key: 'DC' },
+                  status: { id: '1', name: 'Open', statusCategory: { key: 'todo' } },
+                  priority: { name: 'Medium' },
+                  issuetype: { name: 'Task' },
+                  assignee: { name: 'jdoe', displayName: 'Jane Doe' },
+                  reporter: { name: 'jdoe', displayName: 'Jane Doe' },
+                  labels: [],
+                  created: '2026-12-14T10:00:00.000Z',
+                  updated: '2026-12-14T10:00:00.000Z',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      // 6. POST /rest/api/2/issue/DC-3/comment
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'c-1',
+            author: { name: 'jdoe', displayName: 'Jane Doe' },
+            body: 'Plain text comment',
+            created: '2026-12-14T11:00:00.000Z',
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      // 7-10. testConnection (/rest/api/2/myself, /rest/api/2/project, agile boards, servicedesk)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ name: 'jdoe', displayName: 'Jane Doe' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([{ id: '100', key: 'DC', name: 'Data Center' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ values: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ values: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+    const client = new JiraCloudClient({
+      authType: 'datacenter-pat',
+      siteUrl: 'https://jira.corp.local/jira/',
+      email: 'jdoe',
+      apiToken: 'pat-secret-xyz',
+      fetchImpl: injectedFetch as unknown as typeof fetch,
+    });
+
+    const page = await client.searchIssuesPage('project = DC', 100);
+    expect(page.issues.map((i) => i.key)).toEqual(['DC-1', 'DC-2']);
+    expect(page.issues[0]?.descriptionText).toBe('Plain text v2 description');
+    expect(page.issues[0]?.descriptionAdf).toBeUndefined();
+    expect(page.isLast).toBe(true);
+
+    expect(injectedFetch.mock.calls[0]?.[0]).toBe(
+      'https://jira.corp.local/jira/rest/api/2/field'
+    );
+    expect(
+      (injectedFetch.mock.calls[0]?.[1]?.headers as Record<string, string>)?.Authorization
+    ).toBe('Bearer pat-secret-xyz');
+    expect(injectedFetch.mock.calls[1]?.[0]).toBe(
+      'https://jira.corp.local/jira/rest/api/2/search'
+    );
+
+    const created = await client.createIssue({
+      projectKey: 'DC',
+      issueType: 'Task',
+      summary: 'Created DC ticket',
+      descriptionText: 'Plain DC body',
+      priority: 'Medium',
+      assigneeAccountId: 'jdoe',
+      labels: [],
+      linkedAssetIds: [],
+    });
+    expect(created.key).toBe('DC-3');
+    const createBody = JSON.parse(String(injectedFetch.mock.calls[3]?.[1]?.body));
+    expect(createBody.fields.description).toBe('Plain DC body');
+    expect(createBody.fields.assignee).toEqual({ name: 'jdoe' });
+
+    const comment = await client.addComment('DC-3', 'Plain text comment');
+    expect(comment.bodyText).toBe('Plain text comment');
+    const commentBody = JSON.parse(String(injectedFetch.mock.calls[5]?.[1]?.body));
+    expect(commentBody.body).toBe('Plain text comment');
+
+    const connRes = await client.testConnection();
+    expect(connRes.ok).toBe(true);
+    expect(connRes.projectCount).toBe(1);
+    expect(connRes.user?.accountId).toBe('jdoe');
+    expect(injectedFetch.mock.calls[6]?.[0]).toBe(
+      'https://jira.corp.local/jira/rest/api/2/myself'
+    );
+    expect(injectedFetch.mock.calls[7]?.[0]).toBe(
+      'https://jira.corp.local/jira/rest/api/2/project'
+    );
+  });
+});
