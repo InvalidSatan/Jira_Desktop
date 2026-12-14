@@ -64,8 +64,9 @@ Switch between two workspace modes directly from the title bar:
 
 ### Full Ticket Inspector (`Issue Detail`)
 - Opens inside dedicated workspace tabs so multiple issues stay open side-by-side without losing your place.
-- Renders rich **Atlassian Document Format (ADF)** descriptions with copyable syntax-labeled code blocks and `@mention` pills.
-- Live `editmeta`-driven system and custom field editing, workflow transitions, assignable user search, JSM Approvals banner, ticking SLA badges, Subtasks, Linked Issues, Attachments, Linked CMDB Assets, **Internal Note** vs. **Reply to Customer** comments, Worklogs (manual duration input + live stopwatch), and full Changelog History.
+- Renders rich **Atlassian Document Format (ADF)** descriptions and comments with inline embedded screenshots/media, copyable syntax-labeled code blocks, and `@mention` pills.
+- **Attachments & Screenshots**: Attach files via file picker, drag-and-drop, or `Ctrl+V` clipboard screenshot paste (on open tickets, in comments, and when creating new issues); preview authenticated Jira image thumbnails inline, open an in-app Lightbox viewer for images (with zoom), text/JSON/logs (with copy), and PDFs, download via native **Save As**, or remove attachments with confirmation.
+- Live `editmeta`-driven system and custom field editing, workflow transitions, assignable user search, JSM Approvals banner, ticking SLA badges, Subtasks, Linked Issues, Linked CMDB Assets, **Internal Note** vs. **Reply to Customer** comments, Worklogs (manual duration input + live stopwatch), and full Changelog History.
 
 ### Jira Service Management (`Service Queues`)
 - Multi-Service-Desk and queue navigation with authoritative live queue counts, live SLA countdown timers, breach detection, one-click **Approve / Decline** CAB decisions, and per-queue Live Watch bell toggles.
@@ -142,7 +143,7 @@ flowchart LR
 
 | Surface | Endpoints Used | Capabilities |
 | :--- | :--- | :--- |
-| **Jira Platform REST v3** | `/rest/api/3/myself`, `/search/jql`, `/issue` (`expand=names,editmeta,changelog`), `/transitions`, `/comment`, `/worklog`, `/dashboard`, `/filter`, `/user/assignable/search`, `/status`, `/project/search` | Workspace sync, live JQL search, dynamic field editing, transitions, comments, worklogs, and dashboard import. |
+| **Jira Platform REST v3** | `/rest/api/3/myself`, `/search/jql`, `/issue` (`expand=names,editmeta,changelog`), `/transitions`, `/comment`, `/worklog`, `/issue/{key}/attachments`, `/attachment/{id}`, `/attachment/content/{id}`, `/dashboard`, `/filter`, `/user/assignable/search`, `/status`, `/project/search` | Workspace sync, live JQL search, dynamic field editing, transitions, comments, worklogs, authenticated attachment upload/preview/download, and dashboard import. |
 | **Jira Software Agile 1.0** | `/rest/agile/1.0/board`, `/board/{id}/configuration`, `/board/{id}/sprint`, `/sprint/{id}/issue` | Scrum/Kanban board column discovery, active/future sprints, and sprint assignment. |
 | **JSM Service Desk API** | `/rest/servicedeskapi/servicedesk`, `/queue`, `/queue/{id}/issue`, `/request/{key}/comment`, `/sla`, `/approval`, `/assets/workspace` | Service desks, live queue issue lists, internal vs. customer comments, SLAs, CAB approvals, and Assets workspace discovery. |
 | **JSM Assets Cloud v1** | `https://api.atlassian.com/jsm/assets/workspace/{workspaceId}/v1/...` (with `ex/jira/{cloudId}` fallback) | AQL search, total counts, serial lookup, object type attribute schemas, linked object reference search, connected Jira tickets, and object CRUD. |
@@ -237,7 +238,7 @@ JIRA_DESKTOP/
 │   └── dev.mjs                     # Orchestrates Electron build, Vite HMR server & Electron launch
 ├── src/
 │   ├── components/
-│   │   ├── common/                 # AdfRenderer, Badges, CreateIssueModal
+│   │   ├── common/                 # AdfRenderer, AttachmentPreviewModal, Badges, CreateIssueModal
 │   │   ├── drawers/                # IssueDetailDrawer (embedded tab ticket inspector)
 │   │   ├── layout/                 # TitleBar, Sidebar, WorkspaceTabBar, CommandPalette, Modals, Toasts
 │   │   └── views/                  # MyWork, Dashboard (+ gadgets), Explorer, Boards, Backlog, Timeline,
@@ -245,9 +246,9 @@ JIRA_DESKTOP/
 │   │                               # Connections, Settings
 │   ├── data/demoData.ts            # NovaCorp Enterprise demo dataset
 │   ├── services/dataService.ts     # Electron IPC bridge & browser localStorage fallback adapter
-│   ├── shared/                     # Shared TS types, ADF helpers, issue field utils, Live Watch config
+│   ├── shared/                     # Shared TS types, ADF helpers, attachment utils, issue field utils, Live Watch config
 │   ├── store/useAppStore.ts        # Central Zustand state & workspace/live action orchestration
-│   ├── utils/                      # Query engine (JQL/AQL), Live Watch, Asset utils, Activity, Tabs, Tests
+│   ├── utils/                      # Query engine (JQL/AQL), Live Watch, Asset & attachment utils/cache, Activity, Tabs, Tests
 │   ├── App.tsx                     # Root workspace shell, tab router & global keyboard bindings
 │   └── index.css                   # Theme tokens, density classes & Tailwind entry
 ├── Launch-Jira-Desktop.bat         # Windows auto-build & launch wrapper
@@ -286,11 +287,11 @@ JIRA_DESKTOP/
 ### Automated Checks
 
 ```powershell
-# Run the full unit test suite (8 test files, 55 tests)
+# Run the full unit test suite (9 test files, 68 tests)
 npm test
 
 # Type-check both renderer and Electron main/preload sources
 npm run typecheck
 ```
 
-Unit tests cover the client-side JQL & AQL query engine, Jira Cloud API client mapping, Live Watch delta polling & filtering, Assets attribute/reference utilities, My Work attention & activity scoring, dynamic issue field utilities, workspace badge counts, and tab state management.
+Unit tests cover the client-side JQL & AQL query engine, Jira Cloud API client mapping, Live Watch delta polling & filtering, Assets attribute/reference utilities, attachment classification & ADF media matching, My Work attention & activity scoring, dynamic issue field utilities, workspace badge counts, and tab state management.
