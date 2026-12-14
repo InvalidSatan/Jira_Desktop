@@ -1040,7 +1040,7 @@ export const AssetsView: React.FC = () => {
                       <th className="px-4 py-2.5 text-right">Issues</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.05]">
+                  <tbody className="divide-y divide-subtle">
                     {displayedObjects.map((obj) => {
                       const isSel = selectedAsset?.id === obj.id;
                       return (

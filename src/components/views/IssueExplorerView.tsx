@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bookmark,
   Check,
@@ -42,6 +42,8 @@ export const IssueExplorerView: React.FC = () => {
     currentUser,
     savedFilters,
     workspaceMode,
+    pendingExplorerJql,
+    clearPendingExplorerJql,
     openIssue,
     saveFilter,
     toggleFilterFavorite,
@@ -88,6 +90,14 @@ export const IssueExplorerView: React.FC = () => {
       setLiveError(null);
     }
   };
+
+  useEffect(() => {
+    if (!pendingExplorerJql) return;
+    const jql = pendingExplorerJql;
+    setJqlInput(jql);
+    clearPendingExplorerJql();
+    void executeQuery(jql);
+  }, [pendingExplorerJql, clearPendingExplorerJql]);
 
   const allSelected = results.length > 0 && results.every((r) => selectedKeys.includes(r.key));
 
@@ -344,7 +354,7 @@ export const IssueExplorerView: React.FC = () => {
                 <th className="px-4 py-2.5 w-28 text-right">Updated</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-white/[0.05]">
+            <tbody className="divide-y divide-subtle">
               {results.map((issue) => {
                 const selected = selectedKeys.includes(issue.key);
                 return (

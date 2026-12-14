@@ -18,6 +18,7 @@ import {
 import { dataService } from '../../services/dataService';
 import type { ConnectionTestResult } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 
 export const ConnectionsView: React.FC = () => {
   const {
@@ -44,6 +45,7 @@ export const ConnectionsView: React.FC = () => {
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [copiedError, setCopiedError] = useState(false);
   const [allowPlaintextFallback, setAllowPlaintextFallback] = useState(false);
+  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
 
   const handleTest = async () => {
     setTesting(true);
@@ -365,8 +367,8 @@ export const ConnectionsView: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void disconnectLiveJira()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                    onClick={() => setConfirmDisconnectOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     Disconnect
@@ -400,6 +402,19 @@ export const ConnectionsView: React.FC = () => {
           </div>
         </form>
       </div>
+
+      <ConfirmDialog
+        open={confirmDisconnectOpen}
+        tone="danger"
+        title="Disconnect Live Jira Cloud?"
+        description="This will remove the saved API token from local secure storage and switch back to the Built-in Demo Workspace."
+        confirmLabel="Disconnect & Wipe Token"
+        onCancel={() => setConfirmDisconnectOpen(false)}
+        onConfirm={() => {
+          setConfirmDisconnectOpen(false);
+          void disconnectLiveJira();
+        }}
+      />
     </div>
   );
 };

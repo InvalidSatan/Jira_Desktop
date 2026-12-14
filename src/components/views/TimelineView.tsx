@@ -134,7 +134,7 @@ export const TimelineView: React.FC = () => {
               </button>
             </div>
           ) : (
-            <div className="divide-y divide-white/[0.05]">
+            <div className="divide-y divide-subtle">
               {epics.map((epic) => {
                 const children = issues.filter((i) => i.epicKey === epic.key);
                 const doneCount = children.filter((c) => c.status.category === 'done').length;

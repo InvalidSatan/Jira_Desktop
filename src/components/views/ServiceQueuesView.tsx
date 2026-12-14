@@ -346,7 +346,7 @@ export const ServiceQueuesView: React.FC = () => {
               No service requests in this queue.
             </div>
           ) : (
-            <div className="divide-y divide-white/[0.05]">
+            <div className="divide-y divide-subtle">
               {queueIssues.map((issue) => {
                 const firstSla = issue.slas?.[0];
                 const secondSla = issue.slas?.[1];

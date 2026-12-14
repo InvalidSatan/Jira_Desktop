@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Database, Plus, X } from 'lucide-react';
 import { dataService } from '../../../services/dataService';
 import type { AssetCriticality, AssetStatus } from '../../../shared/types';
@@ -32,6 +32,19 @@ export const AssetObjectModal: React.FC<Props> = ({ open, defaultSchemaId, onClo
   const [notesAttr, setNotesAttr] = useState('');
   const [refTargetId, setRefTargetId] = useState('');
   const [refLabel, setRefLabel] = useState('Depends On');
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 

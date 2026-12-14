@@ -9,6 +9,9 @@ import {
   makeAssetTabId,
   makeIssueTabId,
   makeViewTabId,
+  popClosedTab,
+  pushClosedTab,
+  pushRecentItem,
   upsertWorkspaceTab,
 } from './workspaceTabs';
 
@@ -112,5 +115,46 @@ describe('workspaceTabs', () => {
     expect(cycleWorkspaceTab(tabs, WORKSPACE_TAB_ID, -1)).toBe('asset:obj-109');
     expect(cycleWorkspaceTab(tabs, 'asset:obj-109', -1)).toBe('issue:ITSD-301');
     expect(cycleWorkspaceTab([], WORKSPACE_TAB_ID, 1)).toBe(WORKSPACE_TAB_ID);
+  });
+
+  it('tracks closed tab LIFO history, deduplicates, ignores already-open tabs, and bounds stack', () => {
+    const t1 = issueTab('DEV-1');
+    const t2 = issueTab('DEV-2');
+    const t3 = assetTab('obj-1', 'SRV-1');
+
+    let stack = pushClosedTab([], [t1, t2]);
+    stack = pushClosedTab(stack, [t1, t3]);
+    // t1 moved after t2, followed by t3
+    expect(stack.map((t) => t.id)).toEqual(['DEV-2'.replace('DEV-2', 'issue:DEV-2'), 'issue:DEV-1', 'asset:obj-1']);
+
+    // Skips asset:obj-1 if already open
+    const popped = popClosedTab(stack, [t3]);
+    expect(popped.tab?.id).toBe('issue:DEV-1');
+    expect(popped.closedStack.map((t) => t.id)).toEqual(['issue:DEV-2']);
+
+    // Ignores root workspace tab and caps history
+    const oversized = pushClosedTab(
+      [{ id: WORKSPACE_TAB_ID, kind: 'view', title: 'Workspace' }],
+      [t1, t2, t3],
+      2
+    );
+    expect(oversized.map((t) => t.id)).toEqual(['issue:DEV-2', 'asset:obj-1']);
+
+    // Returns null when stack only contains currently open tabs
+    expect(popClosedTab([t1], [t1])).toEqual({ tab: null, closedStack: [] });
+  });
+
+  it('deduplicates and caps recently viewed items with newest item first', () => {
+    const a = { id: 'a', label: 'A' };
+    const b = { id: 'b', label: 'B' };
+    const c = { id: 'c', label: 'C' };
+
+    let list = pushRecentItem([], a, 3);
+    list = pushRecentItem(list, b, 3);
+    list = pushRecentItem(list, a, 3);
+    expect(list.map((x) => x.id)).toEqual(['a', 'b']);
+
+    list = pushRecentItem(list, c, 2);
+    expect(list.map((x) => x.id)).toEqual(['c', 'a']);
   });
 });

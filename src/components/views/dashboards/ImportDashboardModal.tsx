@@ -51,6 +51,19 @@ export const ImportDashboardModal: React.FC<Props> = ({ open, onClose }) => {
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = q

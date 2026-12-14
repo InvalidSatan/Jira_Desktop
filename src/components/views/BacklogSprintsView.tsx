@@ -16,6 +16,7 @@ import {
   StatusBadge,
   UserAvatar,
 } from '../common/Badges';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 
 interface StoryPointsInputProps {
   value?: number;
@@ -89,6 +90,12 @@ export const BacklogSprintsView: React.FC = () => {
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [showEpicsPanel, setShowEpicsPanel] = useState(true);
   const [selectedEpicFilter, setSelectedEpicFilter] = useState<string | null>(null);
+  const [confirmCompleteSprint, setConfirmCompleteSprint] = useState<{
+    sprintId: string;
+    name: string;
+    doneCount: number;
+    remainingCount: number;
+  } | null>(null);
 
   const epics = useMemo(
     () =>
@@ -408,8 +415,16 @@ export const BacklogSprintsView: React.FC = () => {
                   {sprint.state === 'active' ? (
                     <button
                       type="button"
-                      onClick={() => void completeSprint(sprint.id)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                      onClick={() => {
+                        const doneCount = spIssues.filter((i) => i.status.category === 'done').length;
+                        setConfirmCompleteSprint({
+                          sprintId: sprint.id,
+                          name: sprint.name,
+                          doneCount,
+                          remainingCount: Math.max(0, spIssues.length - doneCount),
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
                       Complete Sprint
@@ -428,7 +443,7 @@ export const BacklogSprintsView: React.FC = () => {
               </div>
 
               {!collapsed && (
-                <div className="divide-y divide-white/[0.05]">
+                <div className="divide-y divide-subtle">
                   {spIssues.length === 0 ? (
                     <div className="py-8 text-center text-xs text-txt-muted">
                       Sprint is empty. Move items from the Backlog below.
@@ -470,7 +485,7 @@ export const BacklogSprintsView: React.FC = () => {
           </div>
 
           {!collapsedSections['backlog'] && (
-            <div className="divide-y divide-white/[0.05]">
+            <div className="divide-y divide-subtle">
               {backlogIssues.length === 0 ? (
                 <div className="py-8 text-center text-xs text-txt-muted">
                   No unassigned backlog issues match your filter.
@@ -483,6 +498,29 @@ export const BacklogSprintsView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(confirmCompleteSprint)}
+        tone="warning"
+        title={confirmCompleteSprint ? `Complete ${confirmCompleteSprint.name}?` : 'Complete Sprint?'}
+        description={
+          confirmCompleteSprint
+            ? `${confirmCompleteSprint.doneCount} completed ${
+                confirmCompleteSprint.doneCount === 1 ? 'issue' : 'issues'
+              } finished in this sprint. ${confirmCompleteSprint.remainingCount} remaining ${
+                confirmCompleteSprint.remainingCount === 1 ? 'issue' : 'issues'
+              } will move back to Backlog or the next sprint.`
+            : ''
+        }
+        confirmLabel="Complete Sprint"
+        onCancel={() => setConfirmCompleteSprint(null)}
+        onConfirm={() => {
+          if (confirmCompleteSprint) {
+            void completeSprint(confirmCompleteSprint.sprintId);
+          }
+          setConfirmCompleteSprint(null);
+        }}
+      />
     </div>
   );
 };

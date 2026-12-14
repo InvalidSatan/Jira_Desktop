@@ -64,6 +64,9 @@ import {
   makeAssetTabId,
   makeIssueTabId,
   makeViewTabId,
+  popClosedTab,
+  pushClosedTab,
+  pushRecentItem,
   upsertWorkspaceTab,
 } from '../utils/workspaceTabs';
 import { formatDuration } from '../utils/formatters';
@@ -93,6 +96,16 @@ export interface CreateIssueDefaults {
   reporterAccountId?: string;
   isClone?: boolean;
   cloneSourceKey?: string;
+}
+
+export interface RecentlyViewedItem {
+  id: string;
+  kind: 'issue' | 'asset';
+  issueKey?: string;
+  assetId?: string;
+  title: string;
+  subtitle?: string;
+  viewedAt: string;
 }
 
 interface AppState {
@@ -150,6 +163,9 @@ interface AppState {
   activeAssetSchemaId: string | null;
   openTabs: WorkspaceTab[];
   activeTabId: string;
+  closedTabsHistory: WorkspaceTab[];
+  recentlyViewedItems: RecentlyViewedItem[];
+  pendingExplorerJql: string | null;
 
   commandPaletteOpen: boolean;
   createIssueModalOpen: boolean;
@@ -171,7 +187,10 @@ interface AppState {
   closeTab: (tabId: string) => void;
   closeOtherTabs: (tabId: string) => void;
   closeAllTabs: () => void;
+  reopenLastClosedTab: () => void;
   cycleTab: (delta: 1 | -1) => void;
+  openExplorerWithJql: (jql: string) => void;
+  clearPendingExplorerJql: () => void;
   setActiveAssetSchemaId: (schemaId: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   openCreateIssueModal: (defaults?: CreateIssueDefaults) => void;
@@ -570,6 +589,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeAssetSchemaId: initialDemo.assetSchemas[0]?.id ?? null,
   openTabs: [],
   activeTabId: WORKSPACE_TAB_ID,
+  closedTabsHistory: [],
+  recentlyViewedItems: [],
+  pendingExplorerJql: null,
 
   commandPaletteOpen: false,
   createIssueModalOpen: false,
@@ -680,13 +702,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       subtitle: existing?.summary,
     });
 
-    set({
+    set((s) => ({
       openTabs: tabs,
       activeTabId,
       selectedIssueKey: issueKey,
       issueDetailError: null,
       issueDetailLoading: false,
-    });
+      recentlyViewedItems: pushRecentItem(s.recentlyViewedItems, {
+        id: `issue:${issueKey}`,
+        kind: 'issue',
+        issueKey,
+        title: issueKey,
+        subtitle: existing?.summary,
+        viewedAt: new Date().toISOString(),
+      }),
+    }));
 
     if (get().workspaceMode !== 'live') return;
     if (existing) return;
@@ -705,6 +735,11 @@ export const useAppStore = create<AppState>((set, get) => ({
             tab.id === issueTabId
               ? { ...tab, subtitle: loadedIssue?.summary ?? tab.subtitle }
               : tab
+          ),
+          recentlyViewedItems: s.recentlyViewedItems.map((item) =>
+            item.id === issueTabId
+              ? { ...item, subtitle: loadedIssue?.summary ?? item.subtitle }
+              : item
           ),
           ...(s.selectedIssueKey === issueKey
             ? { issueDetailLoading: false, issueDetailError: null }
@@ -744,6 +779,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         selectedAssetId: assetId,
         activeAssetSchemaId: target ? target.schemaId : s.activeAssetSchemaId,
+        recentlyViewedItems:
+          assetId && target
+            ? pushRecentItem(s.recentlyViewedItems, {
+                id: `asset:${assetId}`,
+                kind: 'asset',
+                assetId,
+                title: target.objectKey,
+                subtitle: target.label,
+                viewedAt: new Date().toISOString(),
+              })
+            : s.recentlyViewedItems,
         ...nextNavState,
       };
     });
@@ -767,6 +813,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         selectedIssueKey: null,
         issueDetailError: null,
         issueDetailLoading: false,
+        recentlyViewedItems: pushRecentItem(s.recentlyViewedItems, {
+          id: `asset:${assetId}`,
+          kind: 'asset',
+          assetId,
+          title: target?.objectKey ?? assetId,
+          subtitle: target?.label,
+          viewedAt: new Date().toISOString(),
+        }),
       };
     });
   },
@@ -850,10 +904,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   closeTab: (tabId) => {
     set((s) => {
+      const closing = s.openTabs.find((t) => t.id === tabId);
       const { tabs, activeTabId } = closeWorkspaceTab(s.openTabs, s.activeTabId, tabId);
       return {
         openTabs: tabs,
         activeTabId,
+        closedTabsHistory: closing
+          ? pushClosedTab(s.closedTabsHistory, [closing])
+          : s.closedTabsHistory,
         ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
       };
     });
@@ -861,10 +919,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   closeOtherTabs: (tabId) => {
     set((s) => {
+      const closing = s.openTabs.filter((t) => t.id !== tabId);
       const { tabs, activeTabId } = closeOtherWorkspaceTabs(s.openTabs, tabId);
       return {
         openTabs: tabs,
         activeTabId,
+        closedTabsHistory: pushClosedTab(s.closedTabsHistory, closing),
         ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
       };
     });
@@ -872,13 +932,35 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   closeAllTabs: () => {
     set((s) => {
+      const closing = s.openTabs;
       const { tabs, activeTabId } = closeAllWorkspaceTabs();
       return {
         openTabs: tabs,
         activeTabId,
+        closedTabsHistory: pushClosedTab(s.closedTabsHistory, closing),
         ...syncSelectionForTab(tabs, activeTabId, s.selectedAssetId),
       };
     });
+  },
+
+  reopenLastClosedTab: () => {
+    const state = get();
+    const { tab, closedStack } = popClosedTab(state.closedTabsHistory, state.openTabs);
+    if (!tab) {
+      if (state.closedTabsHistory.length > 0) {
+        set({ closedTabsHistory: [] });
+      }
+      return;
+    }
+
+    set({ closedTabsHistory: closedStack });
+    if (tab.kind === 'issue' && tab.issueKey) {
+      state.openIssue(tab.issueKey);
+    } else if (tab.kind === 'asset' && tab.assetId) {
+      state.openAssetTab(tab.assetId);
+    } else if (tab.kind === 'view' && tab.view) {
+      state.openViewTab(tab.view, tab.title);
+    }
   },
 
   cycleTab: (delta) => {
@@ -886,6 +968,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextTabId = cycleWorkspaceTab(state.openTabs, state.activeTabId, delta);
     state.activateTab(nextTabId);
   },
+
+  openExplorerWithJql: (jql) =>
+    set({
+      activeView: 'explorer',
+      activeTabId: WORKSPACE_TAB_ID,
+      pendingExplorerJql: jql,
+      selectedIssueKey: null,
+      issueDetailError: null,
+      issueDetailLoading: false,
+    }),
+
+  clearPendingExplorerJql: () => set({ pendingExplorerJql: null }),
 
   setActiveAssetSchemaId: (schemaId) => set({ activeAssetSchemaId: schemaId }),
 
@@ -3622,6 +3716,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         selectedIssueKey: null,
         openTabs: [],
         activeTabId: WORKSPACE_TAB_ID,
+        closedTabsHistory: [],
+        recentlyViewedItems: [],
+        pendingExplorerJql: null,
         selectedAssetId: demo.assetObjects[0]?.id ?? null,
         activeAssetSchemaId: demo.assetSchemas[0]?.id ?? null,
       });
@@ -3667,6 +3764,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       issueAssignableUsersByKey: {},
       openTabs: [],
       activeTabId: WORKSPACE_TAB_ID,
+      closedTabsHistory: [],
+      recentlyViewedItems: [],
+      pendingExplorerJql: null,
       selectedIssueKey: null,
       selectedAssetId: null,
       activeAssetSchemaId: null,
@@ -3735,6 +3835,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       issueAssignableUsersByKey: {},
       openTabs: [],
       activeTabId: WORKSPACE_TAB_ID,
+      closedTabsHistory: [],
+      recentlyViewedItems: [],
+      pendingExplorerJql: null,
       selectedIssueKey: null,
       selectedAssetId: null,
       activeAssetSchemaId: null,
@@ -3904,6 +4007,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedIssueKey: null,
       openTabs: [],
       activeTabId: WORKSPACE_TAB_ID,
+      closedTabsHistory: [],
+      recentlyViewedItems: [],
+      pendingExplorerJql: null,
       selectedAssetId: demo.assetObjects[0]?.id ?? null,
       activeAssetSchemaId: demo.assetSchemas[0]?.id ?? null,
     });
@@ -3939,6 +4045,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedIssueKey: null,
       openTabs: [],
       activeTabId: WORKSPACE_TAB_ID,
+      closedTabsHistory: [],
+      recentlyViewedItems: [],
+      pendingExplorerJql: null,
       selectedAssetId: fresh.assetObjects.find((a) => a.status === 'Degraded')?.id ?? null,
       activeAssetSchemaId: fresh.assetSchemas[0]?.id ?? null,
     });

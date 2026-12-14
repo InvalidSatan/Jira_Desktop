@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Check,
@@ -44,7 +44,7 @@ type ActivitySort = 'urgency' | 'newest';
 type IssueSort = 'urgency' | 'updated';
 type RailMode = 'notifications' | 'comments';
 
-const READ_NOTIFS_STORAGE_KEY = 'jira-desktop-read-notifs-v1';
+const LEGACY_READ_NOTIFS_STORAGE_KEY = 'jira-desktop-read-notifs-v1';
 
 const QUICK_STATUSES: IssueStatus[] = [
   STATUS_CATALOG.todo,
@@ -53,9 +53,18 @@ const QUICK_STATUSES: IssueStatus[] = [
   STATUS_CATALOG.done,
 ];
 
-function loadReadNotificationIds(): string[] {
+function getTimeGreeting(date = new Date()): string {
+  const hour = date.getHours();
+  if (hour < 12) return 'Good morning';
+  if (hour < 18) return 'Good afternoon';
+  return 'Good evening';
+}
+
+function loadReadNotificationIds(storageKey: string): string[] {
   try {
-    const raw = localStorage.getItem(READ_NOTIFS_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(storageKey) ??
+      localStorage.getItem(LEGACY_READ_NOTIFS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
@@ -64,9 +73,9 @@ function loadReadNotificationIds(): string[] {
   }
 }
 
-function saveReadNotificationIds(ids: string[]): void {
+function saveReadNotificationIds(storageKey: string, ids: string[]): void {
   try {
-    localStorage.setItem(READ_NOTIFS_STORAGE_KEY, JSON.stringify(ids.slice(-300)));
+    localStorage.setItem(storageKey, JSON.stringify(ids.slice(-300)));
   } catch {
     // ignore storage errors
   }
@@ -206,6 +215,8 @@ export const MyWorkView: React.FC = () => {
     issues,
     projects,
     assetObjects,
+    workspaceMode,
+    connection,
     openIssue,
     transitionIssueStatus,
     startTimer,
@@ -214,6 +225,11 @@ export const MyWorkView: React.FC = () => {
     answerApproval,
     setActiveView,
   } = useAppStore();
+
+  const readNotifStorageKey =
+    workspaceMode === 'live'
+      ? `jira-desktop-read-notifs-v2:live:${connection?.siteUrl || 'default'}`
+      : 'jira-desktop-read-notifs-v2:demo';
 
   const [tab, setTab] = useState<WorkTab>('assigned');
   const [search, setSearch] = useState('');
@@ -224,7 +240,9 @@ export const MyWorkView: React.FC = () => {
   const [railMode, setRailMode] = useState<RailMode>('notifications');
   const [railSort, setRailSort] = useState<ActivitySort>('urgency');
 
-  const [readNotifIds, setReadNotifIds] = useState<string[]>(() => loadReadNotificationIds());
+  const [readNotifIds, setReadNotifIds] = useState<string[]>(() =>
+    loadReadNotificationIds(readNotifStorageKey)
+  );
   const [activeReplySlot, setActiveReplySlot] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
   const [replyInternal, setReplyInternal] = useState(false);
@@ -232,6 +250,17 @@ export const MyWorkView: React.FC = () => {
 
   const [quickTitle, setQuickTitle] = useState('');
   const [quickProject, setQuickProject] = useState(projects[0]?.key ?? 'PLAT');
+
+  useEffect(() => {
+    setReadNotifIds(loadReadNotificationIds(readNotifStorageKey));
+  }, [readNotifStorageKey]);
+
+  useEffect(() => {
+    if (projects.length === 0) return;
+    if (!projects.some((p) => p.key === quickProject)) {
+      setQuickProject(projects[0].key);
+    }
+  }, [projects, quickProject]);
 
   const activity = useMemo(
     () => computeMyWorkActivity(issues, currentUser),
@@ -250,7 +279,7 @@ export const MyWorkView: React.FC = () => {
     setReadNotifIds((prev) => {
       if (prev.includes(id)) return prev;
       const next = [...prev, id];
-      saveReadNotificationIds(next);
+      saveReadNotificationIds(readNotifStorageKey, next);
       return next;
     });
   };
@@ -258,7 +287,7 @@ export const MyWorkView: React.FC = () => {
   const toggleRead = (id: string) => {
     setReadNotifIds((prev) => {
       const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
-      saveReadNotificationIds(next);
+      saveReadNotificationIds(readNotifStorageKey, next);
       return next;
     });
   };
@@ -268,7 +297,7 @@ export const MyWorkView: React.FC = () => {
       new Set([...readNotifIds, ...activity.notifications.map((n) => n.id)])
     );
     setReadNotifIds(merged);
-    saveReadNotificationIds(merged);
+    saveReadNotificationIds(readNotifStorageKey, merged);
   };
 
   const openReplyBox = (slotId: string) => {
@@ -684,7 +713,7 @@ export const MyWorkView: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-txt-primary">
-            Good morning, {currentUser.displayName.split(' ')[0]}
+            {getTimeGreeting()}, {currentUser.displayName.split(' ')[0]}
           </h1>
           <p className="mt-0.5 text-xs text-txt-secondary">
             {currentUser.roleTitle ?? 'Engineering Workspace'} · {myAssignedOpen.length} open
@@ -913,7 +942,7 @@ export const MyWorkView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="divide-y divide-white/[0.05]">
+              <div className="divide-y divide-subtle">
                 {filteredActivityItems.length === 0 ? (
                   <div className="py-14 text-center text-xs text-txt-muted">
                     No matching notifications or comments. You are all caught up!
@@ -926,7 +955,7 @@ export const MyWorkView: React.FC = () => {
               </div>
             </>
           ) : (
-            <div className="divide-y divide-white/[0.05]">
+            <div className="divide-y divide-subtle">
               {tabIssues.length === 0 ? (
                 <div className="py-14 text-center text-xs text-txt-muted">
                   No issues in this view. You are all caught up!

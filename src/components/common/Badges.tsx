@@ -35,9 +35,9 @@ export const StatusBadge: React.FC<{ status: IssueStatus; compact?: boolean }> =
 }) => {
   const styles =
     status.category === 'done'
-      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30'
       : status.category === 'indeterminate'
-      ? 'bg-sky-500/15 text-sky-400 border-sky-500/30'
+      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-400 border-sky-500/30'
       : 'bg-slate-500/15 text-txt-secondary border-strong';
 
   const dotColor =
@@ -66,19 +66,19 @@ export const PriorityBadge: React.FC<{ priority: PriorityName; showLabel?: boole
   const config: Record<PriorityName, { icon: React.ReactNode; cls: string }> = {
     Highest: {
       icon: <Flame className="h-3.5 w-3.5 text-rose-500" />,
-      cls: 'text-rose-400',
+      cls: 'text-rose-700 dark:text-rose-400',
     },
     High: {
       icon: <ArrowUp className="h-3.5 w-3.5 text-amber-500" />,
-      cls: 'text-amber-400',
+      cls: 'text-amber-700 dark:text-amber-400',
     },
     Medium: {
-      icon: <Minus className="h-3.5 w-3.5 text-sky-400" />,
-      cls: 'text-sky-400',
+      icon: <Minus className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" />,
+      cls: 'text-sky-700 dark:text-sky-400',
     },
     Low: {
-      icon: <ArrowDown className="h-3.5 w-3.5 text-emerald-400" />,
-      cls: 'text-emerald-400',
+      icon: <ArrowDown className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />,
+      cls: 'text-emerald-700 dark:text-emerald-400',
     },
     Lowest: {
       icon: <ArrowDown className="h-3.5 w-3.5 text-slate-400" />,
@@ -126,9 +126,9 @@ export const IssueTypeIcon: React.FC<{ type: IssueTypeName; className?: string }
 
 export const AssetStatusBadge: React.FC<{ status: AssetStatus }> = ({ status }) => {
   const styles: Record<AssetStatus, string> = {
-    Operational: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
-    Degraded: 'bg-rose-500/15 text-rose-400 border-rose-500/35',
-    Maintenance: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
+    Operational: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
+    Degraded: 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/35',
+    Maintenance: 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30',
     Retired: 'bg-slate-500/15 text-txt-muted border-subtle',
   };
 
@@ -153,9 +153,9 @@ export const CriticalityBadge: React.FC<{ criticality?: AssetCriticality }> = ({
   if (!criticality) return null;
   const cls =
     criticality === 'Tier 0'
-      ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
       : criticality === 'Tier 1'
-      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
       : 'bg-elevated text-txt-secondary border-subtle';
 
   return (
@@ -170,6 +170,12 @@ export const UserAvatar: React.FC<{
   size?: 'xs' | 'sm' | 'md';
   showName?: boolean;
 }> = ({ user, size = 'sm', showName = false }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [user?.avatarUrl]);
+
   const dims =
     size === 'xs'
       ? 'h-5 w-5 text-[10px]'
@@ -192,10 +198,11 @@ export const UserAvatar: React.FC<{
 
   return (
     <span className="inline-flex items-center gap-2 min-w-0" title={user.displayName}>
-      {user.avatarUrl ? (
+      {user.avatarUrl && !imgFailed ? (
         <img
           src={user.avatarUrl}
           alt={user.displayName}
+          onError={() => setImgFailed(true)}
           className={`${dims} rounded-full object-cover shrink-0 border border-subtle`}
         />
       ) : (
@@ -226,7 +233,7 @@ export const SlaCountdownBadge: React.FC<{ sla: SlaMetric; compact?: boolean }> 
     const completed = sla.completedCycles?.[0];
     if (!completed) return null;
     return (
-      <span className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] text-emerald-400">
+      <span className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-400">
         <CheckCircle2 className="h-3 w-3" />
         Met
       </span>
@@ -241,12 +248,12 @@ export const SlaCountdownBadge: React.FC<{ sla: SlaMetric; compact?: boolean }> 
   const atRisk = !breached && liveRemaining < 45 * 60 * 1000;
 
   const badgeCls = breached
-    ? 'bg-rose-500/15 text-rose-400 border-rose-500/35'
+    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/35'
     : cycle.paused
     ? 'bg-slate-500/15 text-txt-secondary border-strong'
     : atRisk
-    ? 'bg-amber-500/15 text-amber-400 border-amber-500/35'
-    : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
+    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/35'
+    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30';
 
   return (
     <span
@@ -271,7 +278,7 @@ export const DemoModeChip: React.FC<{ mode: 'demo' | 'live' }> = ({ mode }) => (
   <span
     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider border ${
       mode === 'live'
-        ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30'
         : 'bg-accent-subtle text-accent border-accent/30'
     }`}
   >

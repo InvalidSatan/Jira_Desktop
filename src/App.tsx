@@ -110,6 +110,12 @@ export const App: React.FC = () => {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        store.reopenLastClosedTab();
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
         if (store.activeTabId !== WORKSPACE_TAB_ID) {
           e.preventDefault();
@@ -127,6 +133,7 @@ export const App: React.FC = () => {
       }
 
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         if (store.commandPaletteOpen) {
           store.setCommandPaletteOpen(false);
           return;
@@ -214,17 +221,19 @@ export const App: React.FC = () => {
     }
   };
 
-  const renderActiveContent = () => {
+  const renderDynamicTabContent = () => {
     const activeTab =
       activeTabId === WORKSPACE_TAB_ID
         ? null
         : openTabs.find((t) => t.id === activeTabId) ?? null;
 
-    if (activeTab?.kind === 'issue') {
+    if (!activeTab) return null;
+
+    if (activeTab.kind === 'issue') {
       return <IssueDetailDrawer embedded />;
     }
 
-    if (activeTab?.kind === 'asset') {
+    if (activeTab.kind === 'asset') {
       const asset = assetObjects.find((a) => a.id === activeTab.assetId);
       if (asset) {
         return (
@@ -267,11 +276,11 @@ export const App: React.FC = () => {
       );
     }
 
-    if (activeTab?.kind === 'view' && activeTab.view) {
+    if (activeTab.kind === 'view' && activeTab.view) {
       return renderView(activeTab.view);
     }
 
-    return renderView(activeView);
+    return null;
   };
 
   if (!initialized) {
@@ -282,6 +291,9 @@ export const App: React.FC = () => {
     );
   }
 
+  const dynamicContent = renderDynamicTabContent();
+  const isWorkspaceVisible = !dynamicContent;
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-txt-primary">
       <TitleBar />
@@ -289,7 +301,12 @@ export const App: React.FC = () => {
         <Sidebar />
         <div className="flex flex-1 flex-col overflow-hidden min-w-0">
           <WorkspaceTabBar />
-          <main className="flex-1 overflow-hidden bg-canvas">{renderActiveContent()}</main>
+          <main className="flex-1 overflow-hidden bg-canvas">
+            <div className={`h-full w-full ${isWorkspaceVisible ? '' : 'hidden'}`}>
+              {renderView(activeView)}
+            </div>
+            {dynamicContent && <div className="h-full w-full">{dynamicContent}</div>}
+          </main>
         </div>
       </div>
 

@@ -30,6 +30,7 @@ import type {
   ThemeMode,
 } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 
 const ACCENTS: Array<{ id: AccentPalette; label: string; color: string }> = [
   { id: 'cobalt', label: 'Cobalt Blue', color: '#3B82F6' },
@@ -67,6 +68,7 @@ export const SettingsView: React.FC = () => {
   const [tplCategory, setTplCategory] = useState('Support');
   const [tplInternal, setTplInternal] = useState(false);
   const [tplBody, setTplBody] = useState('');
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
   const cannedTemplates = resolveCannedResponses(preferences);
@@ -627,8 +629,8 @@ export const SettingsView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={resetDemoData}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+                onClick={() => setConfirmResetOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Reset Demo Data
@@ -800,6 +802,19 @@ export const SettingsView: React.FC = () => {
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmResetOpen}
+        tone="warning"
+        title="Reset Demo Workspace Data?"
+        description="This will erase any demo edits, comments, worklogs, and assets created in local demo storage and restore the default sample dataset."
+        confirmLabel="Reset Demo Data"
+        onCancel={() => setConfirmResetOpen(false)}
+        onConfirm={() => {
+          setConfirmResetOpen(false);
+          resetDemoData();
+        }}
+      />
     </div>
   );
 };

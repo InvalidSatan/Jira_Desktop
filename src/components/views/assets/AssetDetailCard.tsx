@@ -641,7 +641,7 @@ export const AssetDetailCard: React.FC<Props> = ({
                 className={
                   embeddedInTab
                     ? 'grid grid-cols-1 lg:grid-cols-2 gap-2.5'
-                    : 'divide-y divide-white/[0.06] rounded-xl border border-subtle bg-surface overflow-hidden'
+                    : 'divide-y divide-subtle rounded-xl border border-subtle bg-surface overflow-hidden'
                 }
               >
                 {visibleRows.map((row) => {
@@ -820,7 +820,7 @@ export const AssetDetailCard: React.FC<Props> = ({
                                 )}
                               </div>
 
-                              <div className="max-h-52 overflow-y-auto rounded-lg border border-subtle bg-canvas divide-y divide-white/[0.04]">
+                              <div className="max-h-52 overflow-y-auto rounded-lg border border-subtle bg-canvas divide-y divide-subtle">
                                 {refOptionsLoading && displayedRefOptions.length === 0 ? (
                                   <div className="flex items-center justify-center gap-2 py-4 text-[11px] text-txt-muted">
                                     <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />

@@ -110,3 +110,53 @@ export function cycleWorkspaceTab(
   const nextIdx = (startIdx + delta + order.length) % order.length;
   return order[nextIdx] ?? WORKSPACE_TAB_ID;
 }
+
+/**
+ * Push closed dynamic tabs onto a bounded LIFO history stack, deduplicating by tab id.
+ */
+export function pushClosedTab(
+  closedStack: WorkspaceTab[],
+  closing: WorkspaceTab[],
+  maxHistory = 20
+): WorkspaceTab[] {
+  const valid = closing.filter((t) => t && t.id !== WORKSPACE_TAB_ID);
+  if (valid.length === 0) return closedStack;
+
+  const closingIds = new Set(valid.map((t) => t.id));
+  const merged = [...closedStack.filter((t) => !closingIds.has(t.id)), ...valid];
+  if (merged.length <= maxHistory) return merged;
+  return merged.slice(merged.length - maxHistory);
+}
+
+/**
+ * Pop the most recently closed tab that is not currently open in `openTabs`.
+ */
+export function popClosedTab(
+  closedStack: WorkspaceTab[],
+  openTabs: WorkspaceTab[]
+): { tab: WorkspaceTab | null; closedStack: WorkspaceTab[] } {
+  if (closedStack.length === 0) {
+    return { tab: null, closedStack: [] };
+  }
+  const openIds = new Set(openTabs.map((t) => t.id));
+  const nextStack = [...closedStack];
+  while (nextStack.length > 0) {
+    const candidate = nextStack.pop()!;
+    if (!openIds.has(candidate.id)) {
+      return { tab: candidate, closedStack: nextStack };
+    }
+  }
+  return { tab: null, closedStack: [] };
+}
+
+/**
+ * Insert or move an item to the front of a bounded recently-viewed list by `id`.
+ */
+export function pushRecentItem<T extends { id: string }>(
+  list: T[],
+  item: T,
+  max = 12
+): T[] {
+  const deduped = list.filter((x) => x.id !== item.id);
+  return [item, ...deduped].slice(0, Math.max(1, max));
+}

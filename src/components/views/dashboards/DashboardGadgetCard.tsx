@@ -270,7 +270,7 @@ export const DashboardGadgetCard: React.FC<{
                     <th className="pl-2 py-2 text-right font-semibold">Total</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/[0.05]">
+                <tbody className="divide-y divide-subtle">
                   {twoDimMatrix.yKeys.map((y) => (
                     <tr key={y} className="hover:bg-hover/40">
                       <td className="py-2 pr-3 font-medium text-txt-primary whitespace-nowrap">
@@ -335,7 +335,7 @@ export const DashboardGadgetCard: React.FC<{
             </div>
           )
         ) : gadget.issues.length > 0 ? (
-          <div className="max-h-72 overflow-y-auto divide-y divide-white/[0.05] -mx-4 px-4">
+          <div className="max-h-72 overflow-y-auto divide-y divide-subtle -mx-4 px-4">
             {gadget.issues.slice(0, gadget.num ?? 25).map((iss) => (
               <button
                 key={iss.key}
