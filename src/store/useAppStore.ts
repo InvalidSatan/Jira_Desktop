@@ -5,7 +5,6 @@ import {
   DEFAULT_SAVED_ASSET_SEARCHES,
   DEMO_IMPORTABLE_DASHBOARDS,
   DEMO_OBJECT_TYPE_ATTRIBUTES,
-  DEMO_USERS,
   STATUS_CATALOG,
   type DemoDataset,
 } from '../data/demoData';
@@ -67,6 +66,7 @@ import {
 } from '../utils/workspaceTabs';
 import { formatDuration } from '../utils/formatters';
 import { collectDescendantObjectTypeIds } from '../utils/assetUtils';
+import { clearAttachmentPreviewCache } from '../utils/attachmentPreviewCache';
 import { buildJiraFieldUpdatePayload } from '../shared/issueFieldUtils';
 import {
   DEFAULT_LIVE_WATCH,
@@ -145,6 +145,7 @@ interface AppState {
   shortcutsModalOpen: boolean;
 
   activeTimer: ActiveTimer | null;
+  pausedTimersByIssueKey: Record<string, number>;
   preferences: AppPreferences;
   toasts: ToastMessage[];
 
@@ -190,9 +191,9 @@ interface AppState {
   addComment: (issueKey: string, bodyText: string, isInternal?: boolean) => Promise<void>;
   addIssueAttachments: (issueKey: string, files: AttachmentUploadInput[]) => Promise<IssueAttachment[]>;
   deleteIssueAttachment: (issueKey: string, attachmentId: string) => Promise<boolean>;
-  addWorklog: (issueKey: string, timeSpentSeconds: number, comment: string) => Promise<void>;
-  toggleSubtask: (issueKey: string, subtaskId: string) => void;
-  addSubtask: (issueKey: string, summary: string) => void;
+  addWorklog: (issueKey: string, timeSpentSeconds: number, comment: string) => Promise<boolean>;
+  toggleSubtask: (issueKey: string, subtaskId: string) => Promise<void>;
+  addSubtask: (issueKey: string, summary: string) => Promise<void>;
   bulkUpdateIssues: (
     issueKeys: string[],
     patch: { status?: IssueStatus; priority?: PriorityName; assignee?: UserRef | undefined }
@@ -203,14 +204,14 @@ interface AppState {
 
   // Agile sprint actions
   moveIssueToSprint: (issueKey: string, sprintId: string | undefined) => Promise<void>;
-  startSprint: (sprintId: string) => void;
-  completeSprint: (sprintId: string) => void;
+  startSprint: (sprintId: string) => Promise<void>;
+  completeSprint: (sprintId: string) => Promise<void>;
 
   // Assets CMDB actions
   createAssetObject: (input: CreateAssetInput) => Promise<AssetObject | null>;
   updateAssetObject: (objectId: string, patch: Partial<AssetObject>) => Promise<void>;
-  linkAssetToIssue: (issueKey: string, assetId: string) => void;
-  unlinkAssetFromIssue: (issueKey: string, assetId: string) => void;
+  linkAssetToIssue: (issueKey: string, assetId: string) => Promise<void>;
+  unlinkAssetFromIssue: (issueKey: string, assetId: string) => Promise<void>;
   searchLiveAssetsAql: (aql: string) => Promise<void>;
   loadLiveAssetsScope: (
     schemaId: string | null,
@@ -279,6 +280,7 @@ interface AppState {
     email: string;
     apiToken?: string;
     assetsWorkspaceId?: string;
+    allowPlaintextFallback?: boolean;
   }) => Promise<ConnectionTestResult>;
   syncLiveWorkspace: () => Promise<void>;
   disconnectLiveJira: () => Promise<void>;
@@ -448,6 +450,9 @@ function mergeIssuesByKey(existing: Issue[], incoming: Issue[]): Issue[] {
       attachments: keepHydrated ? item.attachments : replacement.attachments,
       history:
         replacement.history.length > 0 ? replacement.history : item.history,
+      assetFieldKey: keepHydrated
+        ? item.assetFieldKey ?? replacement.assetFieldKey
+        : replacement.assetFieldKey ?? item.assetFieldKey,
       hasSprintField: keepHydrated ? item.hasSprintField : replacement.hasSprintField,
       hasStoryPointsField: keepHydrated
         ? item.hasStoryPointsField
@@ -464,6 +469,11 @@ function mergeIssuesByKey(existing: Issue[], incoming: Issue[]): Issue[] {
 }
 
 const initialDemo = createDemoDataset();
+let issueLoadSeq = 0;
+let issueFullSeq = 0;
+let queueLoadSeq = 0;
+let assetScopeSeq = 0;
+let assetDetailSeq = 0;
 
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
@@ -521,6 +531,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   shortcutsModalOpen: false,
 
   activeTimer: null,
+  pausedTimersByIssueKey: {},
   preferences: DEFAULT_PREFS,
   toasts: [],
 
@@ -528,6 +539,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const cfg = await dataService.loadInitialConfig();
     applyDomPreferences(cfg.preferences);
     const demo = loadDemoDataset();
+    const isLiveStart = cfg.workspaceMode === 'live' && Boolean(cfg.connection?.hasStoredToken);
 
     set({
       initialized: true,
@@ -538,38 +550,41 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
       connection: cfg.connection,
       dpapiAvailable: cfg.dpapiAvailable,
-      workspaceMode: cfg.workspaceMode,
+      workspaceMode: isLiveStart ? 'live' : 'demo',
       currentUser: demo.currentUser,
-      users: demo.users,
-      projects: demo.projects,
-      boards: demo.boards,
-      sprints: demo.sprints,
-      serviceDesks: demo.serviceDesks,
-      queues: recomputeQueueCounts(demo.queues, demo.issues),
+      users: isLiveStart ? [] : demo.users,
+      projects: isLiveStart ? [] : demo.projects,
+      boards: isLiveStart ? [] : demo.boards,
+      sprints: isLiveStart ? [] : demo.sprints,
+      serviceDesks: isLiveStart ? [] : demo.serviceDesks,
+      queues: isLiveStart ? [] : recomputeQueueCounts(demo.queues, demo.issues),
       queueIssuesByQueueId: {},
       queueIssuesLoading: false,
       queuesRefreshing: false,
-      assetSchemas: demo.assetSchemas,
-      assetObjectTypes: demo.assetObjectTypes,
-      assetObjects: demo.assetObjects,
+      assetSchemas: isLiveStart ? [] : demo.assetSchemas,
+      assetObjectTypes: isLiveStart ? [] : demo.assetObjectTypes,
+      assetObjects: isLiveStart ? [] : demo.assetObjects,
       assetReferenceOptionsCache: {},
-      assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
-      assetsTotalCount: demo.assetObjects.length,
+      assetTypeAttributes: isLiveStart ? {} : DEMO_OBJECT_TYPE_ATTRIBUTES,
+      assetsTotalCount: isLiveStart ? 0 : demo.assetObjects.length,
       assetsIsLast: true,
       assetsLoading: false,
       assetsQueryLabel: null,
-      issues: demo.issues,
-      savedFilters: demo.savedFilters,
+      issues: isLiveStart ? [] : demo.issues,
+      savedFilters: isLiveStart ? cfg.savedFilters ?? [] : demo.savedFilters,
       importedDashboards: cfg.importedDashboards ?? [],
       savedAssetSearches:
         cfg.savedAssetSearches && cfg.savedAssetSearches.length > 0
           ? cfg.savedAssetSearches
           : DEFAULT_SAVED_ASSET_SEARCHES,
-      selectedAssetId: demo.assetObjects.find((a) => a.status === 'Degraded')?.id ?? demo.assetObjects[0]?.id ?? null,
-      activeAssetSchemaId: demo.assetSchemas[0]?.id ?? null,
+      activeTimer: cfg.activeTimer ?? null,
+      selectedAssetId: isLiveStart
+        ? null
+        : demo.assetObjects.find((a) => a.status === 'Degraded')?.id ?? demo.assetObjects[0]?.id ?? null,
+      activeAssetSchemaId: isLiveStart ? null : demo.assetSchemas[0]?.id ?? null,
     });
 
-    if (cfg.workspaceMode === 'live' && cfg.connection?.hasStoredToken) {
+    if (isLiveStart) {
       await get().syncLiveWorkspace();
     }
   },
@@ -630,9 +645,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().workspaceMode !== 'live') return;
     if (existing) return;
 
+    const seq = ++issueLoadSeq;
     set({ issueDetailLoading: true });
     const safeKey = issueKey.replace(/"/g, '');
     void dataService.searchIssuesLive(`key = "${safeKey}"`, 1).then((res) => {
+      if (seq !== issueLoadSeq || get().workspaceMode !== 'live') return;
       if (res.ok && res.issues.length > 0) {
         const loadedIssue = res.issues[0];
         const issueTabId = makeIssueTabId(issueKey);
@@ -1290,8 +1307,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   loadIssueFull: async (issueKey) => {
     if (get().workspaceMode !== 'live' || !issueKey) return;
+    const seq = ++issueFullSeq;
     set({ issueFullHydrating: true });
     const res = await dataService.getIssueFullLive(issueKey);
+    if (seq !== issueFullSeq || get().workspaceMode !== 'live') return;
     if (!res.ok || !res.issue) {
       set({ issueFullHydrating: false });
       return;
@@ -1685,13 +1704,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   addWorklog: async (issueKey, timeSpentSeconds, comment) => {
-    if (timeSpentSeconds <= 0) return;
+    if (timeSpentSeconds <= 0) return false;
 
     if (get().workspaceMode === 'live') {
       const res = await dataService.addWorklogLive(issueKey, timeSpentSeconds, comment);
       if (!res.ok || !res.worklog) {
         get().pushToast({ type: 'error', title: 'Worklog failed', description: res.error });
-        return;
+        return false;
       }
       set((s) => ({
         issues: s.issues.map((i) =>
@@ -1701,7 +1720,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ),
       }));
       get().pushToast({ type: 'success', title: `Logged ${res.worklog.timeSpentLabel} to ${issueKey}` });
-      return;
+      return true;
     }
 
     const entry: WorklogEntry = {
@@ -1725,30 +1744,109 @@ export const useAppStore = create<AppState>((set, get) => ({
       type: 'success',
       title: `Logged ${entry.timeSpentLabel} to ${issueKey}`,
     });
+    return true;
   },
 
-  toggleSubtask: (issueKey, subtaskId) => {
+  toggleSubtask: async (issueKey, subtaskId) => {
+    const prevIssues = get().issues;
+    const parentIssue = prevIssues.find((i) => i.key === issueKey);
+    const targetSub = parentIssue?.subtasks.find((s) => s.id === subtaskId);
+    if (!parentIssue || !targetSub) return;
+
+    const nextStatus =
+      targetSub.status.category === 'done' ? STATUS_CATALOG.todo : STATUS_CATALOG.done;
+
     set((s) => ({
       issues: s.issues.map((issue) => {
         if (issue.key !== issueKey) return issue;
         return {
           ...issue,
           updated: new Date().toISOString(),
-          subtasks: issue.subtasks.map((sub) => {
-            if (sub.id !== subtaskId) return sub;
-            const nextStatus =
-              sub.status.category === 'done' ? STATUS_CATALOG.todo : STATUS_CATALOG.done;
-            return { ...sub, status: nextStatus };
-          }),
+          subtasks: issue.subtasks.map((sub) =>
+            sub.id === subtaskId ? { ...sub, status: nextStatus } : sub
+          ),
         };
       }),
     }));
-    persistIfDemo(get());
+
+    if (get().workspaceMode === 'live') {
+      const opts = await dataService.getTransitions(targetSub.key);
+      const match =
+        opts.find((o) => o.toStatus.category === nextStatus.category) ??
+        opts.find(
+          (o) =>
+            o.toStatus.name.toLowerCase() === nextStatus.name.toLowerCase() ||
+            o.name.toLowerCase() === nextStatus.name.toLowerCase()
+        );
+      if (!match) {
+        set({ issues: prevIssues });
+        get().pushToast({
+          type: 'error',
+          title: `No workflow transition available for ${targetSub.key}`,
+        });
+        return;
+      }
+      const res = await dataService.transitionIssueLive(targetSub.key, match.id);
+      if (!res.ok) {
+        set({ issues: prevIssues });
+        get().pushToast({
+          type: 'error',
+          title: `Failed to transition ${targetSub.key}`,
+          description: res.error,
+        });
+        return;
+      }
+      set((s) => ({
+        issues: s.issues.map((issue) =>
+          issue.key !== issueKey
+            ? issue
+            : {
+                ...issue,
+                subtasks: issue.subtasks.map((sub) =>
+                  sub.id === subtaskId ? { ...sub, status: match.toStatus } : sub
+                ),
+              }
+        ),
+      }));
+    } else {
+      persistIfDemo(get());
+    }
   },
 
-  addSubtask: (issueKey, summary) => {
+  addSubtask: async (issueKey, summary) => {
     const trimmed = summary.trim();
     if (!trimmed) return;
+    const parent = get().issues.find((i) => i.key === issueKey);
+    if (!parent) return;
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.createSubtaskLive(issueKey, parent.projectKey, trimmed);
+      if (!res.ok || !res.subtask) {
+        get().pushToast({
+          type: 'error',
+          title: 'Create subtask failed',
+          description: res.error,
+        });
+        return;
+      }
+      set((s) => ({
+        issues: s.issues.map((issue) =>
+          issue.key === issueKey
+            ? {
+                ...issue,
+                updated: new Date().toISOString(),
+                subtasks: [...issue.subtasks, res.subtask!],
+              }
+            : issue
+        ),
+      }));
+      get().pushToast({
+        type: 'success',
+        title: `Created subtask ${res.subtask.key}`,
+      });
+      return;
+    }
+
     set((s) => ({
       issues: s.issues.map((issue) => {
         if (issue.key !== issueKey) return issue;
@@ -1774,20 +1872,84 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   bulkUpdateIssues: async (issueKeys, patch) => {
     if (issueKeys.length === 0) return;
-    const keySet = new Set(issueKeys);
     const nowIso = new Date().toISOString();
 
     if (get().workspaceMode === 'live') {
+      const succeededKeys: string[] = [];
+      const failedKeys: string[] = [];
+
       for (const k of issueKeys) {
-        if (patch.priority || 'assignee' in patch) {
-          await dataService.updateIssueLive(k, {
+        let ok = true;
+        if (patch.priority !== undefined || 'assignee' in patch) {
+          const updRes = await dataService.updateIssueLive(k, {
             priority: patch.priority,
             assignee: patch.assignee,
           });
+          if (!updRes.ok) ok = false;
+        }
+        if (ok && patch.status) {
+          const opts = await dataService.getTransitions(k);
+          const match = opts.find(
+            (o) =>
+              o.toStatus.name.toLowerCase() === patch.status!.name.toLowerCase() ||
+              o.name.toLowerCase() === patch.status!.name.toLowerCase()
+          );
+          if (!match) {
+            ok = false;
+          } else {
+            const trRes = await dataService.transitionIssueLive(k, match.id);
+            if (!trRes.ok) ok = false;
+          }
+        }
+        if (ok) succeededKeys.push(k);
+        else failedKeys.push(k);
+      }
+
+      if (succeededKeys.length > 0) {
+        const okSet = new Set(succeededKeys);
+        set((s) => {
+          const updated = s.issues.map((issue) => {
+            if (!okSet.has(issue.key)) return issue;
+            return {
+              ...issue,
+              status: patch.status ?? issue.status,
+              priority: patch.priority ?? issue.priority,
+              assignee: 'assignee' in patch ? patch.assignee : issue.assignee,
+              updated: nowIso,
+            };
+          });
+          return {
+            issues: updated,
+            queues: recomputeQueueCounts(s.queues, updated),
+          };
+        });
+        if (patch.status) {
+          void get().refreshLiveQueues();
         }
       }
+
+      if (failedKeys.length === 0) {
+        get().pushToast({
+          type: 'success',
+          title: `Updated ${succeededKeys.length} issue${succeededKeys.length === 1 ? '' : 's'}`,
+        });
+      } else if (succeededKeys.length > 0) {
+        get().pushToast({
+          type: 'warning',
+          title: `Updated ${succeededKeys.length} of ${issueKeys.length} issues`,
+          description: `Failed: ${failedKeys.join(', ')}`,
+        });
+      } else {
+        get().pushToast({
+          type: 'error',
+          title: 'Bulk update failed',
+          description: `Could not update: ${failedKeys.join(', ')}`,
+        });
+      }
+      return;
     }
 
+    const keySet = new Set(issueKeys);
     set((s) => {
       const updated = s.issues.map((issue) => {
         if (!keySet.has(issue.key)) return issue;
@@ -1812,7 +1974,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   answerApproval: async (issueKey, approvalId, decision) => {
-    if (get().workspaceMode === 'live') {
+    const isLive = get().workspaceMode === 'live';
+    if (isLive) {
       const res = await dataService.answerApprovalLive(issueKey, approvalId, decision);
       if (!res.ok) {
         get().pushToast({ type: 'error', title: 'Approval failed', description: res.error });
@@ -1827,10 +1990,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         return {
           ...issue,
           updated: new Date().toISOString(),
-          status:
-            decision === 'approve'
-              ? STATUS_CATALOG.inProgress
-              : STATUS_CATALOG.resolved,
+          status: isLive
+            ? issue.status
+            : decision === 'approve'
+            ? STATUS_CATALOG.inProgress
+            : STATUS_CATALOG.resolved,
           approvals: issue.approvals.map((app) =>
             app.id === approvalId
               ? {
@@ -1852,9 +2016,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         queues: recomputeQueueCounts(s.queues, updated),
       };
     });
-    persistIfDemo(get());
-    if (get().workspaceMode === 'live') {
+
+    if (isLive) {
+      await get().loadIssueFull(issueKey);
       void get().refreshLiveQueues();
+    } else {
+      persistIfDemo(get());
     }
     get().pushToast({
       type: decision === 'approve' ? 'success' : 'warning',
@@ -1864,8 +2031,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   loadLiveQueueIssues: async (serviceDeskId, queueId) => {
     if (get().workspaceMode !== 'live' || !serviceDeskId || !queueId) return;
+    const seq = ++queueLoadSeq;
     set({ queueIssuesLoading: true });
     const res = await dataService.getQueueIssuesLive(serviceDeskId, queueId, 100);
+    if (seq !== queueLoadSeq || get().workspaceMode !== 'live') return;
     if (!res.ok) {
       set({ queueIssuesLoading: false });
       get().pushToast({
@@ -1916,8 +2085,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   moveIssueToSprint: async (issueKey, sprintId) => {
-    if (get().workspaceMode === 'live' && sprintId) {
-      const res = await dataService.moveIssuesToSprintLive(sprintId, [issueKey]);
+    if (get().workspaceMode === 'live') {
+      const res = sprintId
+        ? await dataService.moveIssuesToSprintLive(sprintId, [issueKey])
+        : await dataService.moveIssuesToBacklogLive([issueKey]);
       if (!res.ok) {
         get().pushToast({ type: 'error', title: 'Sprint update failed', description: res.error });
         return;
@@ -1948,18 +2119,62 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  startSprint: (sprintId) => {
+  startSprint: async (sprintId) => {
+    let updatedSprint: Sprint | undefined;
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.updateSprintLive(sprintId, { state: 'active' });
+      if (!res.ok) {
+        get().pushToast({ type: 'error', title: 'Start sprint failed', description: res.error });
+        return;
+      }
+      updatedSprint = res.sprint;
+    }
+
     set((s) => ({
       sprints: s.sprints.map((sp) =>
-        sp.id === sprintId ? { ...sp, state: 'active' } : sp
+        sp.id === sprintId ? updatedSprint ?? { ...sp, state: 'active' } : sp
       ),
     }));
     persistIfDemo(get());
     get().pushToast({ type: 'success', title: 'Sprint started' });
   },
 
-  completeSprint: (sprintId) => {
-    const nextFuture = get().sprints.find((sp) => sp.state === 'future');
+  completeSprint: async (sprintId) => {
+    const state = get();
+    const targetSprint = state.sprints.find((sp) => sp.id === sprintId);
+    const nextFuture =
+      state.sprints.find(
+        (sp) => sp.state === 'future' && (!targetSprint || sp.boardId === targetSprint.boardId)
+      ) ?? state.sprints.find((sp) => sp.state === 'future');
+
+    const incompleteKeys = state.issues
+      .filter((i) => i.sprintId === sprintId && i.status.category !== 'done')
+      .map((i) => i.key);
+
+    if (state.workspaceMode === 'live') {
+      const closeRes = await dataService.updateSprintLive(sprintId, { state: 'closed' });
+      if (!closeRes.ok) {
+        get().pushToast({
+          type: 'error',
+          title: 'Complete sprint failed',
+          description: closeRes.error,
+        });
+        return;
+      }
+      if (incompleteKeys.length > 0) {
+        const moveRes = nextFuture
+          ? await dataService.moveIssuesToSprintLive(nextFuture.id, incompleteKeys)
+          : await dataService.moveIssuesToBacklogLive(incompleteKeys);
+        if (!moveRes.ok) {
+          get().pushToast({
+            type: 'warning',
+            title: 'Sprint closed, but incomplete items failed to move',
+            description: moveRes.error,
+          });
+        }
+      }
+    }
+
     set((s) => ({
       sprints: s.sprints.map((sp) =>
         sp.id === sprintId ? { ...sp, state: 'closed' } : sp
@@ -2077,12 +2292,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().pushToast({ type: 'success', title: 'Asset updated' });
   },
 
-  linkAssetToIssue: (issueKey, assetId) => {
+  linkAssetToIssue: async (issueKey, assetId) => {
+    const prevIssues = get().issues;
+    const prevAssets = get().assetObjects;
+    const targetIssue = prevIssues.find((i) => i.key === issueKey);
+    if (!targetIssue) return;
+    const nextIds = Array.from(new Set([...targetIssue.linkedAssetIds, assetId]));
+
     set((s) => ({
       issues: s.issues.map((i) =>
-        i.key === issueKey
-          ? { ...i, linkedAssetIds: Array.from(new Set([...i.linkedAssetIds, assetId])) }
-          : i
+        i.key === issueKey ? { ...i, linkedAssetIds: nextIds } : i
       ),
       assetObjects: s.assetObjects.map((a) =>
         a.id === assetId
@@ -2090,15 +2309,43 @@ export const useAppStore = create<AppState>((set, get) => ({
           : a
       ),
     }));
-    persistIfDemo(get());
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.updateIssueAssetsLive(
+        issueKey,
+        targetIssue.assetFieldKey,
+        nextIds,
+        get().connection?.assetsWorkspaceId
+      );
+      if (!res.ok) {
+        set({ issues: prevIssues, assetObjects: prevAssets });
+        get().pushToast({
+          type: 'error',
+          title: 'Failed to link asset',
+          description: res.error,
+        });
+        return;
+      }
+      if (res.issue) {
+        set((s) => ({
+          issues: mergeIssuesByKey(s.issues, [res.issue!]),
+        }));
+      }
+    } else {
+      persistIfDemo(get());
+    }
   },
 
-  unlinkAssetFromIssue: (issueKey, assetId) => {
+  unlinkAssetFromIssue: async (issueKey, assetId) => {
+    const prevIssues = get().issues;
+    const prevAssets = get().assetObjects;
+    const targetIssue = prevIssues.find((i) => i.key === issueKey);
+    if (!targetIssue) return;
+    const nextIds = targetIssue.linkedAssetIds.filter((id) => id !== assetId);
+
     set((s) => ({
       issues: s.issues.map((i) =>
-        i.key === issueKey
-          ? { ...i, linkedAssetIds: i.linkedAssetIds.filter((id) => id !== assetId) }
-          : i
+        i.key === issueKey ? { ...i, linkedAssetIds: nextIds } : i
       ),
       assetObjects: s.assetObjects.map((a) =>
         a.id === assetId
@@ -2106,11 +2353,36 @@ export const useAppStore = create<AppState>((set, get) => ({
           : a
       ),
     }));
-    persistIfDemo(get());
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.updateIssueAssetsLive(
+        issueKey,
+        targetIssue.assetFieldKey,
+        nextIds,
+        get().connection?.assetsWorkspaceId
+      );
+      if (!res.ok) {
+        set({ issues: prevIssues, assetObjects: prevAssets });
+        get().pushToast({
+          type: 'error',
+          title: 'Failed to unlink asset',
+          description: res.error,
+        });
+        return;
+      }
+      if (res.issue) {
+        set((s) => ({
+          issues: mergeIssuesByKey(s.issues, [res.issue!]),
+        }));
+      }
+    } else {
+      persistIfDemo(get());
+    }
   },
 
   searchLiveAssetsAql: async (aql) => {
     if (get().workspaceMode !== 'live') return;
+    const seq = ++assetScopeSeq;
     set({ assetsLoading: true });
     const res = await dataService.searchAssetsAqlLive(
       aql,
@@ -2119,6 +2391,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       100,
       get().activeAssetSchemaId ?? undefined
     );
+    if (seq !== assetScopeSeq || get().workspaceMode !== 'live') return;
     set({ assetsLoading: false });
     if (!res.ok) {
       get().pushToast({ type: 'error', title: 'AQL query failed', description: res.error });
@@ -2138,6 +2411,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const wsId = get().connection?.assetsWorkspaceId;
     if (!wsId) return;
 
+    const seq = ++assetScopeSeq;
     const ql = objectTypeId
       ? `objectTypeId = ${objectTypeId}`
       : schemaId
@@ -2153,6 +2427,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       100,
       schemaId ?? undefined
     );
+    if (seq !== assetScopeSeq || get().workspaceMode !== 'live') return;
     set({ assetsLoading: false });
 
     if (!res.ok) {
@@ -2200,11 +2475,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { ok: false, count: 0, error: 'No Assets Workspace ID configured.' };
     }
 
+    const seq = ++assetScopeSeq;
     set({ assetsLoading: true });
     const res =
       mode === 'serial'
         ? await dataService.searchAssetsBySerialLive(query, wsId, scopeSchemaId)
         : await dataService.searchAssetsAqlLive(query, wsId, 0, 100, scopeSchemaId);
+    if (seq !== assetScopeSeq || get().workspaceMode !== 'live') {
+      return { ok: false, count: 0, error: 'Superseded by newer search.' };
+    }
     set({ assetsLoading: false });
 
     if (!res.ok) {
@@ -2380,11 +2659,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
+    const seq = ++assetDetailSeq;
     set({ assetDetailLoading: true });
     const res = await dataService.getAssetObjectFullLive(
       objectId,
       get().connection?.assetsWorkspaceId
     );
+    if (seq !== assetDetailSeq || get().workspaceMode !== 'live') return;
     set({ assetDetailLoading: false });
 
     if (!res.ok || !res.object) return;
@@ -2734,85 +3015,149 @@ export const useAppStore = create<AppState>((set, get) => ({
       description,
       isBuiltIn: false,
     };
-    set((s) => ({ savedFilters: [...s.savedFilters, filter] }));
+    const next = [...get().savedFilters, filter];
+    set({ savedFilters: next });
     persistIfDemo(get());
+    if (get().workspaceMode === 'live') {
+      void dataService.saveFilters(next.filter((f) => f.id.startsWith('flt-')));
+    }
     get().pushToast({ type: 'success', title: `Saved filter "${trimmed}"` });
   },
 
   toggleFilterFavorite: (filterId) => {
-    set((s) => ({
-      savedFilters: s.savedFilters.map((f) =>
-        f.id === filterId ? { ...f, favorite: !f.favorite } : f
-      ),
-    }));
+    const next = get().savedFilters.map((f) =>
+      f.id === filterId ? { ...f, favorite: !f.favorite } : f
+    );
+    set({ savedFilters: next });
     persistIfDemo(get());
+    if (get().workspaceMode === 'live') {
+      void dataService.saveFilters(next.filter((f) => f.id.startsWith('flt-')));
+    }
   },
 
   deleteFilter: (filterId) => {
-    set((s) => ({
-      savedFilters: s.savedFilters.filter((f) => f.id !== filterId),
-    }));
+    const next = get().savedFilters.filter((f) => f.id !== filterId);
+    set({ savedFilters: next });
     persistIfDemo(get());
+    if (get().workspaceMode === 'live') {
+      void dataService.saveFilters(next.filter((f) => f.id.startsWith('flt-')));
+    }
   },
 
   startTimer: (issueKey) => {
     const existing = get().activeTimer;
+    const pausedMap = { ...get().pausedTimersByIssueKey };
+
     if (existing && existing.issueKey === issueKey) {
       if (!existing.running) {
-        set({
-          activeTimer: { ...existing, startedAtMs: Date.now(), running: true },
-        });
+        const resumed: ActiveTimer = {
+          ...existing,
+          startedAtMs: Date.now(),
+          running: true,
+        };
+        set({ activeTimer: resumed });
+        void dataService.saveActiveTimer(resumed);
       }
       return;
     }
-    set({
-      activeTimer: {
-        issueKey,
-        startedAtMs: Date.now(),
-        accumulatedSeconds: 0,
-        running: true,
-      },
+
+    let pausedNotice: string | null = null;
+    if (existing) {
+      const elapsed = existing.running
+        ? Math.max(0, Math.floor((Date.now() - existing.startedAtMs) / 1000))
+        : 0;
+      const totalSaved = existing.accumulatedSeconds + elapsed;
+      if (totalSaved > 0) {
+        pausedMap[existing.issueKey] = totalSaved;
+        pausedNotice = `Paused ${existing.issueKey} (${formatDuration(totalSaved)} saved)`;
+      }
+    }
+
+    const savedForNext = pausedMap[issueKey] ?? 0;
+    delete pausedMap[issueKey];
+
+    const nextTimer: ActiveTimer = {
+      issueKey,
+      startedAtMs: Date.now(),
+      accumulatedSeconds: savedForNext,
+      running: true,
+    };
+    set({ activeTimer: nextTimer, pausedTimersByIssueKey: pausedMap });
+    void dataService.saveActiveTimer(nextTimer);
+    get().pushToast({
+      type: 'info',
+      title: pausedNotice
+        ? `${pausedNotice} · Started ${issueKey}`
+        : savedForNext > 0
+        ? `Resumed timer for ${issueKey} (${formatDuration(savedForNext)})`
+        : `Timer started for ${issueKey}`,
     });
-    get().pushToast({ type: 'info', title: `Timer started for ${issueKey}` });
   },
 
   pauseTimer: () => {
     const t = get().activeTimer;
     if (!t || !t.running) return;
     const elapsed = Math.floor((Date.now() - t.startedAtMs) / 1000);
-    set({
-      activeTimer: {
-        ...t,
-        accumulatedSeconds: t.accumulatedSeconds + Math.max(0, elapsed),
-        running: false,
-      },
-    });
+    const nextTimer: ActiveTimer = {
+      ...t,
+      accumulatedSeconds: t.accumulatedSeconds + Math.max(0, elapsed),
+      running: false,
+    };
+    set({ activeTimer: nextTimer });
+    void dataService.saveActiveTimer(nextTimer);
   },
 
   resumeTimer: () => {
     const t = get().activeTimer;
     if (!t || t.running) return;
-    set({
-      activeTimer: {
-        ...t,
-        startedAtMs: Date.now(),
-        running: true,
-      },
-    });
+    const nextTimer: ActiveTimer = {
+      ...t,
+      startedAtMs: Date.now(),
+      running: true,
+    };
+    set({ activeTimer: nextTimer });
+    void dataService.saveActiveTimer(nextTimer);
   },
 
-  discardTimer: () => set({ activeTimer: null }),
+  discardTimer: () => {
+    set({ activeTimer: null });
+    void dataService.saveActiveTimer(null);
+  },
 
   stopAndLogTimer: async (comment) => {
     const t = get().activeTimer;
     if (!t) return;
-    const runningExtra = t.running ? Math.floor((Date.now() - t.startedAtMs) / 1000) : 0;
+    const runningExtra = t.running
+      ? Math.max(0, Math.floor((Date.now() - t.startedAtMs) / 1000))
+      : 0;
     const totalSeconds = Math.max(60, t.accumulatedSeconds + runningExtra);
-    set({ activeTimer: null });
-    await get().addWorklog(t.issueKey, totalSeconds, comment ?? 'Tracked via JIRA Desktop Timer');
+    const pausedSnapshot: ActiveTimer = {
+      issueKey: t.issueKey,
+      startedAtMs: Date.now(),
+      accumulatedSeconds: t.accumulatedSeconds + runningExtra,
+      running: false,
+    };
+    set({ activeTimer: pausedSnapshot });
+    void dataService.saveActiveTimer(pausedSnapshot);
+
+    const ok = await get().addWorklog(
+      t.issueKey,
+      totalSeconds,
+      comment ?? 'Tracked via JIRA Desktop Timer'
+    );
+    if (ok) {
+      set((s) => {
+        if (s.activeTimer?.issueKey !== t.issueKey) return s;
+        const nextPaused = { ...s.pausedTimersByIssueKey };
+        delete nextPaused[t.issueKey];
+        return { activeTimer: null, pausedTimersByIssueKey: nextPaused };
+      });
+      void dataService.saveActiveTimer(null);
+    }
   },
 
   switchWorkspaceMode: async (mode) => {
+    clearAttachmentPreviewCache();
     if (mode === 'demo') {
       const demo = loadDemoDataset();
       await dataService.saveWorkspaceMode('demo');
@@ -2831,6 +3176,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         assetSchemas: demo.assetSchemas,
         assetObjectTypes: demo.assetObjectTypes,
         assetObjects: demo.assetObjects,
+        assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
         assetReferenceOptionsCache: {},
         assetsTotalCount: demo.assetObjects.length,
         assetsIsLast: true,
@@ -2839,6 +3185,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         serialAttributeNames: ['Serial Number'],
         issues: demo.issues,
         savedFilters: demo.savedFilters,
+        issueAssignableUsersByKey: {},
         selectedIssueKey: null,
         openTabs: [],
         activeTabId: WORKSPACE_TAB_ID,
@@ -2859,16 +3206,37 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
+    const cfg = await dataService.loadInitialConfig();
     await dataService.saveWorkspaceMode('live');
     set({
       workspaceMode: 'live',
-      openTabs: [],
-      activeTabId: WORKSPACE_TAB_ID,
-      selectedIssueKey: null,
+      users: [],
+      projects: [],
+      boards: [],
+      sprints: [],
+      serviceDesks: [],
+      queues: [],
       queueIssuesByQueueId: {},
       queueIssuesLoading: false,
       queuesRefreshing: false,
+      assetSchemas: [],
+      assetObjectTypes: [],
+      assetObjects: [],
+      assetTypeAttributes: {},
       assetReferenceOptionsCache: {},
+      assetsTotalCount: 0,
+      assetsIsLast: true,
+      assetsLoading: false,
+      assetsQueryLabel: null,
+      serialAttributeNames: [],
+      issues: [],
+      savedFilters: cfg.savedFilters ?? [],
+      issueAssignableUsersByKey: {},
+      openTabs: [],
+      activeTabId: WORKSPACE_TAB_ID,
+      selectedIssueKey: null,
+      selectedAssetId: null,
+      activeAssetSchemaId: null,
     });
     await get().syncLiveWorkspace();
   },
@@ -2886,16 +3254,27 @@ export const useAppStore = create<AppState>((set, get) => ({
       return testRes;
     }
 
-    const saved = await dataService.saveConnection({
-      siteUrl: input.siteUrl,
-      email: input.email,
-      apiToken: input.apiToken,
-      assetsWorkspaceId: input.assetsWorkspaceId || testRes.assetsWorkspaceId,
-      cloudId: testRes.cloudId,
-      connectedUser: testRes.user,
-    });
+    let saved: JiraConnectionConfig | null = null;
+    try {
+      saved = await dataService.saveConnection({
+        siteUrl: input.siteUrl,
+        email: input.email,
+        apiToken: input.apiToken,
+        assetsWorkspaceId: input.assetsWorkspaceId || testRes.assetsWorkspaceId,
+        cloudId: testRes.cloudId,
+        connectedUser: testRes.user,
+        allowPlaintextFallback: input.allowPlaintextFallback,
+      });
+    } catch (err: any) {
+      set({ isSyncing: false });
+      const msg = err?.message ?? 'Failed to save API token securely.';
+      get().pushToast({ type: 'error', title: 'Credential storage error', description: msg });
+      return { ok: false, error: msg };
+    }
     await dataService.saveWorkspaceMode('live');
 
+    clearAttachmentPreviewCache();
+    const cfg = await dataService.loadInitialConfig();
     set({
       connection: saved ?? {
         siteUrl: input.siteUrl,
@@ -2906,6 +3285,26 @@ export const useAppStore = create<AppState>((set, get) => ({
         hasStoredToken: true,
       },
       workspaceMode: 'live',
+      users: [],
+      projects: [],
+      boards: [],
+      sprints: [],
+      serviceDesks: [],
+      queues: [],
+      queueIssuesByQueueId: {},
+      assetSchemas: [],
+      assetObjectTypes: [],
+      assetObjects: [],
+      assetTypeAttributes: {},
+      assetReferenceOptionsCache: {},
+      issues: [],
+      savedFilters: cfg.savedFilters ?? [],
+      issueAssignableUsersByKey: {},
+      openTabs: [],
+      activeTabId: WORKSPACE_TAB_ID,
+      selectedIssueKey: null,
+      selectedAssetId: null,
+      activeAssetSchemaId: null,
     });
 
     await get().syncLiveWorkspace();
@@ -2943,37 +3342,97 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const nowIso = new Date().toISOString();
-    set((s) => ({
-      isSyncing: false,
-      lastSyncedAt: nowIso,
-      liveWatchLastCheckedAt: nowIso,
-      lastSyncError: null,
-      lastSyncWarnings: res.warnings ?? [],
-      currentUser: res.user ?? s.currentUser,
-      users: userMap.size > 0 ? Array.from(userMap.values()) : DEMO_USERS,
-      projects: res.projects,
-      issues: res.issues,
-      boards: res.boards,
-      sprints: res.sprints,
-      serviceDesks: res.serviceDesks,
-      queues: res.queues,
-      queueIssuesByQueueId: {},
-      queueIssuesLoading: false,
-      queuesRefreshing: false,
-      assetSchemas: res.assetSchemas,
-      assetObjectTypes: res.assetObjectTypes,
-      assetObjects: res.assetObjects,
-      assetReferenceOptionsCache: {},
-      assetsTotalCount: res.assetsTotalCount ?? res.assetObjects.length,
-      assetsIsLast:
-        (res.assetsTotalCount ?? res.assetObjects.length) <= res.assetObjects.length,
-      assetsLoading: false,
-      assetsQueryLabel: null,
-      serialAttributeNames: res.serialAttributeNames ?? [],
-      savedFilters: res.savedFilters.length > 0 ? res.savedFilters : s.savedFilters,
-      selectedAssetId: res.assetObjects[0]?.id ?? null,
-      activeAssetSchemaId: res.assetSchemas[0]?.id ?? null,
-    }));
+    set((s) => {
+      const incomingKeys = new Set(res.issues.map((i) => i.key));
+      const openTabIssueKeys = new Set(
+        s.openTabs
+          .filter((t) => t.kind === 'issue' && t.issueKey)
+          .map((t) => t.issueKey!)
+      );
+      if (s.selectedIssueKey) openTabIssueKeys.add(s.selectedIssueKey);
+      const queueKeys = new Set(
+        Object.values(s.queueIssuesByQueueId).flatMap((entry) => entry.issueKeys)
+      );
+
+      const retainedPrev = s.issues.filter(
+        (i) =>
+          incomingKeys.has(i.key) ||
+          openTabIssueKeys.has(i.key) ||
+          queueKeys.has(i.key)
+      );
+      const mergedIssues = mergeIssuesByKey(retainedPrev, res.issues);
+
+      const prevSchemaValid = Boolean(
+        s.activeAssetSchemaId &&
+          res.assetSchemas.some((sc) => sc.id === s.activeAssetSchemaId)
+      );
+      const nextActiveSchemaId = prevSchemaValid
+        ? s.activeAssetSchemaId
+        : res.assetSchemas[0]?.id ?? null;
+
+      const isViewingCustomSchema = Boolean(
+        prevSchemaValid &&
+          res.assetSchemas[0] &&
+          nextActiveSchemaId !== res.assetSchemas[0].id &&
+          s.assetObjects.length > 0
+      );
+      const isViewingAssetSearchOrCustom = Boolean(
+        isViewingCustomSchema || (s.assetsQueryLabel && s.assetObjects.length > 0)
+      );
+      const nextAssetObjects = isViewingAssetSearchOrCustom
+        ? s.assetObjects
+        : res.assetObjects;
+      const nextAssetsTotalCount = isViewingAssetSearchOrCustom
+        ? s.assetsTotalCount
+        : res.assetsTotalCount ?? res.assetObjects.length;
+      const nextAssetsIsLast = isViewingAssetSearchOrCustom
+        ? s.assetsIsLast
+        : (res.assetsTotalCount ?? res.assetObjects.length) <= res.assetObjects.length;
+
+      const prevSelectedAssetValid = Boolean(
+        s.selectedAssetId &&
+          nextAssetObjects.some((a) => a.id === s.selectedAssetId)
+      );
+      const nextSelectedAssetId = prevSelectedAssetValid
+        ? s.selectedAssetId
+        : nextAssetObjects[0]?.id ?? null;
+
+      const localFilters = s.savedFilters.filter((f) => f.id.startsWith('flt-'));
+      const mergedFilters = [
+        ...res.savedFilters,
+        ...localFilters.filter((lf) => !res.savedFilters.some((rf) => rf.id === lf.id)),
+      ];
+
+      return {
+        isSyncing: false,
+        lastSyncedAt: nowIso,
+        liveWatchLastCheckedAt: nowIso,
+        lastSyncError: null,
+        lastSyncWarnings: res.warnings ?? [],
+        currentUser: res.user ?? s.currentUser,
+        users: userMap.size > 0 ? Array.from(userMap.values()) : s.users,
+        projects: res.projects,
+        issues: mergedIssues,
+        boards: res.boards,
+        sprints: res.sprints,
+        serviceDesks: res.serviceDesks,
+        queues: res.queues,
+        queueIssuesLoading: false,
+        queuesRefreshing: false,
+        assetSchemas: res.assetSchemas,
+        assetObjectTypes: res.assetObjectTypes,
+        assetObjects: nextAssetObjects,
+        assetReferenceOptionsCache: {},
+        assetsTotalCount: nextAssetsTotalCount,
+        assetsIsLast: nextAssetsIsLast,
+        assetsLoading: false,
+        assetsQueryLabel: isViewingAssetSearchOrCustom ? s.assetsQueryLabel : null,
+        serialAttributeNames: res.serialAttributeNames ?? [],
+        savedFilters: mergedFilters,
+        selectedAssetId: nextSelectedAssetId,
+        activeAssetSchemaId: nextActiveSchemaId,
+      };
+    });
 
     get().pushToast({
       type: res.warnings.length > 0 ? 'warning' : 'success',
@@ -2983,6 +3442,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   disconnectLiveJira: async () => {
+    clearAttachmentPreviewCache();
     await dataService.clearConnection();
     const demo = loadDemoDataset();
     set({
@@ -3003,12 +3463,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: demo.assetSchemas,
       assetObjectTypes: demo.assetObjectTypes,
       assetObjects: demo.assetObjects,
+      assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
       assetReferenceOptionsCache: {},
       issues: demo.issues,
       savedFilters: demo.savedFilters,
+      issueAssignableUsersByKey: {},
       selectedIssueKey: null,
       openTabs: [],
       activeTabId: WORKSPACE_TAB_ID,
+      selectedAssetId: demo.assetObjects[0]?.id ?? null,
+      activeAssetSchemaId: demo.assetSchemas[0]?.id ?? null,
     });
     get().pushToast({
       type: 'info',
@@ -3018,6 +3482,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   resetDemoData: () => {
+    clearAttachmentPreviewCache();
     const fresh = resetDemoDatasetStorage();
     set({
       workspaceMode: 'demo',
@@ -3034,6 +3499,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: fresh.assetSchemas,
       assetObjectTypes: fresh.assetObjectTypes,
       assetObjects: fresh.assetObjects,
+      assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
       assetReferenceOptionsCache: {},
       issues: fresh.issues,
       savedFilters: fresh.savedFilters,

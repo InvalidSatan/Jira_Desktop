@@ -1,17 +1,22 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  JiraCloudClient,
+  buildAssetCreateAttributesPayload,
   buildReferenceAqlCandidates,
   buildSerialAqlCandidates,
   classifyGadgetKind,
+  computeRetryDelayMs,
+  discoverFieldsFromCatalog,
   ensureBoundedJql,
   isAllowedJiraAttachmentUrl,
   mapIssueType,
   mapJiraAttachment,
   mergeDeduplicatedIssues,
   normalizeSiteUrl,
+  pMapLimit,
   shouldSendAuthOnRedirect,
 } from '../../electron/jiraCloudClient';
-import type { Issue } from '../shared/types';
+import type { AssetTypeAttributeDef, Issue } from '../shared/types';
 
 describe('JiraCloudClient URL & bounded JQL helpers', () => {
   it('normalizes Jira Cloud URLs to clean origin without extra paths', () => {
@@ -236,12 +241,15 @@ describe('mergeDeduplicatedIssues', () => {
 });
 
 describe('mapIssueType', () => {
-  it('detects Epic issue types case-insensitively and across custom variants', () => {
+  it('preserves custom issue types while normalizing canonical casing and defaults', () => {
     expect(mapIssueType('Epic')).toBe('Epic');
     expect(mapIssueType('EPIC')).toBe('Epic');
     expect(mapIssueType('Initiative / Epic')).toBe('Epic');
     expect(mapIssueType('Sub-task')).toBe('Subtask');
-    expect(mapIssueType('UnknownCustomType')).toBe('Task');
+    expect(mapIssueType('Problem')).toBe('Problem');
+    expect(mapIssueType('UnknownCustomType')).toBe('UnknownCustomType');
+    expect(mapIssueType('')).toBe('Task');
+    expect(mapIssueType(undefined)).toBe('Task');
   });
 });
 
@@ -291,5 +299,244 @@ describe('Jira attachment helpers', () => {
     expect(
       shouldSendAuthOnRedirect('https://api.media.atlassian.com/file/uuid/binary?token=xyz', siteUrl)
     ).toBe(false);
+  });
+});
+
+describe('discoverFieldsFromCatalog', () => {
+  it('discovers Agile, JSM, and Assets custom field IDs dynamically', () => {
+    const discovered = discoverFieldsFromCatalog([
+      {
+        id: 'customfield_10500',
+        name: 'Sprint',
+        schema: { custom: 'com.pyxis.greenhopper.jira:gh-sprint' },
+      },
+      {
+        id: 'customfield_10501',
+        name: 'Story point estimate',
+        schema: { type: 'number', custom: 'com.pyxis.greenhopper.jira:jsw-story-points' },
+      },
+      {
+        id: 'customfield_10502',
+        name: 'Story Points',
+        schema: { type: 'number', custom: 'com.atlassian.jira.plugin.system.customfieldtypes:float' },
+      },
+      {
+        id: 'customfield_10503',
+        name: 'Target start',
+        schema: { type: 'date', custom: 'com.atlassian.jpo:jpo-custom-field-baseline-start' },
+      },
+      {
+        id: 'customfield_10504',
+        name: 'Epic Link',
+        schema: { custom: 'com.pyxis.greenhopper.jira:gh-epic-link' },
+      },
+      {
+        id: 'customfield_10505',
+        name: 'Request Type',
+        schema: { custom: 'com.atlassian.servicedesk:vp-origin' },
+      },
+      {
+        id: 'customfield_10506',
+        name: 'Impacted Device',
+        schema: { custom: 'com.riadalabs.jira.plugins.insight:rlabs-customfield-default-object' },
+      },
+      {
+        id: 'customfield_10507',
+        name: 'Secondary Assets',
+        schema: { custom: 'com.atlassian.jira.plugins.cmdb:cmdb-object-cftype' },
+      },
+    ]);
+
+    expect(discovered.sprintFieldId).toBe('customfield_10500');
+    expect(discovered.storyPointsFieldId).toBe('customfield_10502');
+    expect(discovered.storyPointsFieldIds).toEqual([
+      'customfield_10502',
+      'customfield_10501',
+      'customfield_10016',
+    ]);
+    expect(discovered.startDateFieldId).toBe('customfield_10503');
+    expect(discovered.epicLinkFieldId).toBe('customfield_10504');
+    expect(discovered.requestTypeFieldId).toBe('customfield_10505');
+    expect(discovered.assetFieldIds).toEqual(['customfield_10506', 'customfield_10507']);
+  });
+
+  it('falls back to a date field named Start date when no baseline-start plugin field exists', () => {
+    const discovered = discoverFieldsFromCatalog([
+      {
+        id: 'customfield_10600',
+        name: 'Start date',
+        schema: { type: 'date' },
+      },
+    ]);
+
+    expect(discovered.startDateFieldId).toBe('customfield_10600');
+  });
+});
+
+describe('computeRetryDelayMs & pMapLimit', () => {
+  it('computes bounded retry delays from Retry-After headers and exponential backoff', () => {
+    expect(computeRetryDelayMs(0, '2')).toBe(2000);
+    expect(computeRetryDelayMs(0, '0.1')).toBe(250);
+    expect(computeRetryDelayMs(0, '60')).toBe(15_000);
+    expect(computeRetryDelayMs(0)).toBe(400);
+    expect(computeRetryDelayMs(2)).toBe(1600);
+    expect(computeRetryDelayMs(10)).toBe(8000);
+  });
+
+  it('bounds concurrent async workers and preserves input result ordering', async () => {
+    let active = 0;
+    let peak = 0;
+    const delays = [40, 5, 30, 10, 20, 5, 15];
+
+    const out = await pMapLimit(delays, 3, async (ms, idx) => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      active--;
+      return `${idx}:${ms}`;
+    });
+
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(out).toEqual(delays.map((ms, idx) => `${idx}:${ms}`));
+  });
+});
+
+describe('buildAssetCreateAttributesPayload', () => {
+  it('maps Name, Status option IDs, Owner, and editable custom attributes', () => {
+    const defs: AssetTypeAttributeDef[] = [
+      {
+        id: '10',
+        objectTypeId: '5',
+        name: 'Name',
+        kind: 'text',
+        editable: true,
+        required: true,
+        multiValue: false,
+      },
+      {
+        id: '11',
+        objectTypeId: '5',
+        name: 'Status',
+        kind: 'status',
+        editable: true,
+        required: false,
+        multiValue: false,
+        statusOptions: [
+          { id: '1', name: 'Operational' },
+          { id: '2', name: 'Maintenance' },
+        ],
+      },
+      {
+        id: '12',
+        objectTypeId: '5',
+        name: 'Owner',
+        kind: 'user',
+        editable: true,
+        required: false,
+        multiValue: false,
+      },
+      {
+        id: '13',
+        objectTypeId: '5',
+        name: 'Serial Number',
+        kind: 'text',
+        editable: true,
+        required: false,
+        multiValue: false,
+      },
+      {
+        id: '14',
+        objectTypeId: '5',
+        name: 'Created',
+        kind: 'date',
+        editable: false,
+        required: false,
+        multiValue: false,
+      },
+    ];
+
+    const payload = buildAssetCreateAttributesPayload(
+      {
+        schemaId: '1',
+        objectTypeId: '5',
+        label: 'MBP-16-0042',
+        status: 'Maintenance',
+        ownerAccountId: 'acc-99',
+        attributes: [
+          { attributeId: '13', name: 'Serial Number', type: 'text', value: 'C02XYZ', rawValues: ['C02XYZ'] },
+          { attributeId: '14', name: 'Created', type: 'date', value: '2026-01-01', rawValues: ['2026-01-01'] },
+        ],
+        references: [],
+      },
+      defs
+    );
+
+    expect(payload).toEqual([
+      { objectTypeAttributeId: '10', objectAttributeValues: [{ value: 'MBP-16-0042' }] },
+      { objectTypeAttributeId: '11', objectAttributeValues: [{ value: '2' }] },
+      { objectTypeAttributeId: '12', objectAttributeValues: [{ value: 'acc-99' }] },
+      { objectTypeAttributeId: '13', objectAttributeValues: [{ value: 'C02XYZ' }] },
+    ]);
+  });
+});
+
+describe('JiraCloudClient retry handling', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('retries HTTP 429 responses using Retry-After and succeeds on recovery', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ errorMessages: ['Rate limited'] }), {
+          status: 429,
+          headers: { 'Retry-After': '0.1', 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            transitions: [{ id: '31', name: 'In Progress', to: { id: '3', name: 'In Progress' } }],
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        )
+      );
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    const transitions = await client.getTransitions('PROJ-1');
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0]?.id).toBe('31');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry non-idempotent POST requests on 503', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ errorMessages: ['Service unavailable'] }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    await expect(client.createSprint({ boardId: '10', name: 'Sprint 42' })).rejects.toThrow(/503/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

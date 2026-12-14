@@ -599,6 +599,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     connection,
     activeTimer,
     transitionIssueStatus,
+    moveIssueToSprint,
     updateIssue,
     updateIssueCustomField,
     addComment,
@@ -639,6 +640,8 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
   const [uploadingAttachments, setUploadingAttachments] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
+  const [storyPointsDraft, setStoryPointsDraft] = useState<string>('');
+  const skipStoryPointsBlurRef = useRef(false);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const uploadFilesRef = useRef<(files: File[], isClipboardScreenshot?: boolean) => Promise<void>>(
@@ -652,6 +655,12 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
         issue.requestType ||
         issueProject?.projectTypeKey === 'service_desk')
   );
+
+  useEffect(() => {
+    setStoryPointsDraft(
+      issue?.storyPoints !== undefined ? String(issue.storyPoints) : ''
+    );
+  }, [issue?.key, issue?.storyPoints]);
 
   useEffect(() => {
     if (!issue) return;
@@ -1295,7 +1304,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                         key={asset.id}
                         type="button"
                         onClick={() => {
-                          linkAssetToIssue(issue.key, asset.id);
+                          void linkAssetToIssue(issue.key, asset.id);
                           setAssetPickerOpen(false);
                         }}
                         className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs hover:bg-hover"
@@ -1340,7 +1349,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                         <AssetStatusBadge status={asset.status} />
                         <button
                           type="button"
-                          onClick={() => unlinkAssetFromIssue(issue.key, asset.id)}
+                          onClick={() => void unlinkAssetFromIssue(issue.key, asset.id)}
                           title="Unlink asset"
                           className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-rose-400"
                         >
@@ -1545,7 +1554,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                           <input
                             type="checkbox"
                             checked={isDone}
-                            onChange={() => toggleSubtask(issue.key, sub.id)}
+                            onChange={() => void toggleSubtask(issue.key, sub.id)}
                             className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
                           />
                           <span className="font-mono text-[11px] text-txt-muted shrink-0">
@@ -1572,7 +1581,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  addSubtask(issue.key, newSubtask);
+                  void addSubtask(issue.key, newSubtask);
                   setNewSubtask('');
                 }}
                 className="flex items-center gap-2 pt-1"
@@ -2031,9 +2040,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                       <select
                         value={issue.sprintId ?? ''}
                         onChange={(e) =>
-                          void updateIssue(issue.key, {
-                            sprintId: e.target.value || undefined,
-                          })
+                          void moveIssueToSprint(issue.key, e.target.value || undefined)
                         }
                         className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
                       >
@@ -2096,12 +2103,39 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                       type="number"
                       min={0}
                       max={100}
-                      value={issue.storyPoints ?? ''}
-                      onChange={(e) =>
-                        void updateIssue(issue.key, {
-                          storyPoints: e.target.value === '' ? undefined : Number(e.target.value),
-                        })
-                      }
+                      value={storyPointsDraft}
+                      onChange={(e) => setStoryPointsDraft(e.target.value)}
+                      onBlur={() => {
+                        if (skipStoryPointsBlurRef.current) {
+                          skipStoryPointsBlurRef.current = false;
+                          return;
+                        }
+                        const trimmed = storyPointsDraft.trim();
+                        const parsed = trimmed === '' ? undefined : Number(trimmed);
+                        if (parsed !== undefined && (!Number.isFinite(parsed) || parsed < 0)) {
+                          setStoryPointsDraft(
+                            issue.storyPoints !== undefined ? String(issue.storyPoints) : ''
+                          );
+                          return;
+                        }
+                        const bounded = parsed !== undefined ? Math.min(100, parsed) : undefined;
+                        if (bounded !== issue.storyPoints) {
+                          void updateIssue(issue.key, { storyPoints: bounded });
+                        }
+                        setStoryPointsDraft(bounded !== undefined ? String(bounded) : '');
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.currentTarget.blur();
+                        } else if (e.key === 'Escape') {
+                          skipStoryPointsBlurRef.current = true;
+                          setStoryPointsDraft(
+                            issue.storyPoints !== undefined ? String(issue.storyPoints) : ''
+                          );
+                          e.currentTarget.blur();
+                        }
+                      }}
                       placeholder="—"
                       className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
                     />

@@ -1,6 +1,7 @@
 import { createDemoDataset, type DemoDataset } from '../data/demoData';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../shared/liveWatchConfig';
 import type {
+  ActiveTimer,
   AppConfigSnapshot,
   AppPreferences,
   AssetObject,
@@ -26,7 +27,10 @@ import type {
   LiveWorkspaceSyncResult,
   SaveAttachmentResult,
   SavedAssetSearch,
+  SavedFilter,
   ServiceQueue,
+  Sprint,
+  SubtaskRef,
   UserRef,
   WorklogEntry,
   WorkspaceMode,
@@ -36,6 +40,8 @@ const DEMO_STORAGE_KEY = 'jira-desktop-demo-dataset-v1';
 const BROWSER_PREFS_KEY = 'jira-desktop-prefs-v1';
 const BROWSER_DASHBOARDS_KEY = 'jira-desktop-dashboards-v1';
 const BROWSER_ASSET_SEARCHES_KEY = 'jira-desktop-asset-searches-v1';
+const BROWSER_SAVED_FILTERS_KEY = 'jira-desktop-saved-filters-v1';
+const BROWSER_ACTIVE_TIMER_KEY = 'jira-desktop-active-timer-v1';
 
 const DEFAULT_PREFERENCES: AppPreferences = {
   theme: 'dark',
@@ -110,6 +116,10 @@ export const dataService = {
       const importedDashboards = rawDash ? (JSON.parse(rawDash) as ImportedDashboard[]) : [];
       const rawSearches = localStorage.getItem(BROWSER_ASSET_SEARCHES_KEY);
       const savedAssetSearches = rawSearches ? (JSON.parse(rawSearches) as SavedAssetSearch[]) : [];
+      const rawFilters = localStorage.getItem(BROWSER_SAVED_FILTERS_KEY);
+      const savedFilters = rawFilters ? (JSON.parse(rawFilters) as SavedFilter[]) : [];
+      const rawTimer = localStorage.getItem(BROWSER_ACTIVE_TIMER_KEY);
+      const activeTimer = rawTimer ? (JSON.parse(rawTimer) as ActiveTimer | null) : null;
       return {
         preferences: prefs,
         connection: null,
@@ -117,6 +127,8 @@ export const dataService = {
         dpapiAvailable: false,
         importedDashboards: Array.isArray(importedDashboards) ? importedDashboards : [],
         savedAssetSearches: Array.isArray(savedAssetSearches) ? savedAssetSearches : [],
+        savedFilters: Array.isArray(savedFilters) ? savedFilters : [],
+        activeTimer: activeTimer && typeof activeTimer.issueKey === 'string' ? activeTimer : null,
       };
     } catch {
       return {
@@ -126,6 +138,8 @@ export const dataService = {
         dpapiAvailable: false,
         importedDashboards: [],
         savedAssetSearches: [],
+        savedFilters: [],
+        activeTimer: null,
       };
     }
   },
@@ -151,6 +165,36 @@ export const dataService = {
     }
     try {
       localStorage.setItem(BROWSER_ASSET_SEARCHES_KEY, JSON.stringify(searches));
+    } catch {
+      // ignore
+    }
+  },
+
+  async saveFilters(filters: SavedFilter[]): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.config.saveFilters(filters);
+      return;
+    }
+    try {
+      localStorage.setItem(BROWSER_SAVED_FILTERS_KEY, JSON.stringify(filters));
+    } catch {
+      // ignore
+    }
+  },
+
+  async saveActiveTimer(timer: ActiveTimer | null): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      await bridge.config.saveActiveTimer(timer);
+      return;
+    }
+    try {
+      if (timer) {
+        localStorage.setItem(BROWSER_ACTIVE_TIMER_KEY, JSON.stringify(timer));
+      } else {
+        localStorage.removeItem(BROWSER_ACTIVE_TIMER_KEY);
+      }
     } catch {
       // ignore
     }
@@ -200,6 +244,7 @@ export const dataService = {
     assetsWorkspaceId?: string;
     cloudId?: string;
     connectedUser?: UserRef;
+    allowPlaintextFallback?: boolean;
   }): Promise<JiraConnectionConfig | null> {
     const bridge = getElectronBridge();
     if (!bridge) return null;
@@ -237,11 +282,18 @@ export const dataService = {
 
   async searchIssuesLive(
     jql: string,
-    maxResults = 100
-  ): Promise<{ ok: boolean; issues: Issue[]; error?: string }> {
+    maxResults = 100,
+    nextPageToken?: string
+  ): Promise<{
+    ok: boolean;
+    issues: Issue[];
+    nextPageToken?: string;
+    isLast?: boolean;
+    error?: string;
+  }> {
     const bridge = getElectronBridge();
-    if (!bridge) return { ok: false, issues: [], error: 'Not in Electron runtime.' };
-    return bridge.jira.searchIssues(jql, maxResults);
+    if (!bridge) return { ok: false, issues: [], isLast: true, error: 'Not in Electron runtime.' };
+    return bridge.jira.searchIssues(jql, maxResults, nextPageToken);
   },
 
   async pollUpdatesLive(
@@ -409,13 +461,14 @@ export const dataService = {
   async getQueueIssuesLive(
     serviceDeskId: string,
     queueId: string,
-    maxResults = 100
+    maxResults = 100,
+    start = 0
   ): Promise<{ ok: boolean; issues: Issue[]; total: number; isLastPage: boolean; error?: string }> {
     const bridge = getElectronBridge();
     if (!bridge) {
       return { ok: false, issues: [], total: 0, isLastPage: true, error: 'Not in Electron runtime.' };
     }
-    return bridge.jira.getQueueIssues(serviceDeskId, queueId, maxResults);
+    return bridge.jira.getQueueIssues(serviceDeskId, queueId, maxResults, start);
   },
 
   async refreshQueuesLive(
@@ -433,6 +486,60 @@ export const dataService = {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
     return bridge.jira.moveIssuesToSprint(sprintId, issueKeys);
+  },
+
+  async moveIssuesToBacklogLive(issueKeys: string[]): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.moveIssuesToBacklog(issueKeys);
+  },
+
+  async createSprintLive(input: {
+    boardId: string;
+    name: string;
+    goal?: string;
+    startDate?: string;
+    endDate?: string;
+  }): Promise<{ ok: boolean; sprint?: Sprint; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.createSprint(input);
+  },
+
+  async updateSprintLive(
+    sprintId: string,
+    patch: {
+      name?: string;
+      state?: 'active' | 'closed' | 'future';
+      goal?: string;
+      startDate?: string;
+      endDate?: string;
+    }
+  ): Promise<{ ok: boolean; sprint?: Sprint; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.updateSprint(sprintId, patch);
+  },
+
+  async createSubtaskLive(
+    parentKey: string,
+    projectKey: string,
+    summary: string
+  ): Promise<{ ok: boolean; subtask?: SubtaskRef; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.createSubtask(parentKey, projectKey, summary);
+  },
+
+  async updateIssueAssetsLive(
+    issueKey: string,
+    fieldKey: string | undefined,
+    assetIds: string[],
+    workspaceId?: string
+  ): Promise<{ ok: boolean; issue?: Issue; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.updateIssueAssets(issueKey, fieldKey, assetIds, workspaceId);
   },
 
   async listDashboardsLive(): Promise<{

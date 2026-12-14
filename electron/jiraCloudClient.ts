@@ -154,7 +154,248 @@ export function shouldSendAuthOnRedirect(nextUrl: string, siteUrl: string): bool
   }
 }
 
+export async function pMapLimit<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  const runWorker = async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+  return results;
+}
+
+export function computeRetryDelayMs(
+  attempt: number,
+  retryAfterHeader?: string | null
+): number {
+  if (retryAfterHeader) {
+    const trimmed = retryAfterHeader.trim();
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const secs = Number(trimmed);
+      if (Number.isFinite(secs) && secs > 0) {
+        return Math.min(Math.max(Math.round(secs * 1000), 250), 15_000);
+      }
+    }
+    const dateMs = Date.parse(trimmed);
+    if (!Number.isNaN(dateMs)) {
+      const delta = dateMs - Date.now();
+      if (delta > 0) {
+        return Math.min(Math.max(delta, 250), 15_000);
+      }
+    }
+  }
+  return Math.min(400 * Math.pow(2, attempt), 8_000);
+}
+
+export interface DiscoveredJiraFields {
+  sprintFieldId: string;
+  storyPointsFieldId: string;
+  storyPointsFieldIds: string[];
+  startDateFieldId: string;
+  epicLinkFieldId: string;
+  requestTypeFieldId: string;
+  assetFieldIds: string[];
+}
+
+const DEFAULT_DISCOVERED_FIELDS: DiscoveredJiraFields = {
+  sprintFieldId: 'customfield_10020',
+  storyPointsFieldId: 'customfield_10016',
+  storyPointsFieldIds: ['customfield_10016'],
+  startDateFieldId: 'customfield_10015',
+  epicLinkFieldId: 'customfield_10014',
+  requestTypeFieldId: 'customfield_10010',
+  assetFieldIds: [],
+};
+
+export function discoverFieldsFromCatalog(rawFields: any[]): DiscoveredJiraFields {
+  const fields = Array.isArray(rawFields) ? rawFields : [];
+
+  let sprintFieldId = DEFAULT_DISCOVERED_FIELDS.sprintFieldId;
+  let startDateFieldId = DEFAULT_DISCOVERED_FIELDS.startDateFieldId;
+  let epicLinkFieldId = DEFAULT_DISCOVERED_FIELDS.epicLinkFieldId;
+  let requestTypeFieldId = DEFAULT_DISCOVERED_FIELDS.requestTypeFieldId;
+
+  const spCandidates: Array<{ id: string; rank: number }> = [];
+  const assetFieldIds: string[] = [];
+  const seenAssets = new Set<string>();
+  let foundSprint = false;
+  let foundBaselineStart = false;
+  let foundStartByName = false;
+  let foundEpicLink = false;
+  let foundRequestType = false;
+
+  for (const f of fields) {
+    if (!f || !f.id) continue;
+    const id = String(f.id);
+    const name = String(f.name ?? '').trim();
+    const lowerName = name.toLowerCase();
+    const schemaType = String(f.schema?.type ?? '').toLowerCase();
+    const schemaCustom = String(f.schema?.custom ?? '').toLowerCase();
+
+    if (!foundSprint && schemaCustom.includes('gh-sprint')) {
+      sprintFieldId = id;
+      foundSprint = true;
+    }
+
+    if (schemaType === 'number' && /story\s*points?/i.test(name)) {
+      const rank =
+        lowerName === 'story points'
+          ? 0
+          : lowerName === 'story point estimate'
+          ? 1
+          : 2;
+      spCandidates.push({ id, rank });
+    }
+
+    if (schemaCustom.includes('jpo-custom-field-baseline-start')) {
+      startDateFieldId = id;
+      foundBaselineStart = true;
+    } else if (!foundBaselineStart && !foundStartByName && schemaType === 'date' && lowerName === 'start date') {
+      startDateFieldId = id;
+      foundStartByName = true;
+    }
+
+    if (!foundEpicLink && schemaCustom.includes('gh-epic-link')) {
+      epicLinkFieldId = id;
+      foundEpicLink = true;
+    }
+
+    if (
+      !foundRequestType &&
+      (schemaCustom.includes('vp-origin') || schemaCustom.includes('sd-customerrequesttype'))
+    ) {
+      requestTypeFieldId = id;
+      foundRequestType = true;
+    }
+
+    if (/cmdb|insight|assets/i.test(schemaCustom) && !/sla|organization/i.test(schemaCustom)) {
+      if (!seenAssets.has(id)) {
+        seenAssets.add(id);
+        assetFieldIds.push(id);
+      }
+    }
+  }
+
+  spCandidates.sort((a, b) => a.rank - b.rank);
+  const storyPointsFieldIds: string[] = [];
+  const seenSp = new Set<string>();
+  for (const c of spCandidates) {
+    if (!seenSp.has(c.id)) {
+      seenSp.add(c.id);
+      storyPointsFieldIds.push(c.id);
+    }
+  }
+  if (!seenSp.has('customfield_10016')) {
+    storyPointsFieldIds.push('customfield_10016');
+  }
+
+  return {
+    sprintFieldId,
+    storyPointsFieldId: storyPointsFieldIds[0],
+    storyPointsFieldIds,
+    startDateFieldId,
+    epicLinkFieldId,
+    requestTypeFieldId,
+    assetFieldIds,
+  };
+}
+
+export function buildAssetCreateAttributesPayload(
+  input: CreateAssetInput,
+  defs: AssetTypeAttributeDef[]
+): Array<{ objectTypeAttributeId: string; objectAttributeValues: Array<{ value: string }> }> {
+  const byAttrId = new Map<string, string[]>();
+  const defById = new Map(defs.map((d) => [d.id, d]));
+
+  const pushValues = (attrId: string, values: string[], multiValue: boolean) => {
+    const clean = values.map((v) => v.trim()).filter(Boolean);
+    if (clean.length === 0) return;
+    if (!multiValue) {
+      byAttrId.set(attrId, [clean[0]]);
+      return;
+    }
+    const existing = byAttrId.get(attrId) ?? [];
+    for (const v of clean) {
+      if (!existing.includes(v)) existing.push(v);
+    }
+    byAttrId.set(attrId, existing);
+  };
+
+  const nameDef =
+    defs.find((d) => d.name.toLowerCase() === 'name') ??
+    defs.find((d) => d.required && d.kind === 'text');
+  if (nameDef && input.label.trim()) {
+    pushValues(nameDef.id, [input.label.trim()], false);
+  }
+
+  if (input.status) {
+    const statusDef = defs.find(
+      (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
+    );
+    if (statusDef) {
+      const matchedStatus = statusDef.statusOptions?.find(
+        (st) => st.name.toLowerCase() === input.status.toLowerCase()
+      );
+      pushValues(statusDef.id, [matchedStatus ? matchedStatus.id : input.status], false);
+    }
+  }
+
+  if (input.ownerAccountId) {
+    const ownerDef = defs.find(
+      (d) => d.kind === 'user' || /owner|assigned.?user/i.test(d.name)
+    );
+    if (ownerDef) {
+      pushValues(ownerDef.id, [input.ownerAccountId], ownerDef.multiValue);
+    }
+  }
+
+  for (const item of input.attributes ?? []) {
+    const def =
+      (item.attributeId ? defById.get(item.attributeId) : undefined) ??
+      defs.find((d) => d.name.toLowerCase() === item.name.toLowerCase());
+    if (!def || !def.editable) continue;
+    const rawList =
+      item.rawValues && item.rawValues.length > 0
+        ? item.rawValues
+        : [item.rawValue ?? item.value];
+    pushValues(def.id, rawList, def.multiValue);
+  }
+
+  for (const ref of input.references ?? []) {
+    if (!ref.targetObjectId) continue;
+    const def = defs.find(
+      (d) =>
+        d.kind === 'reference' &&
+        d.editable &&
+        d.name.toLowerCase() === ref.label.toLowerCase()
+    );
+    if (def) {
+      pushValues(def.id, [ref.targetObjectId], def.multiValue);
+    }
+  }
+
+  return Array.from(byAttrId.entries()).map(([objectTypeAttributeId, vals]) => ({
+    objectTypeAttributeId,
+    objectAttributeValues: vals.map((value) => ({ value })),
+  }));
+}
+
 export function mapIssueType(name?: string): IssueTypeName {
+  const trimmed = name?.trim() ?? '';
+  if (!trimmed) return 'Task';
+
   const valid: IssueTypeName[] = [
     'Epic',
     'Story',
@@ -165,15 +406,14 @@ export function mapIssueType(name?: string): IssueTypeName {
     'Change',
     'Subtask',
   ];
-  if (name && valid.includes(name as IssueTypeName)) {
-    return name as IssueTypeName;
+  const lower = trimmed.toLowerCase();
+  const exact = valid.find((v) => v.toLowerCase() === lower);
+  if (exact) return exact;
+  if (lower.includes('epic')) return 'Epic';
+  if (lower === 'sub-task' || lower.startsWith('sub-') || lower.includes('subtask')) {
+    return 'Subtask';
   }
-  if (name?.toLowerCase().includes('epic')) return 'Epic';
-  if (name?.toLowerCase().includes('sub')) return 'Subtask';
-  if (name?.toLowerCase().includes('incident')) return 'Incident';
-  if (name?.toLowerCase().includes('service')) return 'Service Request';
-  if (name?.toLowerCase().includes('change')) return 'Change';
-  return 'Task';
+  return trimmed;
 }
 
 function mapUser(raw: any): UserRef | undefined {
@@ -610,6 +850,8 @@ export class JiraCloudClient {
   private statusTypesCache: Array<{ id: string; name: string }> | null = null;
   private objectTypeAttrsCache = new Map<string, AssetTypeAttributeDef[]>();
   private cachedAccountId?: string;
+  private discoveredFields: DiscoveredJiraFields | null = null;
+  private discoveredFieldsPromise: Promise<DiscoveredJiraFields> | null = null;
 
   constructor(creds: JiraClientCredentials) {
     this.siteUrl = normalizeSiteUrl(creds.siteUrl);
@@ -627,27 +869,80 @@ export class JiraCloudClient {
       // keep raw
     }
 
-    const res = await fetch(url, {
-      ...init,
-      signal: AbortSignal.timeout(30000),
-      headers: {
-        Authorization: this.authHeader,
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        ...(init.headers ?? {}),
-      },
-    });
+    const method = (init.method ?? 'GET').toUpperCase();
+    const isIdempotent =
+      method === 'GET' ||
+      (method === 'POST' &&
+        (endpointLabel.endsWith('/search/jql') || endpointLabel.includes('/object/aql')));
 
-    const text = await res.text();
-    if (!res.ok) {
-      throw new Error(extractErrorMessage(res.status, text, endpointLabel));
+    for (let attempt = 0; attempt <= 3; attempt++) {
+      const res = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(30000),
+        headers: {
+          Authorization: this.authHeader,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          ...(init.headers ?? {}),
+        },
+      });
+
+      const shouldRetry =
+        attempt < 3 &&
+        (res.status === 429 ||
+          (isIdempotent && (res.status === 502 || res.status === 503 || res.status === 504)));
+
+      if (shouldRetry) {
+        const retryAfter =
+          typeof res.headers?.get === 'function' ? res.headers.get('retry-after') : null;
+        await res.text().catch(() => '');
+        const delayMs = computeRetryDelayMs(attempt, retryAfter);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+
+      const text = await res.text();
+      if (!res.ok) {
+        throw new Error(extractErrorMessage(res.status, text, endpointLabel));
+      }
+      if (!text) return {} as T;
+      return JSON.parse(text) as T;
     }
-    if (!text) return {} as T;
-    return JSON.parse(text) as T;
+
+    throw new Error(`Jira API request failed (${endpointLabel})`);
+  }
+
+  async ensureDiscoveredFields(): Promise<DiscoveredJiraFields> {
+    if (this.discoveredFields) return this.discoveredFields;
+    if (this.discoveredFieldsPromise) return this.discoveredFieldsPromise;
+
+    this.discoveredFieldsPromise = (async () => {
+      try {
+        const rawFields = await this.requestSite<any[]>('/rest/api/3/field');
+        const discovered = discoverFieldsFromCatalog(rawFields);
+        this.discoveredFields = discovered;
+        return discovered;
+      } catch {
+        const fallback = { ...DEFAULT_DISCOVERED_FIELDS };
+        this.discoveredFields = fallback;
+        return fallback;
+      } finally {
+        this.discoveredFieldsPromise = null;
+      }
+    })();
+
+    return this.discoveredFieldsPromise;
   }
 
   private async requestSite<T>(path: string, init: RequestInit = {}): Promise<T> {
     return this.requestJson<T>(`${this.siteUrl}${path}`, init);
+  }
+
+  getDiscoveredMetadata(): { cloudId?: string; assetsWorkspaceId?: string } {
+    return {
+      cloudId: this.cloudId,
+      assetsWorkspaceId: this.assetsWorkspaceId,
+    };
   }
 
   private async discoverMetadata(): Promise<{ cloudId?: string; assetsWorkspaceId?: string }> {
@@ -829,10 +1124,15 @@ export class JiraCloudClient {
       })
       .filter((x): x is IssueLink => x !== null);
 
-    const activeSprintRaw = Array.isArray(fields.customfield_10020)
-      ? fields.customfield_10020.find((sp: any) => sp.state === 'active') ?? fields.customfield_10020[0]
+    const df = this.discoveredFields ?? DEFAULT_DISCOVERED_FIELDS;
+    const rawSprintVal = fields[df.sprintFieldId] ?? fields.customfield_10020;
+    const activeSprintRaw = Array.isArray(rawSprintVal)
+      ? rawSprintVal.find((sp: any) => sp.state === 'active') ?? rawSprintVal[0]
+      : rawSprintVal && typeof rawSprintVal === 'object'
+      ? rawSprintVal
       : undefined;
 
+    const legacyEpicField = fields[df.epicLinkFieldId] ?? fields.customfield_10014;
     const epicKey =
       typeof fields.parent?.key === 'string' &&
       (fields.parent?.fields?.issuetype?.hierarchyLevel === 1 ||
@@ -840,8 +1140,8 @@ export class JiraCloudClient {
           .toLowerCase()
           .includes('epic'))
         ? fields.parent.key
-        : typeof fields.customfield_10014 === 'string'
-        ? fields.customfield_10014
+        : typeof legacyEpicField === 'string'
+        ? legacyEpicField
         : undefined;
 
     const mentionedMe = currentAccountId
@@ -854,6 +1154,7 @@ export class JiraCloudClient {
       : undefined;
 
     const resolution = fields.resolution?.name ? String(fields.resolution.name) : undefined;
+    const resolutionDate = fields.resolutiondate ? String(fields.resolutiondate) : undefined;
     const environment = fields.environment
       ? adfToPlainText(fields.environment) ||
         (typeof fields.environment === 'string' ? fields.environment : undefined)
@@ -865,8 +1166,9 @@ export class JiraCloudClient {
 
     let requestType: string | undefined;
     let serviceDeskId: string | undefined;
-    const jsmReq = fields.customfield_10010?.requestType
-      ? fields.customfield_10010
+    const candidateReqField = fields[df.requestTypeFieldId] ?? fields.customfield_10010;
+    const jsmReq = candidateReqField?.requestType
+      ? candidateReqField
       : Object.values(fields).find(
           (v: any) => v && typeof v === 'object' && v.requestType?.name
         );
@@ -878,6 +1180,55 @@ export class JiraCloudClient {
         serviceDeskId = String((jsmReq as any).requestType.serviceDeskId);
       } else if ((jsmReq as any).serviceDeskId) {
         serviceDeskId = String((jsmReq as any).serviceDeskId);
+      }
+    }
+
+    let storyPoints: number | undefined;
+    for (const spFieldId of df.storyPointsFieldIds) {
+      if (typeof fields[spFieldId] === 'number') {
+        storyPoints = fields[spFieldId];
+        break;
+      }
+    }
+
+    const rawStartDate = fields[df.startDateFieldId] ?? fields.customfield_10015;
+
+    const linkedAssetIdsSet = new Set<string>();
+    let assetFieldKey: string | undefined;
+    const extractIdsFromArray = (fieldKey: string, val: unknown) => {
+      if (!Array.isArray(val)) return;
+      let matched = false;
+      for (const item of val) {
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as Record<string, any>;
+        const rawId =
+          obj.objectId !== undefined
+            ? String(obj.objectId)
+            : typeof obj.id === 'string' && obj.id.includes(':')
+            ? obj.id.split(':').pop() ?? ''
+            : obj.objectKey && obj.id !== undefined
+            ? String(obj.id)
+            : '';
+        if (rawId.trim()) {
+          linkedAssetIdsSet.add(rawId.trim());
+          matched = true;
+        }
+      }
+      if (matched && !assetFieldKey) {
+        assetFieldKey = fieldKey;
+      }
+    };
+
+    for (const key of df.assetFieldIds) {
+      if (key in fields) {
+        if (!assetFieldKey) assetFieldKey = key;
+        extractIdsFromArray(key, fields[key]);
+      }
+    }
+    for (const [key, val] of Object.entries(fields)) {
+      if (!key.startsWith('customfield_')) continue;
+      if (Array.isArray(val) && val.some((x: any) => x && typeof x === 'object' && (x.objectId !== undefined || (x.objectKey && x.id !== undefined)))) {
+        extractIdsFromArray(key, val);
       }
     }
 
@@ -905,12 +1256,13 @@ export class JiraCloudClient {
       labels: Array.isArray(fields.labels) ? fields.labels.map(String) : [],
       created: String(fields.created ?? new Date().toISOString()),
       updated: String(fields.updated ?? new Date().toISOString()),
-      startDate: fields.customfield_10015 ? String(fields.customfield_10015) : undefined,
+      startDate: rawStartDate ? String(rawStartDate) : undefined,
       dueDate: fields.duedate ? String(fields.duedate) : undefined,
-      storyPoints: typeof fields.customfield_10016 === 'number' ? fields.customfield_10016 : undefined,
+      storyPoints,
       sprintId: activeSprintRaw?.id ? String(activeSprintRaw.id) : undefined,
       epicKey,
-      linkedAssetIds: [],
+      linkedAssetIds: Array.from(linkedAssetIdsSet),
+      assetFieldKey,
       comments,
       worklogs,
       subtasks,
@@ -920,6 +1272,7 @@ export class JiraCloudClient {
       requestType,
       components: components && components.length > 0 ? components : undefined,
       resolution,
+      resolutionDate,
       environment: environment || undefined,
       attachments: attachments && attachments.length > 0 ? attachments : undefined,
       originalEstimateSeconds,
@@ -929,46 +1282,58 @@ export class JiraCloudClient {
     };
   }
 
-  async searchIssues(jql: string, maxResults = 100, currentAccountId?: string): Promise<Issue[]> {
+  async searchIssuesPage(
+    jql: string,
+    maxResults = 100,
+    currentAccountId?: string,
+    initialPageToken?: string
+  ): Promise<{ issues: Issue[]; nextPageToken?: string; isLast: boolean }> {
+    const df = await this.ensureDiscoveredFields();
     const collected: Issue[] = [];
-    let nextPageToken: string | undefined;
+    let nextPageToken: string | undefined = initialPageToken;
+    let isLast = true;
     let guard = 0;
     const boundedJql = ensureBoundedJql(jql);
+    const dynamicFields = Array.from(
+      new Set([
+        'summary',
+        'description',
+        'status',
+        'priority',
+        'issuetype',
+        'assignee',
+        'reporter',
+        'project',
+        'labels',
+        'created',
+        'updated',
+        'duedate',
+        'comment',
+        'worklog',
+        'subtasks',
+        'issuelinks',
+        'parent',
+        'watches',
+        'components',
+        'resolution',
+        'resolutiondate',
+        'attachment',
+        'timetracking',
+        'environment',
+        df.requestTypeFieldId,
+        df.epicLinkFieldId,
+        df.startDateFieldId,
+        ...df.storyPointsFieldIds,
+        df.sprintFieldId,
+        ...df.assetFieldIds,
+      ])
+    );
 
     do {
       const body: Record<string, unknown> = {
         jql: boundedJql,
         maxResults: Math.min(maxResults - collected.length, 100),
-        fields: [
-          'summary',
-          'description',
-          'status',
-          'priority',
-          'issuetype',
-          'assignee',
-          'reporter',
-          'project',
-          'labels',
-          'created',
-          'updated',
-          'duedate',
-          'comment',
-          'worklog',
-          'subtasks',
-          'issuelinks',
-          'parent',
-          'watches',
-          'components',
-          'resolution',
-          'attachment',
-          'timetracking',
-          'environment',
-          'customfield_10010',
-          'customfield_10014',
-          'customfield_10015',
-          'customfield_10016',
-          'customfield_10020',
-        ],
+        fields: dynamicFields,
       };
       if (nextPageToken) body.nextPageToken = nextPageToken;
 
@@ -985,11 +1350,21 @@ export class JiraCloudClient {
         ? resp.issues.map((item) => this.normalizeIssue(item, currentAccountId))
         : [];
       collected.push(...batch);
-      nextPageToken = resp.isLast ? undefined : resp.nextPageToken;
+      isLast = Boolean(resp.isLast) || !resp.nextPageToken;
+      nextPageToken = isLast ? undefined : resp.nextPageToken;
       guard++;
     } while (nextPageToken && collected.length < maxResults && guard < 6);
 
-    return collected;
+    return {
+      issues: collected,
+      nextPageToken,
+      isLast: isLast || !nextPageToken,
+    };
+  }
+
+  async searchIssues(jql: string, maxResults = 100, currentAccountId?: string): Promise<Issue[]> {
+    const res = await this.searchIssuesPage(jql, maxResults, currentAccountId);
+    return res.issues;
   }
 
   async getTransitions(issueKey: string): Promise<IssueTransitionOption[]> {
@@ -1015,6 +1390,7 @@ export class JiraCloudClient {
   }
 
   async createIssue(input: CreateIssueInput): Promise<Issue> {
+    const df = await this.ensureDiscoveredFields();
     const fields: Record<string, unknown> = {
       project: { key: input.projectKey },
       issuetype: { name: input.issueType },
@@ -1033,10 +1409,48 @@ export class JiraCloudClient {
       fields.parent = { key: input.epicKey };
     }
 
-    const created = await this.requestSite<{ id: string; key: string }>('/rest/api/3/issue', {
-      method: 'POST',
-      body: JSON.stringify({ fields }),
-    });
+    const optionalKeys: string[] = [];
+    if (input.storyPoints !== undefined && Number.isFinite(input.storyPoints)) {
+      fields[df.storyPointsFieldId] = input.storyPoints;
+      optionalKeys.push(df.storyPointsFieldId);
+    }
+    if (input.linkedAssetIds.length > 0 && df.assetFieldIds[0]) {
+      const assetKey = df.assetFieldIds[0];
+      fields[assetKey] = input.linkedAssetIds.map((id) =>
+        this.assetsWorkspaceId
+          ? {
+              workspaceId: this.assetsWorkspaceId,
+              id: `${this.assetsWorkspaceId}:${id}`,
+              objectId: id,
+            }
+          : { objectId: id }
+      );
+      optionalKeys.push(assetKey);
+    }
+
+    let created: { id: string; key: string };
+    try {
+      created = await this.requestSite<{ id: string; key: string }>('/rest/api/3/issue', {
+        method: 'POST',
+        body: JSON.stringify({ fields }),
+      });
+    } catch (err: any) {
+      if (optionalKeys.length > 0 && String(err?.message ?? '').includes('HTTP 400')) {
+        for (const key of optionalKeys) {
+          delete fields[key];
+        }
+        created = await this.requestSite<{ id: string; key: string }>('/rest/api/3/issue', {
+          method: 'POST',
+          body: JSON.stringify({ fields }),
+        });
+      } else {
+        throw err;
+      }
+    }
+
+    if (input.sprintId) {
+      await this.moveIssuesToSprint(input.sprintId, [created.key]).catch(() => {});
+    }
 
     const fetched = await this.searchIssues(`key = "${created.key}"`, 1);
     if (fetched.length > 0) return fetched[0];
@@ -1045,6 +1459,7 @@ export class JiraCloudClient {
   }
 
   async updateIssue(issueKey: string, patch: Partial<Issue>): Promise<void> {
+    const df = await this.ensureDiscoveredFields();
     const fields: Record<string, unknown> = {};
     if (patch.summary !== undefined) fields.summary = patch.summary;
     if (patch.descriptionText !== undefined) fields.description = textToAdf(patch.descriptionText);
@@ -1061,10 +1476,10 @@ export class JiraCloudClient {
       fields.parent = patch.epicKey ? { key: patch.epicKey } : null;
     }
     if ('storyPoints' in patch) {
-      fields.customfield_10016 = patch.storyPoints ?? null;
+      fields[df.storyPointsFieldId] = patch.storyPoints ?? null;
     }
     if ('startDate' in patch) {
-      fields.customfield_10015 = patch.startDate || null;
+      fields[df.startDateFieldId] = patch.startDate || null;
     }
     if ('environment' in patch) {
       fields.environment = patch.environment ? textToAdf(patch.environment) : null;
@@ -1075,6 +1490,14 @@ export class JiraCloudClient {
         method: 'PUT',
         body: JSON.stringify({ fields }),
       });
+    }
+
+    if ('sprintId' in patch) {
+      if (patch.sprintId) {
+        await this.moveIssuesToSprint(patch.sprintId, [issueKey]);
+      } else {
+        await this.moveIssuesToBacklog([issueKey]);
+      }
     }
   }
 
@@ -1259,6 +1682,7 @@ export class JiraCloudClient {
   }
 
   async getIssueFull(issueKey: string): Promise<{ issue: Issue; assignableUsers: UserRef[] }> {
+    const df = await this.ensureDiscoveredFields();
     if (!this.cachedAccountId) {
       try {
         const meRaw = await this.requestSite<any>('/rest/api/3/myself');
@@ -1290,8 +1714,18 @@ export class JiraCloudClient {
       raw.names ?? {},
       raw.editmeta?.fields ?? {}
     );
-    issue.hasSprintField = Boolean(raw.editmeta?.fields?.customfield_10020);
-    issue.hasStoryPointsField = Boolean(raw.editmeta?.fields?.customfield_10016);
+    const editFields = raw.editmeta?.fields ?? {};
+    issue.hasSprintField = Boolean(editFields[df.sprintFieldId] ?? editFields.customfield_10020);
+    issue.hasStoryPointsField = df.storyPointsFieldIds.some((id) => Boolean(editFields[id]));
+    if (!issue.assetFieldKey) {
+      const matchedAssetField = Object.entries(editFields).find(([, meta]: [string, any]) => {
+        const custom = String(meta?.schema?.custom ?? '');
+        return /cmdb|insight|assets/i.test(custom) && !/sla|organization/i.test(custom);
+      });
+      if (matchedAssetField) {
+        issue.assetFieldKey = matchedAssetField[0];
+      }
+    }
     issue.detailsLoaded = true;
 
     const historiesRaw: any[] = raw.changelog?.histories ?? [];
@@ -1413,6 +1847,198 @@ export class JiraCloudClient {
       method: 'POST',
       body: JSON.stringify({ issues: issueKeys }),
     });
+  }
+
+  async moveIssuesToBacklog(issueKeys: string[]): Promise<void> {
+    await this.requestSite('/rest/agile/1.0/backlog/issue', {
+      method: 'POST',
+      body: JSON.stringify({ issues: issueKeys }),
+    });
+  }
+
+  async createSprint(input: {
+    boardId: string;
+    name: string;
+    goal?: string;
+    startDate?: string;
+    endDate?: string;
+  }): Promise<Sprint> {
+    const raw = await this.requestSite<any>('/rest/agile/1.0/sprint', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: input.name,
+        originBoardId: Number(input.boardId),
+        ...(input.goal ? { goal: input.goal } : {}),
+        ...(input.startDate ? { startDate: input.startDate } : {}),
+        ...(input.endDate ? { endDate: input.endDate } : {}),
+      }),
+    });
+    return {
+      id: String(raw.id),
+      name: String(raw.name ?? input.name),
+      state: raw.state === 'active' || raw.state === 'closed' ? raw.state : 'future',
+      goal: raw.goal ? String(raw.goal) : input.goal,
+      startDate: raw.startDate ? String(raw.startDate) : input.startDate,
+      endDate: raw.endDate ? String(raw.endDate) : input.endDate,
+      boardId: String(raw.originBoardId ?? input.boardId),
+    };
+  }
+
+  async updateSprint(
+    sprintId: string,
+    patch: {
+      name?: string;
+      state?: 'active' | 'closed' | 'future';
+      goal?: string;
+      startDate?: string;
+      endDate?: string;
+    }
+  ): Promise<Sprint> {
+    const encodedId = encodeURIComponent(sprintId);
+    const existing = await this.requestSite<any>(`/rest/agile/1.0/sprint/${encodedId}`);
+    const payload: Record<string, unknown> = {
+      name: patch.name ?? existing.name,
+    };
+    if (patch.state !== undefined) payload.state = patch.state;
+    if (patch.goal !== undefined) payload.goal = patch.goal;
+    if (patch.startDate !== undefined) payload.startDate = patch.startDate;
+    if (patch.endDate !== undefined) payload.endDate = patch.endDate;
+
+    const updated = await this.requestSite<any>(`/rest/agile/1.0/sprint/${encodedId}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+
+    return {
+      id: String(updated.id ?? sprintId),
+      name: String(updated.name ?? payload.name ?? ''),
+      state: updated.state === 'active' || updated.state === 'closed' ? updated.state : 'future',
+      goal: updated.goal ? String(updated.goal) : undefined,
+      startDate: updated.startDate ? String(updated.startDate) : undefined,
+      endDate: updated.endDate ? String(updated.endDate) : undefined,
+      boardId: String(updated.originBoardId ?? existing.originBoardId ?? ''),
+    };
+  }
+
+  async createSubtask(
+    parentKey: string,
+    projectKey: string,
+    summary: string
+  ): Promise<SubtaskRef> {
+    let subtaskType: { id?: string; name?: string } = { name: 'Sub-task' };
+    try {
+      const meta = await this.requestSite<{ issueTypes?: any[]; values?: any[] }>(
+        `/rest/api/3/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes`
+      );
+      const types = meta.issueTypes ?? meta.values ?? [];
+      const found = types.find((t: any) => t?.subtask === true);
+      if (found?.id) {
+        subtaskType = { id: String(found.id) };
+      } else if (found?.name) {
+        subtaskType = { name: String(found.name) };
+      }
+    } catch {
+      // fallback to Sub-task / Subtask
+    }
+
+    let created: { id: string; key: string };
+    try {
+      created = await this.requestSite<{ id: string; key: string }>('/rest/api/3/issue', {
+        method: 'POST',
+        body: JSON.stringify({
+          fields: {
+            project: { key: projectKey },
+            parent: { key: parentKey },
+            issuetype: subtaskType,
+            summary,
+          },
+        }),
+      });
+    } catch (err: any) {
+      if (subtaskType.name === 'Sub-task' && String(err?.message ?? '').includes('HTTP 400')) {
+        created = await this.requestSite<{ id: string; key: string }>('/rest/api/3/issue', {
+          method: 'POST',
+          body: JSON.stringify({
+            fields: {
+              project: { key: projectKey },
+              parent: { key: parentKey },
+              issuetype: { name: 'Subtask' },
+              summary,
+            },
+          }),
+        });
+      } else {
+        throw err;
+      }
+    }
+
+    try {
+      const fetched = await this.searchIssues(`key = "${created.key}"`, 1);
+      if (fetched[0]) {
+        return {
+          id: fetched[0].id,
+          key: fetched[0].key,
+          summary: fetched[0].summary,
+          status: fetched[0].status,
+          assignee: fetched[0].assignee,
+        };
+      }
+    } catch {
+      // fallback to constructed SubtaskRef
+    }
+
+    return {
+      id: String(created.id),
+      key: String(created.key),
+      summary,
+      status: { id: '1', name: 'To Do', category: 'todo' },
+    };
+  }
+
+  async updateIssueAssets(
+    issueKey: string,
+    fieldKey: string | undefined,
+    assetIds: string[],
+    workspaceId?: string
+  ): Promise<Issue> {
+    if (!workspaceId && !this.assetsWorkspaceId) {
+      await this.discoverMetadata();
+    }
+    const df = await this.ensureDiscoveredFields();
+    let targetFieldKey = fieldKey || df.assetFieldIds[0];
+
+    if (!targetFieldKey) {
+      const rawIssue = await this.requestSite<any>(
+        `/rest/api/3/issue/${encodeURIComponent(issueKey)}?expand=editmeta`
+      );
+      const editFields = rawIssue?.editmeta?.fields ?? {};
+      const matched = Object.entries(editFields).find(([, meta]: [string, any]) => {
+        const custom = String(meta?.schema?.custom ?? '');
+        return /cmdb|insight|assets/i.test(custom) && !/sla|organization/i.test(custom);
+      });
+      if (matched) {
+        targetFieldKey = matched[0];
+      }
+    }
+
+    if (!targetFieldKey) {
+      throw new Error('No editable Assets custom field found on this Jira issue screen.');
+    }
+
+    const wsId = workspaceId || this.assetsWorkspaceId;
+    const payload = assetIds.map((id) =>
+      wsId
+        ? { workspaceId: wsId, id: `${wsId}:${id}`, objectId: id }
+        : { objectId: id }
+    );
+
+    await this.requestSite(`/rest/api/3/issue/${encodeURIComponent(issueKey)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ fields: { [targetFieldKey]: payload } }),
+    });
+
+    const full = await this.getIssueFull(issueKey);
+    return full.issue;
   }
 
   private async loadSchemaAttributes(workspaceId: string, schemaId: string): Promise<void> {
@@ -1660,8 +2286,8 @@ export class JiraCloudClient {
           '/objectschema/list'
         );
         const schemas = schemasResp.values ?? [];
-        await Promise.all(
-          schemas.slice(0, 8).map((s) => this.loadSchemaAttributes(workspaceId, String(s.id)))
+        await pMapLimit(schemas.slice(0, 8), 5, (s) =>
+          this.loadSchemaAttributes(workspaceId, String(s.id))
         );
       } catch {
         // continue with fallback common attribute names
@@ -1677,18 +2303,16 @@ export class JiraCloudClient {
     const serialOrKeyCandidates = candidates.slice(0, Math.max(1, candidates.length - 1));
     const fallbackAnyAttr = candidates[candidates.length - 1];
 
-    await Promise.all(
-      serialOrKeyCandidates.map(async (ql) => {
-        try {
-          const res = await this.searchAssetsAql(workspaceId, ql, 0, 50, schemaId);
-          for (const obj of res.objects) {
-            merged.set(obj.id, obj);
-          }
-        } catch {
-          // Ignore invalid attribute name in a subset of schemas
+    await pMapLimit(serialOrKeyCandidates, 5, async (ql) => {
+      try {
+        const res = await this.searchAssetsAql(workspaceId, ql, 0, 50, schemaId);
+        for (const obj of res.objects) {
+          merged.set(obj.id, obj);
         }
-      })
-    );
+      } catch {
+        // Ignore invalid attribute name in a subset of schemas
+      }
+    });
 
     if (merged.size === 0 && fallbackAnyAttr) {
       try {
@@ -1883,17 +2507,26 @@ export class JiraCloudClient {
   }
 
   async listDashboards(): Promise<JiraDashboardSummary[]> {
-    let rawDashboards: any[] = [];
+    const rawDashboards: any[] = [];
     try {
-      const resp = await this.requestSite<{ values?: any[] }>(
-        '/rest/api/3/dashboard/search?maxResults=50&expand=description,owner,isFavourite'
-      );
-      rawDashboards = resp.values ?? [];
+      let startAt = 0;
+      let guard = 0;
+      let isLast = false;
+      do {
+        const resp = await this.requestSite<{ values?: any[]; isLast?: boolean }>(
+          `/rest/api/3/dashboard/search?startAt=${startAt}&maxResults=50&expand=description,owner,isFavourite`
+        );
+        const batch = resp.values ?? [];
+        rawDashboards.push(...batch);
+        isLast = Boolean(resp.isLast) || batch.length < 50;
+        startAt += batch.length;
+        guard += 1;
+      } while (!isLast && guard < 3);
     } catch {
       const resp = await this.requestSite<{ dashboards?: any[] }>(
         '/rest/api/3/dashboard?maxResults=50'
       );
-      rawDashboards = resp.dashboards ?? [];
+      rawDashboards.push(...(resp.dashboards ?? []));
     }
 
     return rawDashboards.map((d) => ({
@@ -1951,8 +2584,10 @@ export class JiraCloudClient {
       }
     };
 
-    const gadgets: ImportedDashboardGadget[] = await Promise.all(
-      rawGadgets.map(async (g): Promise<ImportedDashboardGadget> => {
+    const gadgets: ImportedDashboardGadget[] = await pMapLimit(
+      rawGadgets,
+      5,
+      async (g): Promise<ImportedDashboardGadget> => {
         const itemId = String(g.id);
         let config: Record<string, unknown> = {};
 
@@ -2039,7 +2674,7 @@ export class JiraCloudClient {
           rawConfig: Object.keys(config).length > 0 ? config : undefined,
           error,
         };
-      })
+      }
     );
 
     gadgets.sort((a, b) => a.position.row - b.position.row || a.position.column - b.position.column);
@@ -2176,20 +2811,24 @@ export class JiraCloudClient {
   }
 
   async createAssetObject(workspaceId: string, input: CreateAssetInput): Promise<AssetObject> {
-    const payload = {
-      objectTypeId: input.objectTypeId,
-      attributes: [
+    const defs = await this.getObjectTypeAttributes(workspaceId, input.objectTypeId);
+    let attributes = buildAssetCreateAttributesPayload(input, defs);
+    if (attributes.length === 0) {
+      attributes = [
         {
-          objectTypeAttributeId: 'Name',
+          objectTypeAttributeId: defs.find((d) => d.name.toLowerCase() === 'name')?.id ?? 'Name',
           objectAttributeValues: [{ value: input.label }],
         },
-      ],
-    };
+      ];
+    }
     const created = await this.requestAssets<any>(workspaceId, '/object/create', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        objectTypeId: input.objectTypeId,
+        attributes,
+      }),
     });
-    return this.normalizeAssetObject(created);
+    return this.normalizeAssetObject(created, input.schemaId);
   }
 
   async updateAssetObject(
@@ -2197,12 +2836,55 @@ export class JiraCloudClient {
     objectId: string,
     patch: Partial<AssetObject>
   ): Promise<void> {
-    await this.requestAssets(workspaceId, `/object/${encodeURIComponent(objectId)}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        label: patch.label,
-      }),
-    });
+    let objectTypeId = patch.objectTypeId;
+    if (!objectTypeId) {
+      const existing = await this.requestAssets<any>(
+        workspaceId,
+        `/object/${encodeURIComponent(objectId)}`
+      );
+      objectTypeId = String(existing?.objectType?.id ?? existing?.objectTypeId ?? '');
+    }
+    if (!objectTypeId) {
+      throw new Error('Could not resolve asset objectTypeId for update.');
+    }
+
+    const defs = await this.getObjectTypeAttributes(workspaceId, objectTypeId);
+    const attributes: Array<{
+      objectTypeAttributeId: string;
+      objectAttributeValues: Array<{ value: string }>;
+    }> = [];
+
+    if (patch.label !== undefined && patch.label.trim().length > 0) {
+      const nameDef = defs.find((d) => d.name.toLowerCase() === 'name');
+      if (nameDef) {
+        attributes.push({
+          objectTypeAttributeId: nameDef.id,
+          objectAttributeValues: [{ value: patch.label.trim() }],
+        });
+      }
+    }
+
+    if (patch.status !== undefined) {
+      const statusDef = defs.find(
+        (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
+      );
+      if (statusDef) {
+        const matchedStatus = statusDef.statusOptions?.find(
+          (st) => st.name.toLowerCase() === patch.status!.toLowerCase()
+        );
+        attributes.push({
+          objectTypeAttributeId: statusDef.id,
+          objectAttributeValues: [{ value: matchedStatus ? matchedStatus.id : patch.status }],
+        });
+      }
+    }
+
+    if (attributes.length > 0) {
+      await this.requestAssets(workspaceId, `/object/${encodeURIComponent(objectId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ objectTypeId, attributes }),
+      });
+    }
   }
 
   async getServiceDeskQueues(
@@ -2282,8 +2964,10 @@ export class JiraCloudClient {
   async getQueueIssues(
     serviceDeskId: string,
     queueId: string,
-    maxResults = 100
+    maxResults = 100,
+    initialStart = 0
   ): Promise<{ issues: Issue[]; total: number; isLastPage: boolean }> {
+    await this.ensureDiscoveredFields();
     if (!this.cachedAccountId) {
       try {
         const meRaw = await this.requestSite<any>('/rest/api/3/myself');
@@ -2304,7 +2988,7 @@ export class JiraCloudClient {
     ).catch(() => null);
 
     const collected: Issue[] = [];
-    let start = 0;
+    let start = Math.max(0, initialStart);
     let guard = 0;
     let isLastPage = true;
     let reportedTotal: number | undefined;
@@ -2341,35 +3025,33 @@ export class JiraCloudClient {
     const needSla = collected
       .filter((i) => i.status.category !== 'done' && (!i.slas || i.slas.length === 0))
       .slice(0, 15);
-    await Promise.all(
-      needSla.map(async (issue) => {
-        try {
-          const slaResp = await this.requestSite<{ values?: any[] }>(
-            `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/sla`
+    await pMapLimit(needSla, 5, async (issue) => {
+      try {
+        const slaResp = await this.requestSite<{ values?: any[] }>(
+          `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/sla`
+        );
+        if (Array.isArray(slaResp.values)) {
+          issue.slas = slaResp.values.map(
+            (s): SlaMetric => ({
+              id: String(s.id),
+              name: String(s.name),
+              ongoingCycle: s.ongoingCycle
+                ? {
+                    breached: Boolean(s.ongoingCycle.breached),
+                    paused: Boolean(s.ongoingCycle.paused),
+                    remainingMillis: Number(s.ongoingCycle.remainingTime?.millis ?? 0),
+                    goalMillis: Number(s.ongoingCycle.goalDuration?.millis ?? 0),
+                    elapsedMillis: Number(s.ongoingCycle.elapsedTime?.millis ?? 0),
+                    startedAtMs: Date.now(),
+                  }
+                : undefined,
+            })
           );
-          if (Array.isArray(slaResp.values)) {
-            issue.slas = slaResp.values.map(
-              (s): SlaMetric => ({
-                id: String(s.id),
-                name: String(s.name),
-                ongoingCycle: s.ongoingCycle
-                  ? {
-                      breached: Boolean(s.ongoingCycle.breached),
-                      paused: Boolean(s.ongoingCycle.paused),
-                      remainingMillis: Number(s.ongoingCycle.remainingTime?.millis ?? 0),
-                      goalMillis: Number(s.ongoingCycle.goalDuration?.millis ?? 0),
-                      elapsedMillis: Number(s.ongoingCycle.elapsedTime?.millis ?? 0),
-                      startedAtMs: Date.now(),
-                    }
-                  : undefined,
-              })
-            );
-          }
-        } catch {
-          // optional SLA enrichment
         }
-      })
-    );
+      } catch {
+        // optional SLA enrichment
+      }
+    });
 
     const queueMeta = await queueMetaPromise;
     const metaCount =
@@ -2381,10 +3063,10 @@ export class JiraCloudClient {
 
     const total =
       metaCount !== undefined
-        ? Math.max(metaCount, collected.length)
+        ? Math.max(metaCount, initialStart + collected.length)
         : isLastPage
-        ? collected.length
-        : Math.max(collected.length, reportedTotal ?? collected.length);
+        ? initialStart + collected.length
+        : Math.max(initialStart + collected.length, reportedTotal ?? initialStart + collected.length);
 
     return {
       issues: collected,
@@ -2401,7 +3083,10 @@ export class JiraCloudClient {
       if (user?.accountId) {
         this.cachedAccountId = user.accountId;
       }
-      const meta = await this.discoverMetadata();
+      const [meta] = await Promise.all([
+        this.discoverMetadata(),
+        this.ensureDiscoveredFields(),
+      ]);
 
       // Status ID -> Name catalog for resolving Agile board columns
       const statusNameById = new Map<string, string>();
@@ -2416,15 +3101,28 @@ export class JiraCloudClient {
         // optional
       }
 
-      // Projects (with fallback to /rest/api/3/project)
-      let rawProjects: any[] = [];
+      // Projects (paginated up to 5 pages = 250 projects, fallback to /rest/api/3/project)
+      const rawProjects: any[] = [];
       try {
-        const projResp = await this.requestSite<{ values?: any[] }>('/rest/api/3/project/search?maxResults=50');
-        rawProjects = projResp.values ?? [];
+        let pStart = 0;
+        let pGuard = 0;
+        let pIsLast = false;
+        do {
+          const projResp = await this.requestSite<{ values?: any[]; isLast?: boolean }>(
+            `/rest/api/3/project/search?startAt=${pStart}&maxResults=50`
+          );
+          const batch = projResp.values ?? [];
+          rawProjects.push(...batch);
+          pIsLast = Boolean(projResp.isLast) || batch.length < 50;
+          pStart += batch.length;
+          pGuard += 1;
+        } while (!pIsLast && pGuard < 5);
       } catch {
         try {
           const allProj = await this.requestSite<any[]>('/rest/api/3/project');
-          rawProjects = Array.isArray(allProj) ? allProj : [];
+          if (Array.isArray(allProj)) {
+            rawProjects.push(...allProj);
+          }
         } catch (err: any) {
           warnings.push(`Projects sync warning: ${err.message}`);
         }
@@ -2580,12 +3278,26 @@ export class JiraCloudClient {
         warnings.push('Could not load Jira saved filters.');
       }
 
-      // Agile Boards & Sprints
+      // Agile Boards & Sprints (paginated up to 2 pages, bounded concurrency)
       const boards: Board[] = [];
       const sprints: Sprint[] = [];
       try {
-        const boardsResp = await this.requestSite<{ values?: any[] }>('/rest/agile/1.0/board?maxResults=25');
-        for (const b of (boardsResp.values ?? []).slice(0, 8)) {
+        const rawBoards: any[] = [];
+        let bStart = 0;
+        let bGuard = 0;
+        let bIsLast = false;
+        do {
+          const boardsResp = await this.requestSite<{ values?: any[]; isLast?: boolean }>(
+            `/rest/agile/1.0/board?startAt=${bStart}&maxResults=50`
+          );
+          const batch = boardsResp.values ?? [];
+          rawBoards.push(...batch);
+          bIsLast = Boolean(boardsResp.isLast) || batch.length < 50;
+          bStart += batch.length;
+          bGuard += 1;
+        } while (!bIsLast && bGuard < 2);
+
+        const hydratedBoards = await pMapLimit(rawBoards.slice(0, 25), 5, async (b) => {
           let columns: Board['columns'] = [
             { name: 'To Do', statuses: ['To Do', 'Open', 'Backlog'] },
             { name: 'In Progress', statuses: ['In Progress', 'In Review'] },
@@ -2610,21 +3322,22 @@ export class JiraCloudClient {
             ? String(b.location.projectKey)
             : projects[0]?.key ?? 'PLAT';
 
-          boards.push({
+          const board: Board = {
             id: String(b.id),
             name: String(b.name),
             type: b.type === 'scrum' ? 'scrum' : 'kanban',
             projectKey: boardProjectKey,
             columns,
-          });
+          };
 
+          const boardSprints: Sprint[] = [];
           if (b.type === 'scrum') {
             try {
               const sprResp = await this.requestSite<{ values?: any[] }>(
                 `/rest/agile/1.0/board/${b.id}/sprint?state=active,future`
               );
               for (const s of sprResp.values ?? []) {
-                sprints.push({
+                boardSprints.push({
                   id: String(s.id),
                   name: String(s.name),
                   state: s.state === 'active' || s.state === 'closed' ? s.state : 'future',
@@ -2638,6 +3351,12 @@ export class JiraCloudClient {
               // ignore board without sprint support
             }
           }
+          return { board, boardSprints };
+        });
+
+        for (const entry of hydratedBoards) {
+          boards.push(entry.board);
+          sprints.push(...entry.boardSprints);
         }
       } catch {
         warnings.push('Agile boards API unavailable.');
@@ -2672,59 +3391,57 @@ export class JiraCloudClient {
           return bMine - aMine;
         })
         .slice(0, 20);
-      await Promise.all(
-        jsmIssues.map(async (issue) => {
-          try {
-            const slaResp = await this.requestSite<{ values?: any[] }>(
-              `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/sla`
+      await pMapLimit(jsmIssues, 5, async (issue) => {
+        try {
+          const slaResp = await this.requestSite<{ values?: any[] }>(
+            `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/sla`
+          );
+          if (Array.isArray(slaResp.values)) {
+            issue.slas = slaResp.values.map(
+              (s): SlaMetric => ({
+                id: String(s.id),
+                name: String(s.name),
+                ongoingCycle: s.ongoingCycle
+                  ? {
+                      breached: Boolean(s.ongoingCycle.breached),
+                      paused: Boolean(s.ongoingCycle.paused),
+                      remainingMillis: Number(s.ongoingCycle.remainingTime?.millis ?? 0),
+                      goalMillis: Number(s.ongoingCycle.goalDuration?.millis ?? 0),
+                      elapsedMillis: Number(s.ongoingCycle.elapsedTime?.millis ?? 0),
+                      startedAtMs: Date.now(),
+                    }
+                  : undefined,
+              })
             );
-            if (Array.isArray(slaResp.values)) {
-              issue.slas = slaResp.values.map(
-                (s): SlaMetric => ({
-                  id: String(s.id),
-                  name: String(s.name),
-                  ongoingCycle: s.ongoingCycle
-                    ? {
-                        breached: Boolean(s.ongoingCycle.breached),
-                        paused: Boolean(s.ongoingCycle.paused),
-                        remainingMillis: Number(s.ongoingCycle.remainingTime?.millis ?? 0),
-                        goalMillis: Number(s.ongoingCycle.goalDuration?.millis ?? 0),
-                        elapsedMillis: Number(s.ongoingCycle.elapsedTime?.millis ?? 0),
-                        startedAtMs: Date.now(),
-                      }
-                    : undefined,
-                })
-              );
-            }
-          } catch {
-            // optional
           }
+        } catch {
+          // optional
+        }
 
-          try {
-            const appResp = await this.requestSite<{ values?: any[] }>(
-              `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/approval`
+        try {
+          const appResp = await this.requestSite<{ values?: any[] }>(
+            `/rest/servicedeskapi/request/${encodeURIComponent(issue.key)}/approval`
+          );
+          if (Array.isArray(appResp.values) && appResp.values.length > 0) {
+            issue.approvals = appResp.values.map(
+              (a): ApprovalItem => ({
+                id: String(a.id),
+                name: String(a.name),
+                finalDecision: a.finalDecision ?? 'pending',
+                canAnswerApproval: Boolean(a.canAnswerApproval),
+                approvers: Array.isArray(a.approvers)
+                  ? a.approvers.map((ap: any) => ({
+                      user: mapUser(ap.approver) ?? { accountId: 'approver', displayName: 'Approver' },
+                      decision: ap.approverDecision ?? 'pending',
+                    }))
+                  : [],
+              })
             );
-            if (Array.isArray(appResp.values) && appResp.values.length > 0) {
-              issue.approvals = appResp.values.map(
-                (a): ApprovalItem => ({
-                  id: String(a.id),
-                  name: String(a.name),
-                  finalDecision: a.finalDecision ?? 'pending',
-                  canAnswerApproval: Boolean(a.canAnswerApproval),
-                  approvers: Array.isArray(a.approvers)
-                    ? a.approvers.map((ap: any) => ({
-                        user: mapUser(ap.approver) ?? { accountId: 'approver', displayName: 'Approver' },
-                        decision: ap.approverDecision ?? 'pending',
-                      }))
-                    : [],
-                })
-              );
-            }
-          } catch {
-            // optional
           }
-        })
-      );
+        } catch {
+          // optional
+        }
+      });
 
       // JSM Cloud Assets
       const assetSchemas: AssetSchema[] = [];
@@ -2748,58 +3465,56 @@ export class JiraCloudClient {
           }
           const rawSchemas = schemasResp.values ?? [];
 
-          await Promise.all(
-            rawSchemas.map(async (sch) => {
-              const sid = String(sch.id);
-              assetSchemas.push({
-                id: sid,
-                name: String(sch.name),
-                key: String(sch.objectSchemaKey ?? sch.name.slice(0, 3).toUpperCase()),
-                description: sch.description ? String(sch.description) : undefined,
-                objectCount: Number(sch.objectCount ?? 0),
-              });
+          await pMapLimit(rawSchemas, 5, async (sch) => {
+            const sid = String(sch.id);
+            assetSchemas.push({
+              id: sid,
+              name: String(sch.name),
+              key: String(sch.objectSchemaKey ?? sch.name.slice(0, 3).toUpperCase()),
+              description: sch.description ? String(sch.description) : undefined,
+              objectCount: Number(sch.objectCount ?? 0),
+            });
 
-              await Promise.all([
-                (async () => {
+            await Promise.all([
+              (async () => {
+                try {
+                  let otResp: any;
                   try {
-                    let otResp: any;
-                    try {
-                      otResp = await this.requestAssets<any>(
-                        meta.assetsWorkspaceId!,
-                        `/objectschema/${sid}/objecttypes/flat?includeObjectCounts=true`
-                      );
-                    } catch {
-                      otResp = await this.requestAssets<any>(
-                        meta.assetsWorkspaceId!,
-                        `/objectschema/${sid}/objecttypes/flat`
-                      );
-                    }
-                    const otList = Array.isArray(otResp)
-                      ? otResp
-                      : Array.isArray(otResp?.values)
-                      ? otResp.values
-                      : [];
-                    for (const ot of otList) {
-                      assetObjectTypes.push({
-                        id: String(ot.id),
-                        schemaId: sid,
-                        parentObjectTypeId: ot.parentObjectTypeId
-                          ? String(ot.parentObjectTypeId)
-                          : undefined,
-                        name: String(ot.name),
-                        icon: 'server',
-                        description: ot.description ? String(ot.description) : undefined,
-                        objectCount: Number(ot.objectCount ?? 0),
-                      });
-                    }
+                    otResp = await this.requestAssets<any>(
+                      meta.assetsWorkspaceId!,
+                      `/objectschema/${sid}/objecttypes/flat?includeObjectCounts=true`
+                    );
                   } catch {
-                    // ignore object types failure
+                    otResp = await this.requestAssets<any>(
+                      meta.assetsWorkspaceId!,
+                      `/objectschema/${sid}/objecttypes/flat`
+                    );
                   }
-                })(),
-                this.loadSchemaAttributes(meta.assetsWorkspaceId!, sid),
-              ]);
-            })
-          );
+                  const otList = Array.isArray(otResp)
+                    ? otResp
+                    : Array.isArray(otResp?.values)
+                    ? otResp.values
+                    : [];
+                  for (const ot of otList) {
+                    assetObjectTypes.push({
+                      id: String(ot.id),
+                      schemaId: sid,
+                      parentObjectTypeId: ot.parentObjectTypeId
+                        ? String(ot.parentObjectTypeId)
+                        : undefined,
+                      name: String(ot.name),
+                      icon: 'server',
+                      description: ot.description ? String(ot.description) : undefined,
+                      objectCount: Number(ot.objectCount ?? 0),
+                    });
+                  }
+                } catch {
+                  // ignore object types failure
+                }
+              })(),
+              this.loadSchemaAttributes(meta.assetsWorkspaceId!, sid),
+            ]);
+          });
 
           // Authoritative safety net when counts are omitted or 0 on schemas/object types
           for (const sch of assetSchemas) {
@@ -2824,20 +3539,15 @@ export class JiraCloudClient {
               schemaTypes.every((ot) => ot.objectCount === 0)
             ) {
               const subset = schemaTypes.slice(0, 30);
-              for (let i = 0; i < subset.length; i += 6) {
-                const chunk = subset.slice(i, i + 6);
-                await Promise.all(
-                  chunk.map(async (ot) => {
-                    const typeTotal = await this.getAssetsAqlTotalCount(
-                      meta.assetsWorkspaceId!,
-                      `objectTypeId = ${ot.id}`
-                    );
-                    if (typeTotal !== null && typeTotal > 0) {
-                      ot.objectCount = typeTotal;
-                    }
-                  })
+              await pMapLimit(subset, 5, async (ot) => {
+                const typeTotal = await this.getAssetsAqlTotalCount(
+                  meta.assetsWorkspaceId!,
+                  `objectTypeId = ${ot.id}`
                 );
-              }
+                if (typeTotal !== null && typeTotal > 0) {
+                  ot.objectCount = typeTotal;
+                }
+              });
             }
           }
 
@@ -2937,6 +3647,7 @@ export class JiraCloudClient {
   async pollUpdates(
     req: LiveWatchPollRequest
   ): Promise<{ issues: Issue[]; checkedAt: string }> {
+    await this.ensureDiscoveredFields();
     if (!this.cachedAccountId) {
       try {
         const meRaw = await this.requestSite<any>('/rest/api/3/myself');

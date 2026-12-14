@@ -4,6 +4,7 @@ import path from 'node:path';
 import { JiraCloudClient, normalizeSiteUrl } from './jiraCloudClient';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../src/shared/liveWatchConfig';
 import type {
+  ActiveTimer,
   AppConfigSnapshot,
   AppPreferences,
   AssetReferenceSearchRequest,
@@ -17,6 +18,7 @@ import type {
   JiraDashboardSummary,
   LiveWatchPollRequest,
   SavedAssetSearch,
+  SavedFilter,
   UserRef,
   WorkspaceMode,
 } from '../src/shared/types';
@@ -25,8 +27,9 @@ interface StoredConfigFile {
   preferences: AppPreferences;
   connection: JiraConnectionConfig | null;
   workspaceMode: WorkspaceMode;
-  importedDashboards?: ImportedDashboard[];
   savedAssetSearches?: SavedAssetSearch[];
+  savedFilters?: SavedFilter[];
+  activeTimer?: ActiveTimer | null;
 }
 
 interface StoredSecretFile {
@@ -44,20 +47,66 @@ const DEFAULT_PREFERENCES: AppPreferences = {
 };
 
 let mainWindow: BrowserWindow | null = null;
+let cachedConfig: StoredConfigFile | null = null;
+let cachedDashboards: ImportedDashboard[] | null = null;
+let cachedLiveClient: {
+  fingerprint: string;
+  client: JiraCloudClient;
+  connection: JiraConnectionConfig;
+} | null = null;
 
 function getConfigPath(): string {
   return path.join(app.getPath('userData'), 'config.json');
+}
+
+function getDashboardsCachePath(): string {
+  return path.join(app.getPath('userData'), 'dashboards-cache.json');
 }
 
 function getSecretPath(): string {
   return path.join(app.getPath('userData'), 'secrets.enc.json');
 }
 
+function readDashboardsCache(): ImportedDashboard[] {
+  if (cachedDashboards) return cachedDashboards;
+  try {
+    const raw = fs.readFileSync(getDashboardsCachePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    cachedDashboards = Array.isArray(parsed) ? (parsed as ImportedDashboard[]) : [];
+    return cachedDashboards;
+  } catch {
+    cachedDashboards = [];
+    return cachedDashboards;
+  }
+}
+
+function writeDashboardsCache(dashboards: ImportedDashboard[]): void {
+  cachedDashboards = Array.isArray(dashboards) ? dashboards : [];
+  writeAtomicJson(getDashboardsCachePath(), cachedDashboards);
+}
+
+function writeConfigFile(cfg: StoredConfigFile): void {
+  cachedConfig = cfg;
+  writeAtomicJson(getConfigPath(), cfg);
+}
+
 function readConfigFile(): StoredConfigFile {
+  if (cachedConfig) return cachedConfig;
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<StoredConfigFile>;
-    return {
+    const parsed = JSON.parse(raw) as Partial<StoredConfigFile> & {
+      importedDashboards?: ImportedDashboard[];
+    };
+
+    if (
+      Array.isArray(parsed.importedDashboards) &&
+      parsed.importedDashboards.length > 0 &&
+      !fs.existsSync(getDashboardsCachePath())
+    ) {
+      writeDashboardsCache(parsed.importedDashboards);
+    }
+
+    const normalized: StoredConfigFile = {
       preferences: {
         ...DEFAULT_PREFERENCES,
         ...(parsed.preferences ?? {}),
@@ -65,17 +114,26 @@ function readConfigFile(): StoredConfigFile {
       },
       connection: parsed.connection ?? null,
       workspaceMode: parsed.workspaceMode === 'live' ? 'live' : 'demo',
-      importedDashboards: Array.isArray(parsed.importedDashboards) ? parsed.importedDashboards : [],
       savedAssetSearches: Array.isArray(parsed.savedAssetSearches) ? parsed.savedAssetSearches : [],
+      savedFilters: Array.isArray(parsed.savedFilters) ? parsed.savedFilters : [],
+      activeTimer: parsed.activeTimer ?? null,
     };
+
+    if ('importedDashboards' in parsed) {
+      writeAtomicJson(getConfigPath(), normalized);
+    }
+    cachedConfig = normalized;
+    return normalized;
   } catch {
-    return {
+    cachedConfig = {
       preferences: { ...DEFAULT_PREFERENCES },
       connection: null,
       workspaceMode: 'demo',
-      importedDashboards: [],
       savedAssetSearches: [],
+      savedFilters: [],
+      activeTimer: null,
     };
+    return cachedConfig;
   }
 }
 
@@ -97,11 +155,16 @@ function writeAtomicJson(targetPath: string, data: unknown): void {
   }
 }
 
-function saveEncryptedToken(token: string): void {
+function saveEncryptedToken(token: string, allowPlaintextFallback = false): void {
   if (safeStorage.isEncryptionAvailable()) {
     const encrypted = safeStorage.encryptString(token);
     writeAtomicJson(getSecretPath(), { encryptedBase64: encrypted.toString('base64') } satisfies StoredSecretFile);
   } else {
+    if (!allowPlaintextFallback) {
+      throw new Error(
+        'OS credential encryption (safeStorage) is unavailable. Confirm plaintext fallback before saving your API token.'
+      );
+    }
     writeAtomicJson(getSecretPath(), { plainFallback: token } satisfies StoredSecretFile);
   }
 }
@@ -127,21 +190,48 @@ function deleteEncryptedToken(): void {
   }
 }
 
+function invalidateLiveClient(): void {
+  cachedLiveClient = null;
+}
+
+function buildClientFingerprint(connection: JiraConnectionConfig, token: string): string {
+  return JSON.stringify([
+    connection.siteUrl,
+    connection.email,
+    token,
+    connection.assetsWorkspaceId ?? '',
+    connection.cloudId ?? '',
+  ]);
+}
+
 function getLiveClient(): { client: JiraCloudClient; connection: JiraConnectionConfig } {
   const cfg = readConfigFile();
   const token = readEncryptedToken();
   if (!cfg.connection || !token) {
     throw new Error('No live Jira Cloud connection configured. Please connect in Connections.');
   }
+  const fingerprint = buildClientFingerprint(cfg.connection, token);
+  if (cachedLiveClient && cachedLiveClient.fingerprint === fingerprint) {
+    return {
+      client: cachedLiveClient.client,
+      connection: cfg.connection,
+    };
+  }
+  const client = new JiraCloudClient({
+    siteUrl: cfg.connection.siteUrl,
+    email: cfg.connection.email,
+    apiToken: token,
+    assetsWorkspaceId: cfg.connection.assetsWorkspaceId,
+    cloudId: cfg.connection.cloudId,
+  });
+  cachedLiveClient = {
+    fingerprint,
+    client,
+    connection: cfg.connection,
+  };
   return {
     connection: cfg.connection,
-    client: new JiraCloudClient({
-      siteUrl: cfg.connection.siteUrl,
-      email: cfg.connection.email,
-      apiToken: token,
-      assetsWorkspaceId: cfg.connection.assetsWorkspaceId,
-      cloudId: cfg.connection.cloudId,
-    }),
+    client,
   };
 }
 
@@ -175,6 +265,24 @@ function createWindow(): void {
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://') || url.startsWith('http://')) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const allowedDev = Boolean(devUrl && url.startsWith(devUrl));
+    const allowedProd = Boolean(!devUrl && url.startsWith('file://'));
+    if (!allowedDev && !allowedProd) {
+      event.preventDefault();
+      if (url.startsWith('https://') || url.startsWith('http://')) {
+        void shell.openExternal(url);
+      }
+    }
+  });
+
   if (devUrl) {
     void mainWindow.loadURL(devUrl);
   } else {
@@ -247,37 +355,59 @@ function registerIpcHandlers(): void {
       connection: cfg.connection ? { ...cfg.connection, hasStoredToken: hasToken } : null,
       workspaceMode: cfg.workspaceMode,
       dpapiAvailable: safeStorage.isEncryptionAvailable(),
-      importedDashboards: cfg.importedDashboards ?? [],
+      importedDashboards: readDashboardsCache(),
       savedAssetSearches: cfg.savedAssetSearches ?? [],
+      savedFilters: cfg.savedFilters ?? [],
+      activeTimer: cfg.activeTimer ?? null,
     };
   });
 
   ipcMain.handle('config:savePreferences', (_event, prefs: AppPreferences) => {
     const cfg = readConfigFile();
-    cfg.preferences = {
-      ...DEFAULT_PREFERENCES,
-      ...prefs,
-      liveWatch: normalizeLiveWatch(prefs?.liveWatch),
-    };
-    writeAtomicJson(getConfigPath(), cfg);
+    writeConfigFile({
+      ...cfg,
+      preferences: {
+        ...DEFAULT_PREFERENCES,
+        ...prefs,
+        liveWatch: normalizeLiveWatch(prefs?.liveWatch),
+      },
+    });
   });
 
   ipcMain.handle('config:saveWorkspaceMode', (_event, mode: WorkspaceMode) => {
     const cfg = readConfigFile();
-    cfg.workspaceMode = mode === 'live' ? 'live' : 'demo';
-    writeAtomicJson(getConfigPath(), cfg);
+    writeConfigFile({
+      ...cfg,
+      workspaceMode: mode === 'live' ? 'live' : 'demo',
+    });
   });
 
   ipcMain.handle('config:saveImportedDashboards', (_event, dashboards: ImportedDashboard[]) => {
-    const cfg = readConfigFile();
-    cfg.importedDashboards = Array.isArray(dashboards) ? dashboards : [];
-    writeAtomicJson(getConfigPath(), cfg);
+    writeDashboardsCache(Array.isArray(dashboards) ? dashboards : []);
   });
 
   ipcMain.handle('config:saveAssetSearches', (_event, searches: SavedAssetSearch[]) => {
     const cfg = readConfigFile();
-    cfg.savedAssetSearches = Array.isArray(searches) ? searches : [];
-    writeAtomicJson(getConfigPath(), cfg);
+    writeConfigFile({
+      ...cfg,
+      savedAssetSearches: Array.isArray(searches) ? searches : [],
+    });
+  });
+
+  ipcMain.handle('config:saveFilters', (_event, filters: SavedFilter[]) => {
+    const cfg = readConfigFile();
+    writeConfigFile({
+      ...cfg,
+      savedFilters: Array.isArray(filters) ? filters : [],
+    });
+  });
+
+  ipcMain.handle('config:saveActiveTimer', (_event, timer: ActiveTimer | null) => {
+    const cfg = readConfigFile();
+    writeConfigFile({
+      ...cfg,
+      activeTimer: timer ?? null,
+    });
   });
 
   ipcMain.handle(
@@ -291,11 +421,12 @@ function registerIpcHandlers(): void {
         assetsWorkspaceId?: string;
         cloudId?: string;
         connectedUser?: UserRef;
+        allowPlaintextFallback?: boolean;
       }
     ): JiraConnectionConfig => {
       const cfg = readConfigFile();
       if (input.apiToken && input.apiToken.trim().length > 0) {
-        saveEncryptedToken(input.apiToken.trim());
+        saveEncryptedToken(input.apiToken.trim(), Boolean(input.allowPlaintextFallback));
       }
       const nextConnection: JiraConnectionConfig = {
         siteUrl: normalizeSiteUrl(input.siteUrl),
@@ -306,18 +437,24 @@ function registerIpcHandlers(): void {
         lastSyncedAt: cfg.connection?.lastSyncedAt,
         hasStoredToken: Boolean(input.apiToken?.trim() || readEncryptedToken()),
       };
-      cfg.connection = nextConnection;
-      writeAtomicJson(getConfigPath(), cfg);
+      writeConfigFile({
+        ...cfg,
+        connection: nextConnection,
+      });
+      invalidateLiveClient();
       return nextConnection;
     }
   );
 
   ipcMain.handle('config:clearConnection', () => {
     const cfg = readConfigFile();
-    cfg.connection = null;
-    cfg.workspaceMode = 'demo';
-    writeAtomicJson(getConfigPath(), cfg);
+    writeConfigFile({
+      ...cfg,
+      connection: null,
+      workspaceMode: 'demo',
+    });
     deleteEncryptedToken();
+    invalidateLiveClient();
   });
 
   ipcMain.handle(
@@ -345,13 +482,29 @@ function registerIpcHandlers(): void {
       const { client, connection } = getLiveClient();
       const result = await client.syncWorkspace();
       if (result.ok) {
+        const discovered = client.getDiscoveredMetadata();
         const cfg = readConfigFile();
-        cfg.connection = {
+        const nextConnection: JiraConnectionConfig = {
           ...connection,
+          cloudId: discovered.cloudId ?? connection.cloudId,
+          assetsWorkspaceId: discovered.assetsWorkspaceId ?? connection.assetsWorkspaceId,
           connectedUser: result.user ?? connection.connectedUser,
           lastSyncedAt: new Date().toISOString(),
         };
-        writeAtomicJson(getConfigPath(), cfg);
+        writeConfigFile({
+          ...cfg,
+          connection: nextConnection,
+        });
+        if (cachedLiveClient && cachedLiveClient.client === client) {
+          const token = readEncryptedToken();
+          if (token) {
+            cachedLiveClient = {
+              fingerprint: buildClientFingerprint(nextConnection, token),
+              client,
+              connection: nextConnection,
+            };
+          }
+        }
       }
       return result;
     } catch (err: any) {
@@ -373,15 +526,23 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:searchIssues', async (_event, jql: string, maxResults = 100) => {
-    try {
-      const { client } = getLiveClient();
-      const issues = await client.searchIssues(jql, maxResults);
-      return { ok: true, issues };
-    } catch (err: any) {
-      return { ok: false, issues: [], error: err?.message ?? 'Search failed.' };
+  ipcMain.handle(
+    'jira:searchIssues',
+    async (_event, jql: string, maxResults = 100, nextPageToken?: string) => {
+      try {
+        const { client } = getLiveClient();
+        const res = await client.searchIssuesPage(jql, maxResults, undefined, nextPageToken);
+        return {
+          ok: true,
+          issues: res.issues,
+          nextPageToken: res.nextPageToken,
+          isLast: res.isLast,
+        };
+      } catch (err: any) {
+        return { ok: false, issues: [], isLast: true, error: err?.message ?? 'Search failed.' };
+      }
     }
-  });
+  );
 
   ipcMain.handle('jira:getIssueFull', async (_event, issueKey: string) => {
     try {
@@ -594,10 +755,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'jira:getQueueIssues',
-    async (_event, serviceDeskId: string, queueId: string, maxResults = 100) => {
+    async (_event, serviceDeskId: string, queueId: string, maxResults = 100, start = 0) => {
       try {
         const { client } = getLiveClient();
-        const res = await client.getQueueIssues(serviceDeskId, queueId, maxResults);
+        const res = await client.getQueueIssues(serviceDeskId, queueId, maxResults, start);
         return { ok: true, ...res };
       } catch (err: any) {
         return {
@@ -630,6 +791,92 @@ function registerIpcHandlers(): void {
       return { ok: false, error: err?.message ?? 'Move to sprint failed.' };
     }
   });
+
+  ipcMain.handle('jira:moveIssuesToBacklog', async (_event, issueKeys: string[]) => {
+    try {
+      const { client } = getLiveClient();
+      await client.moveIssuesToBacklog(issueKeys);
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? 'Move to backlog failed.' };
+    }
+  });
+
+  ipcMain.handle(
+    'jira:createSprint',
+    async (
+      _event,
+      input: { boardId: string; name: string; goal?: string; startDate?: string; endDate?: string }
+    ) => {
+      try {
+        const { client } = getLiveClient();
+        const sprint = await client.createSprint(input);
+        return { ok: true, sprint };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Create sprint failed.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:updateSprint',
+    async (
+      _event,
+      sprintId: string,
+      patch: {
+        name?: string;
+        state?: 'active' | 'closed' | 'future';
+        goal?: string;
+        startDate?: string;
+        endDate?: string;
+      }
+    ) => {
+      try {
+        const { client } = getLiveClient();
+        const sprint = await client.updateSprint(sprintId, patch);
+        return { ok: true, sprint };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Update sprint failed.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:createSubtask',
+    async (_event, parentKey: string, projectKey: string, summary: string) => {
+      try {
+        const { client } = getLiveClient();
+        const subtask = await client.createSubtask(parentKey, projectKey, summary);
+        return { ok: true, subtask };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Create subtask failed.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:updateIssueAssets',
+    async (
+      _event,
+      issueKey: string,
+      fieldKey: string | undefined,
+      assetIds: string[],
+      workspaceId?: string
+    ) => {
+      try {
+        const { client, connection } = getLiveClient();
+        const issue = await client.updateIssueAssets(
+          issueKey,
+          fieldKey,
+          assetIds,
+          workspaceId || connection.assetsWorkspaceId
+        );
+        return { ok: true, issue };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Failed to update linked assets.' };
+      }
+    }
+  );
 
   ipcMain.handle('jira:listDashboards', async () => {
     try {

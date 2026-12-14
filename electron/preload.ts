@@ -36,6 +36,10 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('config:saveImportedDashboards', dashboards),
     saveAssetSearches: (searches) =>
       ipcRenderer.invoke('config:saveAssetSearches', searches),
+    saveFilters: (filters) =>
+      ipcRenderer.invoke('config:saveFilters', filters),
+    saveActiveTimer: (timer) =>
+      ipcRenderer.invoke('config:saveActiveTimer', timer),
     saveConnection: (input) => ipcRenderer.invoke('config:saveConnection', input),
     clearConnection: () => ipcRenderer.invoke('config:clearConnection'),
   },
@@ -43,7 +47,8 @@ const bridge: JiraDesktopBridge = {
     testConnection: (input) => ipcRenderer.invoke('jira:testConnection', input),
     syncWorkspace: () => ipcRenderer.invoke('jira:syncWorkspace'),
     pollUpdates: (req) => ipcRenderer.invoke('jira:pollUpdates', req),
-    searchIssues: (jql, maxResults) => ipcRenderer.invoke('jira:searchIssues', jql, maxResults),
+    searchIssues: (jql, maxResults, nextPageToken) =>
+      ipcRenderer.invoke('jira:searchIssues', jql, maxResults, nextPageToken),
     getIssueFull: (issueKey) => ipcRenderer.invoke('jira:getIssueFull', issueKey),
     updateIssueField: (issueKey, fieldKey, value) =>
       ipcRenderer.invoke('jira:updateIssueField', issueKey, fieldKey, value),
@@ -68,12 +73,22 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:addWorklog', issueKey, timeSpentSeconds, comment),
     answerApproval: (issueKey, approvalId, decision) =>
       ipcRenderer.invoke('jira:answerApproval', issueKey, approvalId, decision),
-    getQueueIssues: (serviceDeskId, queueId, maxResults) =>
-      ipcRenderer.invoke('jira:getQueueIssues', serviceDeskId, queueId, maxResults),
+    getQueueIssues: (serviceDeskId, queueId, maxResults, start) =>
+      ipcRenderer.invoke('jira:getQueueIssues', serviceDeskId, queueId, maxResults, start),
     refreshQueues: (serviceDeskId) =>
       ipcRenderer.invoke('jira:refreshQueues', serviceDeskId),
     moveIssuesToSprint: (sprintId, issueKeys) =>
       ipcRenderer.invoke('jira:moveIssuesToSprint', sprintId, issueKeys),
+    moveIssuesToBacklog: (issueKeys) =>
+      ipcRenderer.invoke('jira:moveIssuesToBacklog', issueKeys),
+    createSprint: (input) =>
+      ipcRenderer.invoke('jira:createSprint', input),
+    updateSprint: (sprintId, patch) =>
+      ipcRenderer.invoke('jira:updateSprint', sprintId, patch),
+    createSubtask: (parentKey, projectKey, summary) =>
+      ipcRenderer.invoke('jira:createSubtask', parentKey, projectKey, summary),
+    updateIssueAssets: (issueKey, fieldKey, assetIds, workspaceId) =>
+      ipcRenderer.invoke('jira:updateIssueAssets', issueKey, fieldKey, assetIds, workspaceId),
     listDashboards: () => ipcRenderer.invoke('jira:listDashboards'),
     importDashboard: (dashboardId, summary) =>
       ipcRenderer.invoke('jira:importDashboard', dashboardId, summary),

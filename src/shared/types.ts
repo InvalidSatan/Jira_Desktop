@@ -36,7 +36,8 @@ export type IssueTypeName =
   | 'Incident'
   | 'Service Request'
   | 'Change'
-  | 'Subtask';
+  | 'Subtask'
+  | (string & {});
 
 export interface UserRef {
   accountId: string;
@@ -253,11 +254,13 @@ export interface Issue {
   requestType?: string;
   components?: string[];
   resolution?: string;
+  resolutionDate?: string;
   environment?: string;
   attachments?: IssueAttachment[];
   originalEstimateSeconds?: number;
   remainingEstimateSeconds?: number;
   customFields?: IssueDetailField[];
+  assetFieldKey?: string;
   hasSprintField?: boolean;
   hasStoryPointsField?: boolean;
   detailsLoaded?: boolean;
@@ -658,6 +661,8 @@ export interface AppConfigSnapshot {
   dpapiAvailable: boolean;
   importedDashboards?: ImportedDashboard[];
   savedAssetSearches?: SavedAssetSearch[];
+  savedFilters?: SavedFilter[];
+  activeTimer?: ActiveTimer | null;
 }
 
 export interface JiraDesktopBridge {
@@ -681,6 +686,8 @@ export interface JiraDesktopBridge {
     saveWorkspaceMode: (mode: WorkspaceMode) => Promise<void>;
     saveImportedDashboards: (dashboards: ImportedDashboard[]) => Promise<void>;
     saveAssetSearches: (searches: SavedAssetSearch[]) => Promise<void>;
+    saveFilters: (filters: SavedFilter[]) => Promise<void>;
+    saveActiveTimer: (timer: ActiveTimer | null) => Promise<void>;
     saveConnection: (input: {
       siteUrl: string;
       email: string;
@@ -688,6 +695,7 @@ export interface JiraDesktopBridge {
       assetsWorkspaceId?: string;
       cloudId?: string;
       connectedUser?: UserRef;
+      allowPlaintextFallback?: boolean;
     }) => Promise<JiraConnectionConfig>;
     clearConnection: () => Promise<void>;
   };
@@ -702,7 +710,17 @@ export interface JiraDesktopBridge {
     pollUpdates: (
       req: LiveWatchPollRequest
     ) => Promise<{ ok: boolean; issues: Issue[]; checkedAt: string; error?: string }>;
-    searchIssues: (jql: string, maxResults?: number) => Promise<{ ok: boolean; issues: Issue[]; error?: string }>;
+    searchIssues: (
+      jql: string,
+      maxResults?: number,
+      nextPageToken?: string
+    ) => Promise<{
+      ok: boolean;
+      issues: Issue[];
+      nextPageToken?: string;
+      isLast?: boolean;
+      error?: string;
+    }>;
     getIssueFull: (
       issueKey: string
     ) => Promise<{ ok: boolean; issue?: Issue; assignableUsers?: UserRef[]; error?: string }>;
@@ -754,12 +772,42 @@ export interface JiraDesktopBridge {
     getQueueIssues: (
       serviceDeskId: string,
       queueId: string,
-      maxResults?: number
+      maxResults?: number,
+      start?: number
     ) => Promise<{ ok: boolean; issues: Issue[]; total: number; isLastPage: boolean; error?: string }>;
     refreshQueues: (
       serviceDeskId?: string
     ) => Promise<{ ok: boolean; queues: ServiceQueue[]; error?: string }>;
     moveIssuesToSprint: (sprintId: string, issueKeys: string[]) => Promise<{ ok: boolean; error?: string }>;
+    moveIssuesToBacklog: (issueKeys: string[]) => Promise<{ ok: boolean; error?: string }>;
+    createSprint: (input: {
+      boardId: string;
+      name: string;
+      goal?: string;
+      startDate?: string;
+      endDate?: string;
+    }) => Promise<{ ok: boolean; sprint?: Sprint; error?: string }>;
+    updateSprint: (
+      sprintId: string,
+      patch: {
+        name?: string;
+        state?: 'active' | 'closed' | 'future';
+        goal?: string;
+        startDate?: string;
+        endDate?: string;
+      }
+    ) => Promise<{ ok: boolean; sprint?: Sprint; error?: string }>;
+    createSubtask: (
+      parentKey: string,
+      projectKey: string,
+      summary: string
+    ) => Promise<{ ok: boolean; subtask?: SubtaskRef; error?: string }>;
+    updateIssueAssets: (
+      issueKey: string,
+      fieldKey: string | undefined,
+      assetIds: string[],
+      workspaceId?: string
+    ) => Promise<{ ok: boolean; issue?: Issue; error?: string }>;
     listDashboards: () => Promise<{ ok: boolean; dashboards: JiraDashboardSummary[]; error?: string }>;
     importDashboard: (
       dashboardId: string,

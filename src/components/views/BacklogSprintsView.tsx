@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   CheckCircle2,
@@ -16,6 +16,60 @@ import {
   StatusBadge,
   UserAvatar,
 } from '../common/Badges';
+
+interface StoryPointsInputProps {
+  value?: number;
+  onCommit: (next?: number) => void;
+}
+
+const StoryPointsInput: React.FC<StoryPointsInputProps> = ({ value, onCommit }) => {
+  const [draft, setDraft] = useState(value !== undefined ? String(value) : '');
+  const skipBlurRef = useRef(false);
+
+  useEffect(() => {
+    setDraft(value !== undefined ? String(value) : '');
+  }, [value]);
+
+  return (
+    <input
+      type="number"
+      min={0}
+      max={100}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        if (skipBlurRef.current) {
+          skipBlurRef.current = false;
+          return;
+        }
+        const trimmed = draft.trim();
+        const parsed = trimmed === '' ? undefined : Number(trimmed);
+        if (parsed !== undefined && (!Number.isFinite(parsed) || parsed < 0)) {
+          setDraft(value !== undefined ? String(value) : '');
+          return;
+        }
+        const bounded = parsed !== undefined ? Math.min(100, parsed) : undefined;
+        if (bounded !== value) {
+          onCommit(bounded);
+        }
+        setDraft(bounded !== undefined ? String(bounded) : '');
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          skipBlurRef.current = true;
+          setDraft(value !== undefined ? String(value) : '');
+          e.currentTarget.blur();
+        }
+      }}
+      placeholder="—"
+      title="Story points"
+      className="w-12 rounded-md border border-subtle bg-canvas px-1.5 py-0.5 text-center font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
+    />
+  );
+};
 
 export const BacklogSprintsView: React.FC = () => {
   const {
@@ -99,19 +153,9 @@ export const BacklogSprintsView: React.FC = () => {
       <div className="flex items-center gap-3 shrink-0">
         <StatusBadge status={issue.status} compact />
         <PriorityBadge priority={issue.priority} showLabel={false} />
-        <input
-          type="number"
-          min={0}
-          max={100}
-          value={issue.storyPoints ?? ''}
-          onChange={(e) =>
-            void updateIssue(issue.key, {
-              storyPoints: e.target.value === '' ? undefined : Number(e.target.value),
-            })
-          }
-          placeholder="—"
-          title="Story points"
-          className="w-12 rounded-md border border-subtle bg-canvas px-1.5 py-0.5 text-center font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
+        <StoryPointsInput
+          value={issue.storyPoints}
+          onCommit={(storyPoints) => void updateIssue(issue.key, { storyPoints })}
         />
         <UserAvatar user={issue.assignee} size="xs" />
         <select
@@ -364,7 +408,7 @@ export const BacklogSprintsView: React.FC = () => {
                   {sprint.state === 'active' ? (
                     <button
                       type="button"
-                      onClick={() => completeSprint(sprint.id)}
+                      onClick={() => void completeSprint(sprint.id)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
@@ -373,7 +417,7 @@ export const BacklogSprintsView: React.FC = () => {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => startSprint(sprint.id)}
+                      onClick={() => void startSprint(sprint.id)}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover"
                     >
                       <Play className="h-3 w-3" />

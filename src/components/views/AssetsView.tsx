@@ -1137,6 +1137,7 @@ export const AssetsView: React.FC = () => {
                         onChange={(e) =>
                           void updateAssetObject(obj.id, {
                             status: e.target.value as AssetStatus,
+                            objectTypeId: obj.objectTypeId,
                           })
                         }
                         className="rounded-md border border-subtle bg-canvas px-1.5 py-0.5 text-[11px] font-medium text-txt-primary focus:border-accent focus:outline-none"

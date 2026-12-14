@@ -99,25 +99,29 @@ export const IssueTypeIcon: React.FC<{ type: IssueTypeName; className?: string }
   type,
   className = 'h-3.5 w-3.5',
 }) => {
-  switch (type) {
-    case 'Epic':
-      return <Zap className={`${className} text-violet-400`} />;
-    case 'Story':
-      return <Bookmark className={`${className} text-emerald-400`} />;
-    case 'Bug':
-      return <Bug className={`${className} text-rose-400`} />;
-    case 'Incident':
-      return <ShieldAlert className={`${className} text-red-400`} />;
-    case 'Service Request':
-      return <Headphones className={`${className} text-cyan-400`} />;
-    case 'Change':
-      return <GitPullRequest className={`${className} text-amber-400`} />;
-    case 'Subtask':
-      return <Layers className={`${className} text-sky-400`} />;
-    case 'Task':
-    default:
-      return <SquareCheck className={`${className} text-blue-400`} />;
+  const normalized = (type || 'Task').trim().toLowerCase();
+  if (normalized.includes('epic')) {
+    return <Zap className={`${className} text-violet-400`} />;
   }
+  if (normalized.includes('story')) {
+    return <Bookmark className={`${className} text-emerald-400`} />;
+  }
+  if (normalized.includes('bug')) {
+    return <Bug className={`${className} text-rose-400`} />;
+  }
+  if (normalized.includes('incident') || normalized.includes('problem')) {
+    return <ShieldAlert className={`${className} text-red-400`} />;
+  }
+  if (normalized.includes('service') || normalized.includes('request')) {
+    return <Headphones className={`${className} text-cyan-400`} />;
+  }
+  if (normalized.includes('change')) {
+    return <GitPullRequest className={`${className} text-amber-400`} />;
+  }
+  if (normalized.includes('sub')) {
+    return <Layers className={`${className} text-sky-400`} />;
+  }
+  return <SquareCheck className={`${className} text-blue-400`} />;
 };
 
 export const AssetStatusBadge: React.FC<{ status: AssetStatus }> = ({ status }) => {

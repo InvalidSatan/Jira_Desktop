@@ -43,6 +43,7 @@ export const ConnectionsView: React.FC = () => {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [copiedError, setCopiedError] = useState(false);
+  const [allowPlaintextFallback, setAllowPlaintextFallback] = useState(false);
 
   const handleTest = async () => {
     setTesting(true);
@@ -66,6 +67,7 @@ export const ConnectionsView: React.FC = () => {
       email,
       apiToken: apiToken || undefined,
       assetsWorkspaceId: assetsWorkspaceId || undefined,
+      allowPlaintextFallback,
     });
     setTestResult(res);
     if (res.ok) setApiToken('');
@@ -237,6 +239,36 @@ export const ConnectionsView: React.FC = () => {
             </div>
           </div>
 
+          {!dpapiAvailable && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-amber-100">
+                    OS credential encryption is unavailable
+                  </p>
+                  <p className="text-[11px] text-amber-200/80 mt-0.5">
+                    SafeStorage encryption is not available on this host. Saving an API token
+                    requires explicit opt-in to store it in local app configuration without OS
+                    encryption.
+                  </p>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-amber-100">
+                <input
+                  type="checkbox"
+                  checked={allowPlaintextFallback}
+                  onChange={(e) => setAllowPlaintextFallback(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-amber-400"
+                />
+                <span>
+                  I understand and want to store the API token locally without OS encryption
+                  (plaintext fallback)
+                </span>
+              </label>
+            </div>
+          )}
+
           {testResult && (
             <div
               className={`rounded-xl border p-3.5 text-xs ${
@@ -353,7 +385,12 @@ export const ConnectionsView: React.FC = () => {
 
               <button
                 type="submit"
-                disabled={isSyncing || !siteUrl || !email}
+                disabled={
+                  isSyncing ||
+                  !siteUrl ||
+                  !email ||
+                  (!dpapiAvailable && Boolean(apiToken.trim()) && !allowPlaintextFallback)
+                }
                 className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white hover:bg-accent-hover disabled:opacity-40"
               >
                 <Plug className="h-3.5 w-3.5" />
