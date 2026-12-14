@@ -465,17 +465,27 @@ function extractErrorMessage(status: number, bodyText: string, endpointLabel?: s
   } catch {
     // ignore JSON parse failure
   }
+  const plainDetail = bodyText.trim().replace(/\s+/g, ' ').slice(0, 160);
+  const hasPlainDetail = plainDetail.length > 0 && !plainDetail.startsWith('<');
   if (status === 401) {
-    return `Authentication failed (HTTP 401${ctx}). Verify your credentials (email + API token for Cloud, or Personal Access Token for Data Center).`;
+    return hasPlainDetail
+      ? `Authentication failed (HTTP 401${ctx}): ${plainDetail}`
+      : `Authentication failed (HTTP 401${ctx}). Verify your credentials (email + API token for Cloud, or Personal Access Token for Data Center).`;
   }
   if (status === 403) {
-    return `Access denied (HTTP 403${ctx}). Your account lacks permission for this Jira resource.`;
+    return hasPlainDetail
+      ? `Access denied (HTTP 403${ctx}): ${plainDetail}`
+      : `Access denied (HTTP 403${ctx}). Your account lacks permission for this Jira resource.`;
   }
   if (status === 404) {
-    return `Endpoint or resource not found (HTTP 404${ctx}). Check your Jira site URL.`;
+    return hasPlainDetail
+      ? `Endpoint or resource not found (HTTP 404${ctx}): ${plainDetail}`
+      : `Endpoint or resource not found (HTTP 404${ctx}). Check your Jira site URL.`;
   }
   if (status === 429) {
-    return `Jira API rate limit reached (HTTP 429${ctx}). Please retry in a moment.`;
+    return hasPlainDetail
+      ? `Jira API rate limit reached (HTTP 429${ctx}): ${plainDetail}`
+      : `Jira API rate limit reached (HTTP 429${ctx}). Please retry in a moment.`;
   }
   return `Jira API request failed (HTTP ${status}${ctx}): ${bodyText.slice(0, 200)}`;
 }
@@ -933,11 +943,14 @@ export class JiraCloudClient {
     for (let attempt = 0; attempt <= 3; attempt++) {
       const res = await this.fetchFn(url, {
         ...init,
+        credentials: 'omit',
         signal: AbortSignal.timeout(30000),
         headers: {
           Authorization: this.authHeader,
           Accept: 'application/json',
           'Content-Type': 'application/json',
+          'X-Atlassian-Token': 'no-check',
+          'User-Agent': 'JIRA-Desktop/1.0',
           ...(init.headers ?? {}),
         },
       });
@@ -1763,11 +1776,13 @@ export class JiraCloudClient {
     );
     const res = await this.fetchFn(`${this.siteUrl}${endpoint}`, {
       method: 'POST',
+      credentials: 'omit',
       signal: AbortSignal.timeout(60000),
       headers: {
         Authorization: this.authHeader,
         Accept: 'application/json',
         'X-Atlassian-Token': 'no-check',
+        'User-Agent': 'JIRA-Desktop/1.0',
       },
       body: formData,
     });
@@ -1811,13 +1826,16 @@ export class JiraCloudClient {
         throw new Error('Blocked unsafe non-HTTPS redirect while fetching attachment.');
       }
 
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = {
+        'User-Agent': 'JIRA-Desktop/1.0',
+      };
       if (shouldSendAuthOnRedirect(currentUrl, this.siteUrl)) {
         headers.Authorization = this.authHeader;
       }
 
       res = await this.fetchFn(currentUrl, {
         method: 'GET',
+        credentials: 'omit',
         headers,
         redirect: 'manual',
         signal: AbortSignal.timeout(30000),

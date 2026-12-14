@@ -5,13 +5,14 @@ import {
   ipcMain,
   Menu,
   nativeImage,
-  net,
   Notification,
   safeStorage,
   screen,
   session,
   shell,
   Tray,
+  type ProxyConfig as ElectronProxyConfig,
+  type Session,
 } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -93,8 +94,67 @@ let cachedLiveClient: {
   connection: JiraConnectionConfig;
 } | null = null;
 
+let jiraApiSession: Session | null = null;
+
+function getJiraApiSession(): Session {
+  if (jiraApiSession) return jiraApiSession;
+
+  const ses = session.fromPartition('jira-api-client');
+  const apiUserAgent = `JIRA-Desktop/${app.getVersion() || '1.0.0'}`;
+  ses.setUserAgent(apiUserAgent);
+
+  ses.webRequest.onBeforeSendHeaders((details, callback) => {
+    const cleaned: Record<string, string> = {};
+    let hasAtlassianToken = false;
+    for (const [k, v] of Object.entries(details.requestHeaders ?? {})) {
+      const lower = k.toLowerCase();
+      if (
+        lower === 'cookie' ||
+        lower === 'origin' ||
+        lower === 'referer' ||
+        lower === 'user-agent' ||
+        lower.startsWith('sec-fetch-') ||
+        lower.startsWith('sec-ch-ua')
+      ) {
+        continue;
+      }
+      if (lower === 'x-atlassian-token') {
+        hasAtlassianToken = true;
+      }
+      cleaned[k] = v;
+    }
+    cleaned['User-Agent'] = apiUserAgent;
+    if (!hasAtlassianToken) {
+      cleaned['X-Atlassian-Token'] = 'no-check';
+    }
+    callback({ cancel: false, requestHeaders: cleaned });
+  });
+
+  ses.webRequest.onHeadersReceived((details, callback) => {
+    if (!details.responseHeaders) {
+      callback({ cancel: false });
+      return;
+    }
+    const nextHeaders: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(details.responseHeaders)) {
+      if (k.toLowerCase() === 'set-cookie') continue;
+      nextHeaders[k] = v;
+    }
+    callback({ cancel: false, responseHeaders: nextHeaders });
+  });
+
+  jiraApiSession = ses;
+  return ses;
+}
+
 const electronFetch: typeof fetch = (input, init) =>
-  net.fetch(input as Parameters<typeof net.fetch>[0], init as Parameters<typeof net.fetch>[1]);
+  getJiraApiSession().fetch(
+    input as Parameters<Session['fetch']>[0],
+    {
+      ...(init as Parameters<Session['fetch']>[1]),
+      credentials: 'omit',
+    }
+  );
 
 function getConfigPath(): string {
   return path.join(app.getPath('userData'), 'config.json');
@@ -415,16 +475,21 @@ function getLiveClient(): { client: JiraCloudClient; connection: JiraConnectionC
 
 async function applyProxyConfig(proxy?: ProxyConfig): Promise<void> {
   try {
+    let proxyCfg: ElectronProxyConfig;
     if (proxy?.mode === 'direct') {
-      await session.defaultSession.setProxy({ mode: 'direct' });
+      proxyCfg = { mode: 'direct' };
     } else if (proxy?.mode === 'custom' && proxy.url?.trim()) {
-      await session.defaultSession.setProxy({
+      proxyCfg = {
         mode: 'fixed_servers',
         proxyRules: proxy.url.trim(),
-      });
+      };
     } else {
-      await session.defaultSession.setProxy({ mode: 'system' });
+      proxyCfg = { mode: 'system' };
     }
+    await Promise.all([
+      session.defaultSession.setProxy(proxyCfg),
+      getJiraApiSession().setProxy(proxyCfg),
+    ]);
   } catch {
     // Ignore proxy errors if network service not ready yet
   }

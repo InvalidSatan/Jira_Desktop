@@ -1311,4 +1311,39 @@ describe('JiraCloudClient Data Center PAT & fetchImpl support', () => {
       'https://jira.corp.local/jira/rest/api/2/project'
     );
   });
+
+  it('sends X-Atlassian-Token, non-browser User-Agent, and credentials: omit and surfaces plain-text 403 details', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response('XSRF check failed', {
+          status: 403,
+          headers: { 'Content-Type': 'text/plain' },
+        })
+      );
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(client.searchIssuesPage('ORDER BY updated DESC', 50)).rejects.toThrow(
+      'Access denied (HTTP 403 (/rest/api/3/search/jql)): XSRF check failed'
+    );
+
+    const searchCallInit = fetchMock.mock.calls[1]?.[1];
+    const searchHeaders = searchCallInit?.headers as Record<string, string>;
+    expect(searchCallInit?.credentials).toBe('omit');
+    expect(searchHeaders['X-Atlassian-Token']).toBe('no-check');
+    expect(searchHeaders['User-Agent']).toBe('JIRA-Desktop/1.0');
+    expect(searchHeaders['User-Agent']).not.toContain('Mozilla');
+  });
 });
