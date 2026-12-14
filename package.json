@@ -18,7 +18,8 @@
     "dist:dir": "npm run build && electron-builder --dir --publish never",
     "start": "electron .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "docs:pdf": "node scripts/generate-readme-pdf.mjs"
   },
   "build": {
     "appId": "com.jiradesktop.app",
