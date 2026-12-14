@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertCircle, ExternalLink, SearchCode } from 'lucide-react';
+import { AlertCircle, ExternalLink, Inbox, SearchCode } from 'lucide-react';
 import type { ImportedDashboardGadget, Issue } from '../../../shared/types';
 import { dataService } from '../../../services/dataService';
 import { useAppStore } from '../../../store/useAppStore';
@@ -31,10 +31,12 @@ const CHART_COLORS = [
 function extractStatValue(issue: Issue, statType?: string): string {
   const key = (statType ?? 'statuses').toLowerCase();
   if (key.includes('assignee')) return issue.assignee?.displayName ?? 'Unassigned';
-  if (key.includes('reporter')) return issue.reporter.displayName;
+  if (key.includes('reporter') || key.includes('creator')) return issue.reporter.displayName;
   if (key.includes('priorit')) return issue.priority;
   if (key.includes('type')) return issue.issueType;
   if (key.includes('project')) return issue.projectKey;
+  if (key.includes('component')) return issue.components?.[0] ?? 'None';
+  if (key.includes('resolution')) return issue.resolution ?? 'Unresolved';
   if (key.includes('label')) return issue.labels[0] ?? 'None';
   return issue.status.name;
 }
@@ -57,19 +59,58 @@ function groupIssuesByStat(
     }));
 }
 
+const EmptyGadgetState: React.FC<{ message?: string }> = ({
+  message = 'No items to show.',
+}) => (
+  <div className="flex flex-col items-center justify-center gap-1.5 py-10 text-center text-xs text-txt-muted">
+    <Inbox className="h-5 w-5 opacity-60" />
+    <span>{message}</span>
+  </div>
+);
+
 export const DashboardGadgetCard: React.FC<{
   gadget: ImportedDashboardGadget;
   dashboardViewUrl?: string;
 }> = ({ gadget, dashboardViewUrl }) => {
   const { openIssue, openExplorerWithJql } = useAppStore();
+  const isIssueListGadget =
+    gadget.kind === 'filter-results' ||
+    gadget.kind === 'assigned-to-me' ||
+    gadget.kind === 'in-progress' ||
+    Boolean(gadget.resolvedJql);
 
-  const pieOrStatsData = useMemo(
-    () => groupIssuesByStat(gadget.issues, gadget.statType),
-    [gadget.issues, gadget.statType]
-  );
+  const pieOrStatsData = useMemo(() => {
+    if (gadget.statBuckets && gadget.statBuckets.length > 0) {
+      return gadget.statBuckets.map((entry, idx) => ({
+        name: entry.name,
+        value: entry.value,
+        color: CHART_COLORS[idx % CHART_COLORS.length],
+      }));
+    }
+    return groupIssuesByStat(gadget.issues, gadget.statType);
+  }, [gadget.statBuckets, gadget.issues, gadget.statType]);
+
+  const statDenominator = useMemo(() => {
+    if (gadget.sampledCount && gadget.sampledCount > 0) return gadget.sampledCount;
+    if (gadget.totalCount > 0 && (!gadget.statBuckets || gadget.totalCount >= pieOrStatsData.reduce((s, d) => s + d.value, 0))) {
+      return gadget.totalCount;
+    }
+    return pieOrStatsData.reduce((s, d) => s + d.value, 0);
+  }, [gadget.sampledCount, gadget.totalCount, gadget.statBuckets, pieOrStatsData]);
 
   const twoDimMatrix = useMemo(() => {
     if (gadget.kind !== 'two-dimensional') return null;
+    if (gadget.twoDimData) {
+      const yLimit = Math.max(gadget.num ?? 20, 20);
+      return {
+        xKeys: gadget.twoDimData.xKeys.slice(0, 12),
+        yKeys: gadget.twoDimData.yKeys.slice(0, yLimit),
+        xBuckets: new Map(Object.entries(gadget.twoDimData.xTotals)),
+        yBuckets: new Map(Object.entries(gadget.twoDimData.yTotals)),
+        cells: new Map(Object.entries(gadget.twoDimData.cells)),
+      };
+    }
+
     const xBuckets = new Map<string, number>();
     const yBuckets = new Map<string, number>();
     const cells = new Map<string, number>();
@@ -83,10 +124,16 @@ export const DashboardGadgetCard: React.FC<{
       cells.set(cellKey, (cells.get(cellKey) ?? 0) + 1);
     }
 
-    const xKeys = Array.from(xBuckets.keys()).slice(0, 6);
-    const yKeys = Array.from(yBuckets.keys()).slice(0, 8);
+    const xKeys = Array.from(xBuckets.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 12)
+      .map(([k]) => k);
+    const yKeys = Array.from(yBuckets.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, Math.max(gadget.num ?? 20, 20))
+      .map(([k]) => k);
     return { xKeys, yKeys, xBuckets, yBuckets, cells };
-  }, [gadget.kind, gadget.issues, gadget.xStatType, gadget.yStatType]);
+  }, [gadget.kind, gadget.twoDimData, gadget.issues, gadget.xStatType, gadget.yStatType, gadget.num]);
 
   const createdVsResolvedData = useMemo(() => {
     if (gadget.kind !== 'created-vs-resolved') return [];
@@ -141,10 +188,12 @@ export const DashboardGadgetCard: React.FC<{
               {gadget.totalCount}
             </span>
           </div>
-          {(gadget.filterName || gadget.resolvedJql) && (
-            <p className="mt-0.5 truncate font-mono text-[10px] text-txt-muted">
-              {gadget.filterName ? `${gadget.filterName} · ` : ''}
-              {gadget.resolvedJql}
+          {gadget.filterName && (
+            <p
+              title={gadget.resolvedJql}
+              className="mt-0.5 truncate text-[11px] text-txt-muted"
+            >
+              {gadget.filterName}
             </p>
           )}
         </div>
@@ -154,7 +203,7 @@ export const DashboardGadgetCard: React.FC<{
             <button
               type="button"
               onClick={() => openExplorerWithJql(gadget.resolvedJql!)}
-              title="Open in JQL Explorer"
+              title={`Open in JQL Explorer: ${gadget.resolvedJql}`}
               className="inline-flex items-center gap-1 rounded-md border border-subtle bg-canvas px-2 py-1 text-[11px] text-txt-secondary hover:text-accent"
             >
               <SearchCode className="h-3 w-3" />
@@ -183,7 +232,7 @@ export const DashboardGadgetCard: React.FC<{
           </div>
         ) : gadget.kind === 'pie-chart' ? (
           pieOrStatsData.length === 0 ? (
-            <div className="py-10 text-center text-xs text-txt-muted">No matching issues.</div>
+            <EmptyGadgetState />
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 items-center gap-4">
               <div className="h-52 w-full">
@@ -216,10 +265,10 @@ export const DashboardGadgetCard: React.FC<{
                   </PieChart>
                 </ResponsiveContainer>
               </div>
-              <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
                 {pieOrStatsData.map((d) => {
                   const pct =
-                    gadget.totalCount > 0 ? Math.round((d.value / gadget.totalCount) * 100) : 0;
+                    statDenominator > 0 ? Math.round((d.value / statDenominator) * 100) : 0;
                   return (
                     <div key={d.name} className="flex items-center justify-between gap-2 text-xs">
                       <span className="flex items-center gap-2 min-w-0 text-txt-secondary">
@@ -236,16 +285,22 @@ export const DashboardGadgetCard: React.FC<{
                   );
                 })}
               </div>
+              {gadget.sampledCount && gadget.totalCount > gadget.sampledCount && (
+                <div className="sm:col-span-2 text-[11px] text-txt-muted pt-1 border-t border-subtle/60">
+                  Showing stats across {gadget.sampledCount.toLocaleString()} of{' '}
+                  {gadget.totalCount.toLocaleString()} matching issues
+                </div>
+              )}
             </div>
           )
         ) : gadget.kind === 'issue-stats' ? (
           pieOrStatsData.length === 0 ? (
-            <div className="py-10 text-center text-xs text-txt-muted">No matching issues.</div>
+            <EmptyGadgetState />
           ) : (
-            <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
               {pieOrStatsData.map((d) => {
                 const pct =
-                  gadget.totalCount > 0 ? Math.round((d.value / gadget.totalCount) * 100) : 0;
+                  statDenominator > 0 ? Math.round((d.value / statDenominator) * 100) : 0;
                 return (
                   <div key={d.name} className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
@@ -263,58 +318,72 @@ export const DashboardGadgetCard: React.FC<{
                   </div>
                 );
               })}
+              {gadget.sampledCount && gadget.totalCount > gadget.sampledCount && (
+                <div className="text-[11px] text-txt-muted pt-1.5 border-t border-subtle/60">
+                  Showing stats across {gadget.sampledCount.toLocaleString()} of{' '}
+                  {gadget.totalCount.toLocaleString()} matching issues
+                </div>
+              )}
             </div>
           )
         ) : gadget.kind === 'two-dimensional' && twoDimMatrix ? (
           twoDimMatrix.yKeys.length === 0 ? (
-            <div className="py-10 text-center text-xs text-txt-muted">No matching issues.</div>
+            <EmptyGadgetState />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-subtle text-[11px] text-txt-muted">
-                    <th className="py-2 pr-3 text-left font-semibold">
-                      {gadget.yStatType ?? 'Row'} \ {gadget.xStatType ?? 'Col'}
-                    </th>
-                    {twoDimMatrix.xKeys.map((x) => (
-                      <th key={x} className="px-2 py-2 text-center font-semibold">
-                        {x}
+            <div className="space-y-2">
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-subtle text-[11px] text-txt-muted">
+                      <th className="py-2 pr-3 text-left font-semibold">
+                        {gadget.yStatType ?? 'Row'} \ {gadget.xStatType ?? 'Col'}
                       </th>
-                    ))}
-                    <th className="pl-2 py-2 text-right font-semibold">Total</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-subtle">
-                  {twoDimMatrix.yKeys.map((y) => (
-                    <tr key={y} className="hover:bg-hover/40">
-                      <td className="py-2 pr-3 font-medium text-txt-primary whitespace-nowrap">
-                        {y}
-                      </td>
-                      {twoDimMatrix.xKeys.map((x) => {
-                        const count = twoDimMatrix.cells.get(`${y}|||${x}`) ?? 0;
-                        return (
-                          <td
-                            key={x}
-                            className={`px-2 py-2 text-center font-mono tabular-nums ${
-                              count > 0 ? 'font-semibold text-accent' : 'text-txt-muted'
-                            }`}
-                          >
-                            {count}
-                          </td>
-                        );
-                      })}
-                      <td className="pl-2 py-2 text-right font-mono font-semibold text-txt-primary tabular-nums">
-                        {twoDimMatrix.yBuckets.get(y) ?? 0}
-                      </td>
+                      {twoDimMatrix.xKeys.map((x) => (
+                        <th key={x} className="px-2 py-2 text-center font-semibold">
+                          {x}
+                        </th>
+                      ))}
+                      <th className="pl-2 py-2 text-right font-semibold">Total</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-subtle">
+                    {twoDimMatrix.yKeys.map((y) => (
+                      <tr key={y} className="hover:bg-hover/40">
+                        <td className="py-2 pr-3 font-medium text-txt-primary whitespace-nowrap">
+                          {y}
+                        </td>
+                        {twoDimMatrix.xKeys.map((x) => {
+                          const count = twoDimMatrix.cells.get(`${y}|||${x}`) ?? 0;
+                          return (
+                            <td
+                              key={x}
+                              className={`px-2 py-2 text-center font-mono tabular-nums ${
+                                count > 0 ? 'font-semibold text-accent' : 'text-txt-muted'
+                              }`}
+                            >
+                              {count}
+                            </td>
+                          );
+                        })}
+                        <td className="pl-2 py-2 text-right font-mono font-semibold text-txt-primary tabular-nums">
+                          {twoDimMatrix.yBuckets.get(y) ?? 0}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {gadget.sampledCount && gadget.totalCount > gadget.sampledCount && (
+                <div className="text-[11px] text-txt-muted pt-1.5 border-t border-subtle/60">
+                  Showing stats across {gadget.sampledCount.toLocaleString()} of{' '}
+                  {gadget.totalCount.toLocaleString()} matching issues
+                </div>
+              )}
             </div>
           )
         ) : gadget.kind === 'created-vs-resolved' ? (
           createdVsResolvedData.length === 0 ? (
-            <div className="py-10 text-center text-xs text-txt-muted">No issue history data.</div>
+            <EmptyGadgetState />
           ) : (
             <div className="h-56 w-full">
               <ResponsiveContainer width="100%" height="100%">
@@ -377,24 +446,39 @@ export const DashboardGadgetCard: React.FC<{
               </button>
             ))}
           </div>
-        ) : (
-          <div className="rounded-xl border border-subtle bg-canvas/50 p-4 text-xs text-txt-secondary space-y-2">
-            <div>
-              Gadget type: <span className="font-mono text-txt-primary">{gadget.moduleKey || gadget.uri || gadget.kind}</span>
+        ) : isIssueListGadget ? (
+          <EmptyGadgetState />
+        ) : gadget.kind === 'text' ? (
+          typeof gadget.rawConfig?.text === 'string' && gadget.rawConfig.text.trim() ? (
+            <div className="rounded-xl border border-subtle bg-canvas/50 p-4 text-xs text-txt-secondary whitespace-pre-wrap">
+              {gadget.rawConfig.text.trim()}
             </div>
-            {gadget.rawConfig && (
-              <pre className="overflow-x-auto rounded bg-canvas p-2 font-mono text-[11px] text-txt-muted">
-                {JSON.stringify(gadget.rawConfig, null, 2)}
-              </pre>
-            )}
-            {dashboardViewUrl && (
-              <button
-                type="button"
-                onClick={() => void dataService.openExternal(dashboardViewUrl)}
-                className="inline-flex items-center gap-1 text-accent hover:underline"
-              >
-                Open full gadget in Jira Web <ExternalLink className="h-3 w-3" />
-              </button>
+          ) : (
+            <EmptyGadgetState />
+          )
+        ) : (
+          <div className="rounded-xl border border-subtle bg-canvas/50 p-4 text-xs text-txt-secondary space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-txt-muted">No items to show for this gadget.</span>
+              {dashboardViewUrl && (
+                <button
+                  type="button"
+                  onClick={() => void dataService.openExternal(dashboardViewUrl)}
+                  className="inline-flex items-center gap-1 text-accent hover:underline shrink-0"
+                >
+                  Open full gadget in Jira Web <ExternalLink className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+            {gadget.rawConfig && Object.keys(gadget.rawConfig).length > 0 && (
+              <details className="text-[11px] text-txt-muted">
+                <summary className="cursor-pointer select-none hover:text-txt-secondary">
+                  Technical details ({gadget.moduleKey || gadget.uri || gadget.kind})
+                </summary>
+                <pre className="mt-2 overflow-x-auto rounded bg-canvas p-2 font-mono text-[11px] text-txt-muted">
+                  {JSON.stringify(gadget.rawConfig, null, 2)}
+                </pre>
+              </details>
             )}
           </div>
         )}

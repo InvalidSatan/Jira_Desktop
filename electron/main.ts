@@ -5,6 +5,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  net,
   Notification,
   safeStorage,
   screen,
@@ -123,8 +124,10 @@ function getJiraApiSession(): Session {
       }
       cleaned[k] = v;
     }
+    const method = (details.method || 'GET').toUpperCase();
+    const isMutating = method !== 'GET' && method !== 'HEAD';
     cleaned['User-Agent'] = apiUserAgent;
-    if (!hasAtlassianToken) {
+    if (isMutating && !hasAtlassianToken) {
       cleaned['X-Atlassian-Token'] = 'no-check';
     }
     callback({ cancel: false, requestHeaders: cleaned });
@@ -147,14 +150,148 @@ function getJiraApiSession(): Session {
   return ses;
 }
 
-const electronFetch: typeof fetch = (input, init) =>
-  getJiraApiSession().fetch(
+function buildManualResponseHeaders(
+  rawHeaders: Record<string, string | string[]> | undefined,
+  redirectUrl?: string
+): Headers {
+  const headers = new Headers();
+  for (const [key, val] of Object.entries(rawHeaders ?? {})) {
+    if (!key || key.startsWith(':') || key.toLowerCase() === 'set-cookie') {
+      continue;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        try {
+          headers.append(key, String(item));
+        } catch {
+          // ignore malformed header entries
+        }
+      }
+    } else if (val !== undefined) {
+      try {
+        headers.append(key, String(val));
+      } catch {
+        // ignore malformed header entries
+      }
+    }
+  }
+  if (redirectUrl) {
+    headers.set('location', redirectUrl);
+  }
+  return headers;
+}
+
+function resolveFetchUrl(input: Parameters<typeof fetch>[0]): string {
+  if (typeof input === 'string') return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
+function fetchWithManualRedirect(url: string, init: RequestInit = {}): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    if (init.signal?.aborted) {
+      reject(new Error('Request aborted'));
+      return;
+    }
+
+    const req = net.request({
+      url,
+      method: (init.method ?? 'GET').toUpperCase(),
+      session: getJiraApiSession(),
+      credentials: 'omit',
+      redirect: 'manual',
+    });
+
+    new Headers(init.headers ?? {}).forEach((value, key) => {
+      req.setHeader(key, value);
+    });
+
+    let settled = false;
+    const cleanup = () => {
+      if (init.signal) {
+        init.signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.abort();
+      reject(new Error('Request aborted'));
+    };
+
+    init.signal?.addEventListener('abort', onAbort, { once: true });
+
+    req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const headers = buildManualResponseHeaders(responseHeaders, redirectUrl);
+      req.abort();
+      resolve(new Response(null, { status: statusCode, headers }));
+    });
+
+    req.on('response', (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const status = res.statusCode ?? 200;
+        const headers = buildManualResponseHeaders(
+          res.headers as Record<string, string | string[]>
+        );
+        if (status === 204 || status === 205 || status === 304) {
+          resolve(new Response(null, { status, headers }));
+          return;
+        }
+        const buf = Buffer.concat(chunks);
+        const bodyBytes = new Uint8Array(buf.byteLength);
+        bodyBytes.set(buf);
+        resolve(new Response(bodyBytes, { status, headers }));
+      });
+      res.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
+    });
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+
+    if (typeof init.body === 'string') {
+      req.write(init.body);
+    } else if (init.body instanceof Uint8Array) {
+      req.write(Buffer.from(init.body));
+    } else if (init.body instanceof ArrayBuffer) {
+      req.write(Buffer.from(new Uint8Array(init.body)));
+    }
+
+    req.end();
+  });
+}
+
+const electronFetch: typeof fetch = (input, init) => {
+  if (init?.redirect === 'manual') {
+    return fetchWithManualRedirect(resolveFetchUrl(input), init);
+  }
+  return getJiraApiSession().fetch(
     input as Parameters<Session['fetch']>[0],
     {
       ...(init as Parameters<Session['fetch']>[1]),
       credentials: 'omit',
     }
   );
+};
 
 function getConfigPath(): string {
   return path.join(app.getPath('userData'), 'config.json');

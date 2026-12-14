@@ -358,17 +358,27 @@ export function buildWorkloadSeries(
   issues: Issue[],
   users: UserRef[]
 ): WorkloadPoint[] {
-  return users
-    .map((u) => {
-      const assigned = issues.filter((i) => i.assignee?.accountId === u.accountId);
-      const open = assigned.filter((i) => i.status.category !== 'done').length;
-      const done = assigned.filter((i) => i.status.category === 'done').length;
-      return {
-        name: u.displayName.split(' ')[0] || u.displayName,
-        open,
-        done,
-      };
-    })
-    .filter((entry) => entry.open > 0 || entry.done > 0)
-    .slice(0, 8);
+  const userNameById = new Map(
+    users.map((u) => [u.accountId, u.displayName])
+  );
+  const buckets = new Map<string, { name: string; open: number; done: number }>();
+
+  for (const iss of issues) {
+    if (!iss.assignee?.accountId) continue;
+    const id = iss.assignee.accountId;
+    const fullName =
+      iss.assignee.displayName || userNameById.get(id) || id;
+    const shortName = fullName.split(' ')[0] || fullName;
+    const entry = buckets.get(id) ?? { name: shortName, open: 0, done: 0 };
+    if (iss.status.category === 'done') {
+      entry.done += 1;
+    } else {
+      entry.open += 1;
+    }
+    buckets.set(id, entry);
+  }
+
+  return Array.from(buckets.values())
+    .sort((a, b) => b.open + b.done - (a.open + a.done) || a.name.localeCompare(b.name))
+    .slice(0, 12);
 }

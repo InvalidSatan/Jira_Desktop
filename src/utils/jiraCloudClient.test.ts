@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   JiraCloudClient,
+  applyGadgetConfigToJql,
   buildAssetCreateAttributesPayload,
   buildReferenceAqlCandidates,
   buildSerialAqlCandidates,
@@ -14,6 +15,7 @@ import {
   mergeDeduplicatedIssues,
   normalizeSiteUrl,
   pMapLimit,
+  pickNonEmptyConfigString,
   shouldSendAuthOnRedirect,
 } from '../../electron/jiraCloudClient';
 import type { AdfDocument, AssetTypeAttributeDef, Issue } from '../shared/types';
@@ -1345,5 +1347,215 @@ describe('JiraCloudClient Data Center PAT & fetchImpl support', () => {
     expect(searchHeaders['X-Atlassian-Token']).toBe('no-check');
     expect(searchHeaders['User-Agent']).toBe('JIRA-Desktop/1.0');
     expect(searchHeaders['User-Agent']).not.toContain('Mozilla');
+  });
+
+  it('follows cross-origin 303 CDN redirect in fetchAttachmentBytes without leaking Authorization', async () => {
+    const pngSample = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 303,
+          headers: {
+            Location: 'https://api.media.atlassian.com/file/abc/binary',
+          },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(pngSample, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        })
+      );
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const result = await client.fetchAttachmentBytes(
+      'https://acme.atlassian.net/rest/api/3/attachment/content/99'
+    );
+
+    expect(result.mimeType).toBe('image/png');
+    expect(result.bytes).toEqual(pngSample);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const hop1Init = fetchMock.mock.calls[0]?.[1];
+    const hop1Headers = hop1Init?.headers as Record<string, string>;
+    expect(hop1Init?.redirect).toBe('manual');
+    expect(hop1Init?.credentials).toBe('omit');
+    expect(hop1Headers.Authorization).toMatch(/^Basic /);
+
+    const hop2Url = fetchMock.mock.calls[1]?.[0];
+    const hop2Init = fetchMock.mock.calls[1]?.[1];
+    const hop2Headers = hop2Init?.headers as Record<string, string>;
+    expect(hop2Url).toBe('https://api.media.atlassian.com/file/abc/binary');
+    expect(hop2Init?.redirect).toBe('manual');
+    expect(hop2Init?.credentials).toBe('omit');
+    expect(hop2Headers.Authorization).toBeUndefined();
+  });
+
+  it('resolves non-empty filter refs, applies includeResolvedIssues, and paginates all assignees in importDashboard stats gadgets', async () => {
+    expect(pickNonEmptyConfigString('', '   ', 'filter-10420')).toBe('filter-10420');
+
+    expect(
+      applyGadgetConfigToJql(
+        'project = OPS ORDER BY updated DESC',
+        { includeResolvedIssues: 'false' },
+        'issue-stats'
+      )
+    ).toBe('(project = OPS) AND resolution = Unresolved ORDER BY updated DESC');
+
+    expect(
+      applyGadgetConfigToJql(
+        'project = OPS AND resolution = Unresolved ORDER BY updated DESC',
+        { includeResolvedIssues: false },
+        'issue-stats'
+      )
+    ).toBe('project = OPS AND resolution = Unresolved ORDER BY updated DESC');
+
+    expect(
+      applyGadgetConfigToJql(
+        'project = OPS ORDER BY updated DESC',
+        { includeResolvedIssues: 'true' },
+        'issue-stats'
+      )
+    ).toBe('project = OPS ORDER BY updated DESC');
+
+    const makeRaw = (key: string, assigneeName?: string) => ({
+      id: key,
+      key,
+      fields: {
+        summary: `Task ${key}`,
+        project: { key: 'OPS' },
+        status: { id: '2', name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+        priority: { name: 'Medium' },
+        issuetype: { name: 'Task' },
+        assignee: assigneeName
+          ? { accountId: `acc-${assigneeName}`, displayName: assigneeName }
+          : null,
+        reporter: { accountId: 'acc-rep', displayName: 'Reporter' },
+        labels: [],
+        created: '2026-12-01T10:00:00.000Z',
+        updated: '2026-12-10T10:00:00.000Z',
+      },
+    });
+
+    const fetchMock = vi
+      .fn()
+      // 1. GET /dashboard/200/gadget
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            gadgets: [
+              {
+                id: 'g1',
+                title: 'Work Statistics',
+                moduleKey: 'com.atlassian.jira.gadgets:stats-gadget',
+                position: { column: 0, row: 0 },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      // 2. GET /dashboard/200/items/g1/properties
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ keys: [{ key: 'config' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      // 3. GET /dashboard/200/items/g1/properties/config
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            value: {
+              filterId: '',
+              projectOrFilterId: 'filter-55',
+              statType: 'assignees',
+              num: '2',
+              includeResolvedIssues: 'false',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      // 4. GET /filter/55
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: '55',
+            name: 'Ops Open Backlog',
+            jql: 'project = OPS ORDER BY updated DESC',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      // 5. POST /search/jql page 1
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            issues: [
+              makeRaw('OPS-1', 'Alice'),
+              makeRaw('OPS-2', 'Alice'),
+              makeRaw('OPS-3', 'Bob'),
+            ],
+            nextPageToken: 'p2',
+            isLast: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      // 6. POST /search/jql page 2
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            issues: [
+              makeRaw('OPS-4', 'Carol'),
+              makeRaw('OPS-5', 'Carol'),
+              makeRaw('OPS-6', 'Dave'),
+            ],
+            isLast: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const imported = await client.importDashboard('200', {
+      id: '200',
+      name: 'Ops Dashboard',
+    });
+
+    expect(imported.gadgets).toHaveLength(1);
+    const gadget = imported.gadgets[0]!;
+    expect(gadget.kind).toBe('issue-stats');
+    expect(gadget.filterName).toBe('Ops Open Backlog');
+    expect(gadget.resolvedJql).toBe(
+      '(project = OPS) AND resolution = Unresolved ORDER BY updated DESC'
+    );
+    expect(gadget.totalCount).toBe(6);
+    expect(gadget.statBuckets).toEqual([
+      { name: 'Alice', value: 2 },
+      { name: 'Carol', value: 2 },
+      { name: 'Bob', value: 1 },
+      { name: 'Dave', value: 1 },
+    ]);
+
+    const page1Body = JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body));
+    expect(page1Body.maxResults).toBe(100);
+    expect(page1Body.jql).toBe(
+      '(project = OPS) AND resolution = Unresolved ORDER BY updated DESC'
+    );
   });
 });

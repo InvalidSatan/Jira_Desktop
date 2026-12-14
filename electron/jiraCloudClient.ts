@@ -33,6 +33,8 @@ import type {
   CreateAssetInput,
   CreateIssueInput,
   CreateMetaIssueType,
+  DashboardStatBucket,
+  DashboardTwoDimData,
   GadgetKind,
   ImportedDashboard,
   ImportedDashboardGadget,
@@ -532,6 +534,210 @@ export function buildSerialAqlCandidates(
   return candidates;
 }
 
+export function pickNonEmptyConfigString(...values: unknown[]): string {
+  for (const val of values) {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length > 0) return trimmed;
+    } else if (typeof val === 'number' && Number.isFinite(val)) {
+      return String(val);
+    }
+  }
+  return '';
+}
+
+export function applyGadgetConfigToJql(
+  jql: string,
+  config: Record<string, unknown>,
+  kind: GadgetKind
+): string {
+  const trimmed = jql.trim();
+  const isStatKind =
+    kind === 'issue-stats' || kind === 'pie-chart' || kind === 'two-dimensional';
+  const rawIncludeResolved = config?.includeResolvedIssues;
+  const excludeResolved =
+    rawIncludeResolved === false ||
+    String(rawIncludeResolved ?? '').trim().toLowerCase() === 'false';
+
+  if (!isStatKind || !excludeResolved || /\bresolution\b/i.test(trimmed)) {
+    return trimmed;
+  }
+
+  if (!trimmed) {
+    return 'resolution = Unresolved';
+  }
+
+  const orderMatch = /\s+(ORDER\s+BY\s+[\s\S]+)$/i.exec(trimmed);
+  if (orderMatch) {
+    const predicate = trimmed.slice(0, orderMatch.index).trim();
+    const orderClause = orderMatch[1].trim();
+    if (!predicate) {
+      return `resolution = Unresolved ${orderClause}`;
+    }
+    return `(${predicate}) AND resolution = Unresolved ${orderClause}`;
+  }
+
+  return `(${trimmed}) AND resolution = Unresolved`;
+}
+
+function formatCustomStatValue(val: unknown): string[] {
+  if (val === null || val === undefined || val === '') return ['None'];
+  if (Array.isArray(val)) {
+    const out = val
+      .map((item) => {
+        if (item === null || item === undefined) return '';
+        if (typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          return String(obj.value ?? obj.name ?? obj.displayName ?? obj.label ?? '').trim();
+        }
+        return String(item).trim();
+      })
+      .filter(Boolean);
+    return out.length > 0 ? out : ['None'];
+  }
+  if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    const str = String(obj.value ?? obj.name ?? obj.displayName ?? obj.label ?? '').trim();
+    return [str || 'None'];
+  }
+  const str = String(val).trim();
+  return [str || 'None'];
+}
+
+export function extractRawStatLabels(rawIssue: any, statType?: string): string[] {
+  const fields = rawIssue?.fields ?? {};
+  const rawKey = (statType ?? 'statuses').trim();
+  const key = rawKey.toLowerCase();
+
+  if (key.includes('assignee')) {
+    return [
+      fields.assignee?.displayName
+        ? String(fields.assignee.displayName)
+        : 'Unassigned',
+    ];
+  }
+  if (key.includes('reporter')) {
+    return [
+      fields.reporter?.displayName ? String(fields.reporter.displayName) : 'Unknown',
+    ];
+  }
+  if (key.includes('creator')) {
+    return [
+      fields.creator?.displayName
+        ? String(fields.creator.displayName)
+        : fields.reporter?.displayName
+          ? String(fields.reporter.displayName)
+          : 'Unknown',
+    ];
+  }
+  if (key.includes('priorit')) {
+    return [String(fields.priority?.name ?? 'Medium')];
+  }
+  if (key.includes('type')) {
+    return [String(fields.issuetype?.name ?? 'Task')];
+  }
+  if (key.includes('project')) {
+    return [String(fields.project?.key ?? fields.project?.name ?? 'Project')];
+  }
+  if (key.includes('resolution')) {
+    return [String(fields.resolution?.name ?? 'Unresolved')];
+  }
+  if (key.includes('component')) {
+    const comps: string[] = Array.isArray(fields.components)
+      ? fields.components
+          .map((c: any) => String(c?.name ?? '').trim())
+          .filter(Boolean)
+      : [];
+    return comps.length > 0 ? comps : ['None'];
+  }
+  if (key.includes('label')) {
+    const labels: string[] = Array.isArray(fields.labels)
+      ? fields.labels.map((l: unknown) => String(l ?? '').trim()).filter(Boolean)
+      : [];
+    return labels.length > 0 ? labels : ['None'];
+  }
+  if (key.includes('fixfor') || key.includes('fixversion')) {
+    const versions: string[] = Array.isArray(fields.fixVersions)
+      ? fields.fixVersions
+          .map((v: any) => String(v?.name ?? '').trim())
+          .filter(Boolean)
+      : [];
+    return versions.length > 0 ? versions : ['None'];
+  }
+  if (key.includes('version')) {
+    const versions: string[] = Array.isArray(fields.versions)
+      ? fields.versions
+          .map((v: any) => String(v?.name ?? '').trim())
+          .filter(Boolean)
+      : [];
+    return versions.length > 0 ? versions : ['None'];
+  }
+  if (/^customfield_\d+$/i.test(rawKey)) {
+    return formatCustomStatValue(fields[rawKey]);
+  }
+  return [String(fields.status?.name ?? 'To Do')];
+}
+
+export function aggregateRawIssuesByStat(
+  rawIssues: any[],
+  statType?: string
+): DashboardStatBucket[] {
+  const counts = new Map<string, number>();
+  for (const raw of rawIssues) {
+    const labels = extractRawStatLabels(raw, statType);
+    for (const label of labels) {
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([name, value]) => ({ name, value }));
+}
+
+export function aggregateRawIssuesTwoDim(
+  rawIssues: any[],
+  xStatType?: string,
+  yStatType?: string
+): DashboardTwoDimData {
+  const xTotalsMap = new Map<string, number>();
+  const yTotalsMap = new Map<string, number>();
+  const cells: Record<string, number> = {};
+
+  for (const raw of rawIssues) {
+    const xLabels = extractRawStatLabels(raw, xStatType ?? 'priorities');
+    const yLabels = extractRawStatLabels(raw, yStatType ?? 'statuses');
+    for (const xVal of xLabels) {
+      xTotalsMap.set(xVal, (xTotalsMap.get(xVal) ?? 0) + 1);
+    }
+    for (const yVal of yLabels) {
+      yTotalsMap.set(yVal, (yTotalsMap.get(yVal) ?? 0) + 1);
+    }
+    for (const yVal of yLabels) {
+      for (const xVal of xLabels) {
+        const key = `${yVal}|||${xVal}`;
+        cells[key] = (cells[key] ?? 0) + 1;
+      }
+    }
+  }
+
+  const xKeys = Array.from(xTotalsMap.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 12)
+    .map(([k]) => k);
+  const yKeys = Array.from(yTotalsMap.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 25)
+    .map(([k]) => k);
+
+  return {
+    xKeys,
+    yKeys,
+    xTotals: Object.fromEntries(xTotalsMap.entries()),
+    yTotals: Object.fromEntries(yTotalsMap.entries()),
+    cells,
+  };
+}
+
 export function classifyGadgetKind(
   moduleKey?: string,
   uri?: string,
@@ -539,7 +745,14 @@ export function classifyGadgetKind(
   config?: Record<string, unknown>
 ): GadgetKind {
   const hay = `${moduleKey ?? ''} ${uri ?? ''} ${title ?? ''}`.toLowerCase();
-  if (hay.includes('two-dimensional') || hay.includes('2d') || config?.xstattype || config?.ystattype) {
+  if (
+    hay.includes('two-dimensional') ||
+    hay.includes('2d') ||
+    config?.xstattype ||
+    config?.ystattype ||
+    config?.xStatType ||
+    config?.yStatType
+  ) {
     return 'two-dimensional';
   }
   if (hay.includes('pie-chart') || hay.includes('piechart') || hay.includes('pie chart')) {
@@ -554,10 +767,20 @@ export function classifyGadgetKind(
   if (hay.includes('in-progress') || hay.includes('inprogress')) {
     return 'in-progress';
   }
-  if (hay.includes('issue-statistics') || hay.includes('stats-gadget') || hay.includes('statistics')) {
+  if (
+    hay.includes('issue-statistics') ||
+    hay.includes('stats-gadget') ||
+    hay.includes('statistics') ||
+    config?.statType ||
+    config?.stattype
+  ) {
     return 'issue-stats';
   }
-  if (hay.includes('filter-results') || hay.includes('filterresults') || config?.filterId) {
+  if (
+    hay.includes('filter-results') ||
+    hay.includes('filterresults') ||
+    Boolean(pickNonEmptyConfigString(config?.filterId, config?.projectOrFilterId, config?.filter))
+  ) {
     return 'filter-results';
   }
   if (hay.includes('text') || hay.includes('rich-text') || hay.includes('introduction')) {
@@ -3116,6 +3339,130 @@ export class JiraCloudClient {
     }));
   }
 
+  private async getApproximateIssueCount(jql: string): Promise<number | null> {
+    if (this.isDataCenter) return null;
+    try {
+      const resp = await this.requestSite<{ count?: number }>(
+        '/rest/api/3/search/approximate-count',
+        {
+          method: 'POST',
+          body: JSON.stringify({ jql: ensureBoundedJql(jql) }),
+        }
+      );
+      return typeof resp?.count === 'number' && Number.isFinite(resp.count)
+        ? resp.count
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async searchGadgetRawIssues(
+    jql: string,
+    extraFields: string[] = [],
+    maxIssues = 3000
+  ): Promise<{ rawIssues: any[]; totalCount: number; isLast: boolean }> {
+    const validExtraFields = extraFields.filter((f) => /^customfield_\d+$/i.test(f));
+    const fields = Array.from(
+      new Set([
+        'summary',
+        'status',
+        'priority',
+        'issuetype',
+        'assignee',
+        'reporter',
+        'creator',
+        'project',
+        'labels',
+        'components',
+        'resolution',
+        'resolutiondate',
+        'fixVersions',
+        'versions',
+        'created',
+        'updated',
+        ...validExtraFields,
+      ])
+    );
+
+    const boundedJql = ensureBoundedJql(jql);
+    const rawIssues: any[] = [];
+    const maxPages = Math.max(1, Math.ceil(maxIssues / 100));
+    let isLast = true;
+    let knownTotal: number | null = null;
+
+    if (this.isDataCenter) {
+      let startAt = 0;
+      for (let page = 0; page < maxPages && rawIssues.length < maxIssues; page += 1) {
+        const batchSize = Math.min(maxIssues - rawIssues.length, 100);
+        const resp = await this.requestSite<{
+          issues?: any[];
+          total?: number;
+        }>('/rest/api/2/search', {
+          method: 'POST',
+          body: JSON.stringify({
+            jql: boundedJql,
+            startAt,
+            maxResults: batchSize,
+            fields,
+          }),
+        });
+        const batch = Array.isArray(resp.issues) ? resp.issues : [];
+        rawIssues.push(...batch);
+        if (typeof resp.total === 'number' && Number.isFinite(resp.total)) {
+          knownTotal = resp.total;
+        }
+        startAt += batch.length;
+        isLast = batch.length === 0 || (knownTotal !== null && startAt >= knownTotal);
+        if (isLast) break;
+      }
+      return {
+        rawIssues,
+        totalCount: knownTotal ?? rawIssues.length,
+        isLast,
+      };
+    }
+
+    let nextPageToken: string | undefined;
+    for (let page = 0; page < maxPages && rawIssues.length < maxIssues; page += 1) {
+      const body: Record<string, unknown> = {
+        jql: boundedJql,
+        maxResults: Math.min(maxIssues - rawIssues.length, 100),
+        fields,
+      };
+      if (nextPageToken) {
+        body.nextPageToken = nextPageToken;
+      }
+      const resp = await this.requestSite<{
+        issues?: any[];
+        nextPageToken?: string;
+        isLast?: boolean;
+      }>('/rest/api/3/search/jql', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      const batch = Array.isArray(resp.issues) ? resp.issues : [];
+      rawIssues.push(...batch);
+      isLast = Boolean(resp.isLast) || !resp.nextPageToken;
+      nextPageToken = isLast ? undefined : resp.nextPageToken;
+      if (!nextPageToken) break;
+    }
+
+    let totalCount = rawIssues.length;
+    if (!isLast) {
+      const approx = await this.getApproximateIssueCount(boundedJql);
+      if (approx !== null && approx > rawIssues.length) {
+        totalCount = approx;
+      }
+    }
+
+    return {
+      rawIssues,
+      totalCount,
+      isLast,
+    };
+  }
+
   async importDashboard(
     dashboardId: string,
     summary?: JiraDashboardSummary
@@ -3187,12 +3534,21 @@ export class JiraCloudClient {
         }
 
         const kind = classifyGadgetKind(g.moduleKey, g.uri, g.title, config);
+        const statType =
+          pickNonEmptyConfigString(config.statType, config.stattype) || undefined;
+        const xStatType =
+          pickNonEmptyConfigString(config.xstattype, config.xStatType) || undefined;
+        const yStatType =
+          pickNonEmptyConfigString(config.ystattype, config.yStatType) || undefined;
+
         let resolvedJql: string | undefined;
         let filterName: string | undefined;
 
-        const rawFilterRef = String(
-          config.filterId ?? config.projectOrFilterId ?? config.filter ?? ''
-        ).trim();
+        const rawFilterRef = pickNonEmptyConfigString(
+          config.projectOrFilterId,
+          config.filterId,
+          config.filter
+        );
 
         if (rawFilterRef.startsWith('project-')) {
           const projId = rawFilterRef.replace(/^project-/, '');
@@ -3201,7 +3557,14 @@ export class JiraCloudClient {
           const resolved = await resolveFilter(rawFilterRef);
           if (resolved) {
             filterName = resolved.name;
-            resolvedJql = resolved.jql;
+            resolvedJql = resolved.jql.trim() || 'ORDER BY updated DESC';
+          }
+        }
+
+        if (!resolvedJql) {
+          const directJql = pickNonEmptyConfigString(config.jql);
+          if (directJql) {
+            resolvedJql = directJql;
           }
         }
 
@@ -3217,13 +3580,59 @@ export class JiraCloudClient {
           }
         }
 
+        if (resolvedJql) {
+          resolvedJql = applyGadgetConfigToJql(resolvedJql, config, kind);
+        }
+
         let issues: Issue[] = [];
+        let totalCount = 0;
+        let statBuckets: DashboardStatBucket[] | undefined;
+        let twoDimData: DashboardTwoDimData | undefined;
+        let sampledCount: number | undefined;
         let error: string | undefined;
         const maxRows = Math.min(Math.max(Number(config.num) || 50, 10), 100);
 
+        const isAggregateKind =
+          kind === 'issue-stats' ||
+          kind === 'pie-chart' ||
+          kind === 'two-dimensional' ||
+          kind === 'created-vs-resolved';
+
         if (resolvedJql) {
           try {
-            issues = await this.searchIssues(resolvedJql, maxRows);
+            if (isAggregateKind) {
+              const extraFields = [statType, xStatType, yStatType].filter(
+                (v): v is string => Boolean(v && /^customfield_\d+$/i.test(v))
+              );
+              const statsResp = await this.searchGadgetRawIssues(resolvedJql, extraFields, 3000);
+              totalCount = statsResp.totalCount;
+              if (statsResp.totalCount > statsResp.rawIssues.length) {
+                sampledCount = statsResp.rawIssues.length;
+              }
+              if (kind === 'issue-stats' || kind === 'pie-chart') {
+                statBuckets = aggregateRawIssuesByStat(statsResp.rawIssues, statType);
+              } else if (kind === 'two-dimensional') {
+                twoDimData = aggregateRawIssuesTwoDim(
+                  statsResp.rawIssues,
+                  xStatType,
+                  yStatType
+                );
+              }
+              const previewCap = kind === 'created-vs-resolved' ? 1000 : 50;
+              issues = statsResp.rawIssues
+                .slice(0, previewCap)
+                .map((raw) => this.normalizeIssue(raw));
+            } else {
+              const page = await this.searchIssuesPage(resolvedJql, maxRows);
+              issues = page.issues;
+              totalCount = page.issues.length;
+              if (!page.isLast && !this.isDataCenter) {
+                const approx = await this.getApproximateIssueCount(resolvedJql);
+                if (approx !== null && approx > totalCount) {
+                  totalCount = approx;
+                }
+              }
+            }
           } catch (err: any) {
             error = err?.message ?? 'Could not evaluate gadget JQL';
           }
@@ -3242,12 +3651,15 @@ export class JiraCloudClient {
           },
           resolvedJql,
           filterName,
-          statType: config.statType ? String(config.statType) : undefined,
-          xStatType: config.xstattype ? String(config.xstattype) : undefined,
-          yStatType: config.ystattype ? String(config.ystattype) : undefined,
+          statType,
+          xStatType,
+          yStatType,
           num: Number(config.num) || undefined,
           issues,
-          totalCount: issues.length,
+          totalCount,
+          statBuckets,
+          twoDimData,
+          sampledCount,
           rawConfig: Object.keys(config).length > 0 ? config : undefined,
           error,
         };

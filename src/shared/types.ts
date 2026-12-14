@@ -492,6 +492,19 @@ export type GadgetKind =
   | 'text'
   | 'generic';
 
+export interface DashboardStatBucket {
+  name: string;
+  value: number;
+}
+
+export interface DashboardTwoDimData {
+  xKeys: string[];
+  yKeys: string[];
+  xTotals: Record<string, number>;
+  yTotals: Record<string, number>;
+  cells: Record<string, number>;
+}
+
 export interface ImportedDashboardGadget {
   id: string;
   title: string;
@@ -511,6 +524,9 @@ export interface ImportedDashboardGadget {
   num?: number;
   issues: Issue[];
   totalCount: number;
+  statBuckets?: DashboardStatBucket[];
+  twoDimData?: DashboardTwoDimData;
+  sampledCount?: number;
   rawConfig?: Record<string, unknown>;
   error?: string;
 }
