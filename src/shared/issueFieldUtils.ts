@@ -236,6 +236,51 @@ function isFieldEditable(key: string, kind: IssueFieldKind, meta?: Record<string
 }
 
 /**
+ * Parses a single Jira field metadata object (`editmeta`, `transitions.fields`, or `createmeta`)
+ * into an `IssueDetailField`.
+ */
+export function parseJiraFieldMetadata(
+  key: string,
+  meta: Record<string, any> | undefined,
+  rawValue?: unknown,
+  fallbackName?: string
+): IssueDetailField {
+  const effectiveRaw = rawValue !== undefined ? rawValue : meta?.defaultValue ?? null;
+  const schemaCustom = String(meta?.schema?.custom ?? '');
+  const allowedValues = normalizeAllowedValues(meta?.allowedValues);
+  const kind = inferFieldKind(key, meta, effectiveRaw, allowedValues);
+  const editable = isFieldEditable(key, kind, meta);
+  const displayValue = formatJiraFieldDisplayValue(effectiveRaw);
+
+  return {
+    key,
+    name: String(meta?.name ?? fallbackName ?? key),
+    kind,
+    editable,
+    required: Boolean(meta?.required),
+    displayValue,
+    rawValue: effectiveRaw,
+    allowedValues,
+    schemaCustom: schemaCustom || undefined,
+  };
+}
+
+/**
+ * Formats a timestamp or local date-time string into Jira Cloud REST API v3 worklog `started` format
+ * (`YYYY-MM-DDTHH:mm:ss.SSS+0000`).
+ */
+export function formatJiraWorklogStarted(dateInput?: string | Date): string {
+  const date =
+    dateInput instanceof Date
+      ? dateInput
+      : typeof dateInput === 'string' && dateInput.trim()
+      ? new Date(dateInput.trim())
+      : new Date();
+  const valid = Number.isNaN(date.getTime()) ? new Date() : date;
+  return valid.toISOString().replace('Z', '+0000');
+}
+
+/**
  * Extracts normalized, user-facing Jira fields from raw `fields`, `names`, and `editmeta.fields`.
  */
 export function extractIssueDetailFields(

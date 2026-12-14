@@ -36,6 +36,7 @@ import type {
   IssueAttachment,
   IssueComment,
   IssueDetailField,
+  IssueLink,
   IssueStatus,
   JiraConnectionConfig,
   JiraDashboardSummary,
@@ -82,6 +83,16 @@ export interface CreateIssueDefaults {
   sprintId?: string;
   epicKey?: string;
   linkedAssetIds?: string[];
+  summary?: string;
+  descriptionText?: string;
+  priority?: PriorityName;
+  labels?: string[];
+  storyPoints?: number;
+  dueDate?: string;
+  assigneeAccountId?: string;
+  reporterAccountId?: string;
+  isClone?: boolean;
+  cloneSourceKey?: string;
 }
 
 interface AppState {
@@ -179,7 +190,13 @@ interface AppState {
   simulateIncomingTicket: (targetQueueId?: string) => Issue;
 
   // Issue actions
-  transitionIssueStatus: (issueKey: string, nextStatus: IssueStatus, liveTransitionId?: string) => Promise<void>;
+  transitionIssueStatus: (
+    issueKey: string,
+    nextStatus: IssueStatus,
+    liveTransitionId?: string,
+    transitionFields?: Record<string, unknown>,
+    transitionComment?: string
+  ) => Promise<void>;
   updateIssue: (issueKey: string, patch: Partial<Issue>) => Promise<void>;
   loadIssueFull: (issueKey: string) => Promise<void>;
   updateIssueCustomField: (
@@ -197,7 +214,30 @@ interface AppState {
   ) => Promise<void>;
   addIssueAttachments: (issueKey: string, files: AttachmentUploadInput[]) => Promise<IssueAttachment[]>;
   deleteIssueAttachment: (issueKey: string, attachmentId: string) => Promise<boolean>;
-  addWorklog: (issueKey: string, timeSpentSeconds: number, comment: string) => Promise<boolean>;
+  addWorklog: (
+    issueKey: string,
+    timeSpentSeconds: number,
+    comment: string,
+    startedIso?: string
+  ) => Promise<boolean>;
+  updateWorklog: (
+    issueKey: string,
+    worklogId: string,
+    timeSpentSeconds: number,
+    comment: string,
+    startedIso?: string
+  ) => Promise<boolean>;
+  deleteWorklog: (issueKey: string, worklogId: string) => Promise<boolean>;
+  loadIssueWatchers: (issueKey: string) => Promise<void>;
+  toggleIssueWatch: (issueKey: string) => Promise<void>;
+  addIssueLink: (
+    issueKey: string,
+    targetIssueKey: string,
+    linkTypeName: string,
+    direction: 'outward' | 'inward',
+    relationshipLabel?: string
+  ) => Promise<boolean>;
+  removeIssueLink: (issueKey: string, linkId: string) => Promise<boolean>;
   toggleSubtask: (issueKey: string, subtaskId: string) => Promise<void>;
   addSubtask: (issueKey: string, summary: string) => Promise<void>;
   bulkUpdateIssues: (
@@ -1209,7 +1249,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     return newIssue;
   },
 
-  transitionIssueStatus: async (issueKey, nextStatus, liveTransitionId) => {
+  transitionIssueStatus: async (
+    issueKey,
+    nextStatus,
+    liveTransitionId,
+    transitionFields,
+    transitionComment
+  ) => {
     const prev = get().issues;
     const nowIso = new Date().toISOString();
     const user = get().currentUser;
@@ -1217,9 +1263,29 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const updated = s.issues.map((issue) => {
         if (issue.key !== issueKey) return issue;
+        const rawRes = transitionFields?.resolution as Record<string, any> | string | undefined;
+        const nextResolution =
+          typeof rawRes === 'string'
+            ? rawRes
+            : rawRes?.name ?? rawRes?.value ?? rawRes?.id ?? issue.resolution;
+        const extraComment =
+          get().workspaceMode === 'demo' && transitionComment?.trim()
+            ? [
+                ...issue.comments,
+                {
+                  id: `cmt-${Date.now()}`,
+                  author: user,
+                  bodyText: transitionComment.trim(),
+                  bodyAdf: textToAdf(transitionComment.trim()),
+                  created: nowIso,
+                },
+              ]
+            : issue.comments;
         return {
           ...issue,
           status: nextStatus,
+          resolution: nextResolution,
+          comments: extraComment,
           updated: nowIso,
           history: [
             {
@@ -1260,13 +1326,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
         return;
       }
-      const res = await dataService.transitionIssueLive(issueKey, transitionId);
+      const res = await dataService.transitionIssueLive(
+        issueKey,
+        transitionId,
+        transitionFields,
+        transitionComment
+      );
       if (!res.ok) {
         set({ issues: prev });
         get().pushToast({ type: 'error', title: 'Transition failed', description: res.error });
         return;
       }
       void get().refreshLiveQueues();
+      if ((transitionFields && Object.keys(transitionFields).length > 0) || transitionComment?.trim()) {
+        void get().loadIssueFull(issueKey);
+      }
     } else {
       persistIfDemo(get());
     }
@@ -1454,6 +1528,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const assignee = input.assigneeAccountId
       ? s.users.find((u) => u.accountId === input.assigneeAccountId)
       : undefined;
+    const reporter =
+      (input.reporterAccountId
+        ? s.users.find((u) => u.accountId === input.reporterAccountId)
+        : undefined) ?? s.currentUser;
     const project = s.projects.find((p) => p.key === input.projectKey);
 
     const newIssue: Issue = {
@@ -1472,7 +1550,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       priority: input.priority,
       issueType: input.issueType,
       assignee,
-      reporter: s.currentUser,
+      reporter,
       labels: input.labels,
       created: nowIso,
       updated: nowIso,
@@ -1722,11 +1800,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     return true;
   },
 
-  addWorklog: async (issueKey, timeSpentSeconds, comment) => {
+  addWorklog: async (issueKey, timeSpentSeconds, comment, startedIso) => {
     if (timeSpentSeconds <= 0) return false;
 
     if (get().workspaceMode === 'live') {
-      const res = await dataService.addWorklogLive(issueKey, timeSpentSeconds, comment);
+      const res = await dataService.addWorklogLive(
+        issueKey,
+        timeSpentSeconds,
+        comment,
+        startedIso
+      );
       if (!res.ok || !res.worklog) {
         get().pushToast({ type: 'error', title: 'Worklog failed', description: res.error });
         return false;
@@ -1742,12 +1825,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       return true;
     }
 
+    const parsedStart = startedIso ? new Date(startedIso) : new Date();
+    const safeStarted = Number.isNaN(parsedStart.getTime())
+      ? new Date().toISOString()
+      : parsedStart.toISOString();
+
     const entry: WorklogEntry = {
       id: `wl-${Date.now()}`,
       author: get().currentUser,
       timeSpentSeconds,
       timeSpentLabel: formatDuration(timeSpentSeconds),
-      started: new Date().toISOString(),
+      started: safeStarted,
       comment: comment.trim() || 'Logged work from JIRA Desktop',
     };
 
@@ -1763,6 +1851,332 @@ export const useAppStore = create<AppState>((set, get) => ({
       type: 'success',
       title: `Logged ${entry.timeSpentLabel} to ${issueKey}`,
     });
+    return true;
+  },
+
+  updateWorklog: async (issueKey, worklogId, timeSpentSeconds, comment, startedIso) => {
+    if (timeSpentSeconds <= 0) return false;
+    const prevIssues = get().issues;
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.updateWorklogLive(
+        issueKey,
+        worklogId,
+        timeSpentSeconds,
+        comment,
+        startedIso
+      );
+      if (!res.ok || !res.worklog) {
+        get().pushToast({ type: 'error', title: 'Worklog update failed', description: res.error });
+        return false;
+      }
+      set((s) => ({
+        issues: s.issues.map((i) =>
+          i.key === issueKey
+            ? {
+                ...i,
+                worklogs: i.worklogs.map((w) => (w.id === worklogId ? res.worklog! : w)),
+                updated: new Date().toISOString(),
+              }
+            : i
+        ),
+      }));
+      get().pushToast({ type: 'success', title: `Updated worklog on ${issueKey}` });
+      return true;
+    }
+
+    const parsedStart = startedIso ? new Date(startedIso) : null;
+    const nextStarted =
+      parsedStart && !Number.isNaN(parsedStart.getTime()) ? parsedStart.toISOString() : undefined;
+
+    set((s) => ({
+      issues: s.issues.map((i) =>
+        i.key === issueKey
+          ? {
+              ...i,
+              worklogs: i.worklogs.map((w) =>
+                w.id === worklogId
+                  ? {
+                      ...w,
+                      timeSpentSeconds,
+                      timeSpentLabel: formatDuration(timeSpentSeconds),
+                      comment: comment.trim() || w.comment,
+                      started: nextStarted ?? w.started,
+                    }
+                  : w
+              ),
+              updated: new Date().toISOString(),
+            }
+          : i
+      ),
+    }));
+    if (prevIssues === get().issues) return false;
+    persistIfDemo(get());
+    get().pushToast({ type: 'success', title: `Updated worklog on ${issueKey}` });
+    return true;
+  },
+
+  deleteWorklog: async (issueKey, worklogId) => {
+    const prevIssues = get().issues;
+    set((s) => ({
+      issues: s.issues.map((i) =>
+        i.key === issueKey
+          ? {
+              ...i,
+              worklogs: i.worklogs.filter((w) => w.id !== worklogId),
+              updated: new Date().toISOString(),
+            }
+          : i
+      ),
+    }));
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.deleteWorklogLive(issueKey, worklogId);
+      if (!res.ok) {
+        set({ issues: prevIssues });
+        get().pushToast({ type: 'error', title: 'Delete worklog failed', description: res.error });
+        return false;
+      }
+    } else {
+      persistIfDemo(get());
+    }
+
+    get().pushToast({ type: 'success', title: `Removed worklog from ${issueKey}` });
+    return true;
+  },
+
+  loadIssueWatchers: async (issueKey) => {
+    const issue = get().issues.find((i) => i.key === issueKey);
+    if (!issue) return;
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.getWatchersLive(issueKey);
+      if (!res.ok || !res.watchers) return;
+      set((s) => ({
+        issues: s.issues.map((i) =>
+          i.key === issueKey
+            ? {
+                ...i,
+                watchers: res.watchers!.watchers,
+                watching: res.watchers!.isWatching,
+                watchersCount: res.watchers!.watchCount,
+              }
+            : i
+        ),
+      }));
+      return;
+    }
+
+    if (!issue.watchers) {
+      const seeded = new Map<string, UserRef>();
+      if (issue.reporter?.accountId) seeded.set(issue.reporter.accountId, issue.reporter);
+      if (issue.assignee?.accountId) seeded.set(issue.assignee.accountId, issue.assignee);
+      if (issue.watching && get().currentUser?.accountId) {
+        seeded.set(get().currentUser.accountId, get().currentUser);
+      }
+      const list = Array.from(seeded.values());
+      set((s) => ({
+        issues: s.issues.map((i) =>
+          i.key === issueKey
+            ? {
+                ...i,
+                watchers: list,
+                watchersCount: i.watchersCount ?? list.length,
+              }
+            : i
+        ),
+      }));
+    }
+  },
+
+  toggleIssueWatch: async (issueKey) => {
+    const prevIssues = get().issues;
+    const issue = prevIssues.find((i) => i.key === issueKey);
+    if (!issue) return;
+
+    const me = get().currentUser;
+    const nextWatching = !Boolean(issue.watching);
+    const existingList =
+      issue.watchers ??
+      [issue.reporter, ...(issue.assignee ? [issue.assignee] : [])].filter(Boolean);
+    const nextList = nextWatching
+      ? existingList.some((w) => w.accountId === me.accountId)
+        ? existingList
+        : [...existingList, me]
+      : existingList.filter((w) => w.accountId !== me.accountId);
+    const prevCount = issue.watchersCount ?? (issue.watching ? Math.max(1, existingList.length) : existingList.length);
+    const nextCount = nextWatching ? Math.max(1, prevCount + (issue.watchers?.some((w) => w.accountId === me.accountId) ? 0 : 1)) : Math.max(0, prevCount - 1);
+
+    set((s) => ({
+      issues: s.issues.map((i) =>
+        i.key === issueKey
+          ? {
+              ...i,
+              watching: nextWatching,
+              watchers: nextList,
+              watchersCount: nextCount,
+            }
+          : i
+      ),
+    }));
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.setWatchingLive(issueKey, nextWatching);
+      if (!res.ok || !res.watchers) {
+        set({ issues: prevIssues });
+        get().pushToast({
+          type: 'error',
+          title: 'Failed to update watch status',
+          description: res.error,
+        });
+        return;
+      }
+      set((s) => ({
+        issues: s.issues.map((i) =>
+          i.key === issueKey
+            ? {
+                ...i,
+                watching: res.watchers!.isWatching,
+                watchers: res.watchers!.watchers,
+                watchersCount: res.watchers!.watchCount,
+              }
+            : i
+        ),
+      }));
+    } else {
+      persistIfDemo(get());
+    }
+  },
+
+  addIssueLink: async (issueKey, targetIssueKey, linkTypeName, direction, relationshipLabel) => {
+    const targetKey = targetIssueKey.trim().toUpperCase();
+    if (!targetKey || targetKey === issueKey) {
+      get().pushToast({
+        type: 'warning',
+        title: 'Choose a different target issue',
+      });
+      return false;
+    }
+
+    if (get().workspaceMode === 'live') {
+      const payload =
+        direction === 'outward'
+          ? { outwardIssueKey: issueKey, inwardIssueKey: targetKey, linkTypeName }
+          : { outwardIssueKey: targetKey, inwardIssueKey: issueKey, linkTypeName };
+      const res = await dataService.createIssueLinkLive(payload);
+      if (!res.ok) {
+        get().pushToast({ type: 'error', title: 'Link failed', description: res.error });
+        return false;
+      }
+      await get().loadIssueFull(issueKey);
+      get().pushToast({
+        type: 'success',
+        title: `Linked ${issueKey} → ${targetKey}`,
+      });
+      return true;
+    }
+
+    const s = get();
+    const targetIssue = s.issues.find((i) => i.key.toUpperCase() === targetKey);
+    if (!targetIssue) {
+      get().pushToast({
+        type: 'error',
+        title: `Issue "${targetKey}" not found`,
+      });
+      return false;
+    }
+
+    const baseId = `lnk-${Date.now()}`;
+    const label = relationshipLabel?.trim() || linkTypeName;
+    const newLink: IssueLink = {
+      id: `${baseId}-src`,
+      type: label,
+      direction,
+      issueKey: targetIssue.key,
+      summary: targetIssue.summary,
+      status: targetIssue.status,
+    };
+
+    const sourceIssue = s.issues.find((i) => i.key === issueKey);
+    const reverseLink: IssueLink | null = sourceIssue
+      ? {
+          id: `${baseId}-dst`,
+          type: linkTypeName,
+          direction: direction === 'outward' ? 'inward' : 'outward',
+          issueKey: sourceIssue.key,
+          summary: sourceIssue.summary,
+          status: sourceIssue.status,
+        }
+      : null;
+
+    set((curr) => ({
+      issues: curr.issues.map((i) => {
+        if (i.key === issueKey) {
+          return {
+            ...i,
+            issueLinks: [...i.issueLinks, newLink],
+            updated: new Date().toISOString(),
+          };
+        }
+        if (reverseLink && i.key === targetIssue.key) {
+          return {
+            ...i,
+            issueLinks: [...i.issueLinks, reverseLink],
+            updated: new Date().toISOString(),
+          };
+        }
+        return i;
+      }),
+    }));
+    persistIfDemo(get());
+    get().pushToast({
+      type: 'success',
+      title: `Linked ${issueKey} → ${targetIssue.key}`,
+    });
+    return true;
+  },
+
+  removeIssueLink: async (issueKey, linkId) => {
+    const prevIssues = get().issues;
+    const basePrefix = linkId.endsWith('-src') || linkId.endsWith('-dst')
+      ? linkId.slice(0, -4)
+      : null;
+
+    set((s) => ({
+      issues: s.issues.map((i) => {
+        if (i.key === issueKey) {
+          return {
+            ...i,
+            issueLinks: i.issueLinks.filter((l) => l.id !== linkId),
+            updated: new Date().toISOString(),
+          };
+        }
+        if (get().workspaceMode === 'demo' && basePrefix) {
+          return {
+            ...i,
+            issueLinks: i.issueLinks.filter((l) => !l.id.startsWith(`${basePrefix}-`)),
+          };
+        }
+        return i;
+      }),
+    }));
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.deleteIssueLinkLive(linkId);
+      if (!res.ok) {
+        set({ issues: prevIssues });
+        get().pushToast({
+          type: 'error',
+          title: 'Failed to remove link',
+          description: res.error,
+        });
+        return false;
+      }
+    } else {
+      persistIfDemo(get());
+    }
+
+    get().pushToast({ type: 'success', title: `Removed issue link on ${issueKey}` });
     return true;
   },
 

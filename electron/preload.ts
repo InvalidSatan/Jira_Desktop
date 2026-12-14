@@ -54,10 +54,20 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:updateIssueField', issueKey, fieldKey, value),
     searchAssignableUsers: (issueKey, query) =>
       ipcRenderer.invoke('jira:searchAssignableUsers', issueKey, query),
+    searchUsers: (query) => ipcRenderer.invoke('jira:searchUsers', query),
     getTransitions: (issueKey) => ipcRenderer.invoke('jira:getTransitions', issueKey),
-    transitionIssue: (issueKey, transitionId) =>
-      ipcRenderer.invoke('jira:transitionIssue', issueKey, transitionId),
+    transitionIssue: (issueKey, transitionId, fields, comment) =>
+      ipcRenderer.invoke('jira:transitionIssue', issueKey, transitionId, fields, comment),
     createIssue: (input) => ipcRenderer.invoke('jira:createIssue', input),
+    getProjectCreateMeta: (projectKey) =>
+      ipcRenderer.invoke('jira:getProjectCreateMeta', projectKey),
+    getCreateMetaFields: (projectKey, issueTypeId) =>
+      ipcRenderer.invoke('jira:getCreateMetaFields', projectKey, issueTypeId),
+    getWatchers: (issueKey) => ipcRenderer.invoke('jira:getWatchers', issueKey),
+    setWatching: (issueKey, watch) => ipcRenderer.invoke('jira:setWatching', issueKey, watch),
+    getIssueLinkTypes: () => ipcRenderer.invoke('jira:getIssueLinkTypes'),
+    createIssueLink: (input) => ipcRenderer.invoke('jira:createIssueLink', input),
+    deleteIssueLink: (linkId) => ipcRenderer.invoke('jira:deleteIssueLink', linkId),
     updateIssue: (issueKey, patch) => ipcRenderer.invoke('jira:updateIssue', issueKey, patch),
     addComment: (issueKey, bodyText, isInternal, bodyAdf) =>
       ipcRenderer.invoke('jira:addComment', issueKey, bodyText, isInternal, bodyAdf),
@@ -69,8 +79,19 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:getAttachmentContent', targetUrl, fallbackMimeType),
     saveAttachmentFile: (input) =>
       ipcRenderer.invoke('jira:saveAttachmentFile', input),
-    addWorklog: (issueKey, timeSpentSeconds, comment) =>
-      ipcRenderer.invoke('jira:addWorklog', issueKey, timeSpentSeconds, comment),
+    addWorklog: (issueKey, timeSpentSeconds, comment, startedIso) =>
+      ipcRenderer.invoke('jira:addWorklog', issueKey, timeSpentSeconds, comment, startedIso),
+    updateWorklog: (issueKey, worklogId, timeSpentSeconds, comment, startedIso) =>
+      ipcRenderer.invoke(
+        'jira:updateWorklog',
+        issueKey,
+        worklogId,
+        timeSpentSeconds,
+        comment,
+        startedIso
+      ),
+    deleteWorklog: (issueKey, worklogId) =>
+      ipcRenderer.invoke('jira:deleteWorklog', issueKey, worklogId),
     answerApproval: (issueKey, approvalId, decision) =>
       ipcRenderer.invoke('jira:answerApproval', issueKey, approvalId, decision),
     getQueueIssues: (serviceDeskId, queueId, maxResults, start) =>

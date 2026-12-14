@@ -12,11 +12,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { STATUS_CATALOG } from '../../data/demoData';
+import { dataService } from '../../services/dataService';
 import type { Issue, IssueStatus, PriorityName } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
 import { exportToCsv, exportToJson, formatRelativeTime } from '../../utils/formatters';
 import { evaluateJql } from '../../utils/queryEngine';
 import { IssueTypeIcon, PriorityBadge, StatusBadge, UserAvatar } from '../common/Badges';
+import { UserPicker } from '../common/UserPicker';
 
 const JQL_SNIPPETS = [
   { label: 'My Open', jql: 'assignee = currentUser() AND statusCategory != "Done" ORDER BY priority DESC' },
@@ -462,28 +464,25 @@ export const IssueExplorerView: React.FC = () => {
               ))}
             </select>
 
-            <select
-              defaultValue=""
-              onChange={(e) => {
-                const u =
-                  e.target.value === '__UNASSIGN__'
-                    ? undefined
-                    : users.find((x) => x.accountId === e.target.value);
-                void bulkUpdateIssues(selectedKeys, { assignee: u });
-                e.target.value = '';
-              }}
-              className="rounded-lg border border-subtle bg-surface px-2.5 py-1 text-xs text-txt-primary"
-            >
-              <option value="" disabled>
-                Assign To...
-              </option>
-              <option value="__UNASSIGN__">Unassigned</option>
-              {users.map((u) => (
-                <option key={u.accountId} value={u.accountId}>
-                  {u.displayName}
-                </option>
-              ))}
-            </select>
+            <div className="w-44">
+              <UserPicker
+                compact
+                placement="top"
+                allowUnassigned
+                unassignedLabel="Unassigned"
+                placeholder="Assign To..."
+                users={users}
+                onSearchRemote={
+                  workspaceMode === 'live'
+                    ? async (q) => {
+                        const res = await dataService.searchUsersLive(q);
+                        return res.ok ? res.users : [];
+                      }
+                    : undefined
+                }
+                onSelect={(u) => void bulkUpdateIssues(selectedKeys, { assignee: u })}
+              />
+            </div>
 
             <button
               type="button"

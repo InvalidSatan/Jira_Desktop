@@ -581,6 +581,16 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle('jira:searchUsers', async (_event, query?: string) => {
+    try {
+      const { client } = getLiveClient();
+      const users = await client.searchUsers(query);
+      return { ok: true, users };
+    } catch (err: any) {
+      return { ok: false, users: [], error: err?.message ?? 'Failed to search users.' };
+    }
+  });
+
   ipcMain.handle('jira:getTransitions', async (_event, issueKey: string) => {
     try {
       const { client } = getLiveClient();
@@ -591,15 +601,24 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:transitionIssue', async (_event, issueKey: string, transitionId: string) => {
-    try {
-      const { client } = getLiveClient();
-      await client.transitionIssue(issueKey, transitionId);
-      return { ok: true };
-    } catch (err: any) {
-      return { ok: false, error: err?.message ?? 'Transition failed.' };
+  ipcMain.handle(
+    'jira:transitionIssue',
+    async (
+      _event,
+      issueKey: string,
+      transitionId: string,
+      fields?: Record<string, unknown>,
+      comment?: string
+    ) => {
+      try {
+        const { client } = getLiveClient();
+        await client.transitionIssue(issueKey, transitionId, fields, comment);
+        return { ok: true };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Transition failed.' };
+      }
     }
-  });
+  );
 
   ipcMain.handle('jira:createIssue', async (_event, input: CreateIssueInput) => {
     try {
@@ -608,6 +627,94 @@ function registerIpcHandlers(): void {
       return { ok: true, issue };
     } catch (err: any) {
       return { ok: false, error: err?.message ?? 'Create issue failed.' };
+    }
+  });
+
+  ipcMain.handle('jira:getProjectCreateMeta', async (_event, projectKey: string) => {
+    try {
+      const { client } = getLiveClient();
+      const meta = await client.getProjectCreateMeta(projectKey);
+      return { ok: true, ...meta };
+    } catch (err: any) {
+      return {
+        ok: false,
+        issueTypes: [],
+        requestTypes: [],
+        error: err?.message ?? 'Failed to load project create metadata.',
+      };
+    }
+  });
+
+  ipcMain.handle(
+    'jira:getCreateMetaFields',
+    async (_event, projectKey: string, issueTypeId: string) => {
+      try {
+        const { client } = getLiveClient();
+        const fields = await client.getCreateMetaFields(projectKey, issueTypeId);
+        return { ok: true, fields };
+      } catch (err: any) {
+        return {
+          ok: false,
+          fields: [],
+          error: err?.message ?? 'Failed to load issue type fields.',
+        };
+      }
+    }
+  );
+
+  ipcMain.handle('jira:getWatchers', async (_event, issueKey: string) => {
+    try {
+      const { client } = getLiveClient();
+      const watchers = await client.getWatchers(issueKey);
+      return { ok: true, watchers };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? 'Failed to load watchers.' };
+    }
+  });
+
+  ipcMain.handle('jira:setWatching', async (_event, issueKey: string, watch: boolean) => {
+    try {
+      const { client } = getLiveClient();
+      const watchers = await client.setWatching(issueKey, watch);
+      return { ok: true, watchers };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? 'Failed to update watch status.' };
+    }
+  });
+
+  ipcMain.handle('jira:getIssueLinkTypes', async () => {
+    try {
+      const { client } = getLiveClient();
+      const linkTypes = await client.getIssueLinkTypes();
+      return { ok: true, linkTypes };
+    } catch (err: any) {
+      return { ok: false, linkTypes: [], error: err?.message ?? 'Failed to load link types.' };
+    }
+  });
+
+  ipcMain.handle(
+    'jira:createIssueLink',
+    async (
+      _event,
+      input: { inwardIssueKey: string; outwardIssueKey: string; linkTypeName: string }
+    ) => {
+      try {
+        const { client } = getLiveClient();
+        await client.createIssueLink(input);
+        return { ok: true };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Failed to create issue link.' };
+      }
+    }
+  );
+
+  ipcMain.handle('jira:deleteIssueLink', async (_event, linkId: string) => {
+    try {
+      const { client } = getLiveClient();
+      await client.deleteIssueLink(linkId);
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? 'Failed to remove issue link.' };
     }
   });
 
@@ -730,16 +837,58 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'jira:addWorklog',
-    async (_event, issueKey: string, timeSpentSeconds: number, comment: string) => {
+    async (
+      _event,
+      issueKey: string,
+      timeSpentSeconds: number,
+      comment: string,
+      startedIso?: string
+    ) => {
       try {
         const { client } = getLiveClient();
-        const worklog = await client.addWorklog(issueKey, timeSpentSeconds, comment);
+        const worklog = await client.addWorklog(issueKey, timeSpentSeconds, comment, startedIso);
         return { ok: true, worklog };
       } catch (err: any) {
         return { ok: false, error: err?.message ?? 'Add worklog failed.' };
       }
     }
   );
+
+  ipcMain.handle(
+    'jira:updateWorklog',
+    async (
+      _event,
+      issueKey: string,
+      worklogId: string,
+      timeSpentSeconds: number,
+      comment: string,
+      startedIso?: string
+    ) => {
+      try {
+        const { client } = getLiveClient();
+        const worklog = await client.updateWorklog(
+          issueKey,
+          worklogId,
+          timeSpentSeconds,
+          comment,
+          startedIso
+        );
+        return { ok: true, worklog };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Update worklog failed.' };
+      }
+    }
+  );
+
+  ipcMain.handle('jira:deleteWorklog', async (_event, issueKey: string, worklogId: string) => {
+    try {
+      const { client } = getLiveClient();
+      await client.deleteWorklog(issueKey, worklogId);
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? 'Delete worklog failed.' };
+    }
+  });
 
   ipcMain.handle(
     'jira:answerApproval',

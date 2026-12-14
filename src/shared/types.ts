@@ -265,6 +265,8 @@ export interface Issue {
   hasStoryPointsField?: boolean;
   detailsLoaded?: boolean;
   watching?: boolean;
+  watchersCount?: number;
+  watchers?: UserRef[];
   mentionedMe?: boolean;
 }
 
@@ -624,16 +626,49 @@ export interface LiveWorkspaceSyncResult {
 export interface CreateIssueInput {
   projectKey: string;
   issueType: IssueTypeName;
+  issueTypeId?: string;
   summary: string;
   descriptionText: string;
   priority: PriorityName;
   assigneeAccountId?: string;
+  reporterAccountId?: string;
   sprintId?: string;
   epicKey?: string;
   storyPoints?: number;
   dueDate?: string;
   labels: string[];
   linkedAssetIds: string[];
+  requestTypeId?: string;
+  serviceDeskId?: string;
+  customFields?: Record<string, unknown>;
+}
+
+export interface IssueLinkTypeOption {
+  id: string;
+  name: string;
+  inward: string;
+  outward: string;
+}
+
+export interface IssueWatchersInfo {
+  watchCount: number;
+  isWatching: boolean;
+  watchers: UserRef[];
+}
+
+export interface CreateMetaIssueType {
+  id: string;
+  name: string;
+  description?: string;
+  subtask?: boolean;
+}
+
+export interface JsmRequestTypeOption {
+  id: string;
+  serviceDeskId: string;
+  name: string;
+  description?: string;
+  issueTypeId?: string;
 }
 
 export interface CreateAssetInput {
@@ -651,6 +686,8 @@ export interface IssueTransitionOption {
   id: string;
   name: string;
   toStatus: IssueStatus;
+  hasScreen?: boolean;
+  fields?: IssueDetailField[];
 }
 
 export interface ToastMessage {
@@ -743,9 +780,43 @@ export interface JiraDesktopBridge {
       issueKey: string,
       query?: string
     ) => Promise<{ ok: boolean; users: UserRef[]; error?: string }>;
+    searchUsers: (query?: string) => Promise<{ ok: boolean; users: UserRef[]; error?: string }>;
     getTransitions: (issueKey: string) => Promise<{ ok: boolean; transitions: IssueTransitionOption[]; error?: string }>;
-    transitionIssue: (issueKey: string, transitionId: string) => Promise<{ ok: boolean; error?: string }>;
+    transitionIssue: (
+      issueKey: string,
+      transitionId: string,
+      fields?: Record<string, unknown>,
+      comment?: string
+    ) => Promise<{ ok: boolean; error?: string }>;
     createIssue: (input: CreateIssueInput) => Promise<{ ok: boolean; issue?: Issue; error?: string }>;
+    getProjectCreateMeta: (projectKey: string) => Promise<{
+      ok: boolean;
+      issueTypes: CreateMetaIssueType[];
+      requestTypes: JsmRequestTypeOption[];
+      error?: string;
+    }>;
+    getCreateMetaFields: (
+      projectKey: string,
+      issueTypeId: string
+    ) => Promise<{ ok: boolean; fields: IssueDetailField[]; error?: string }>;
+    getWatchers: (
+      issueKey: string
+    ) => Promise<{ ok: boolean; watchers?: IssueWatchersInfo; error?: string }>;
+    setWatching: (
+      issueKey: string,
+      watch: boolean
+    ) => Promise<{ ok: boolean; watchers?: IssueWatchersInfo; error?: string }>;
+    getIssueLinkTypes: () => Promise<{
+      ok: boolean;
+      linkTypes: IssueLinkTypeOption[];
+      error?: string;
+    }>;
+    createIssueLink: (input: {
+      inwardIssueKey: string;
+      outwardIssueKey: string;
+      linkTypeName: string;
+    }) => Promise<{ ok: boolean; error?: string }>;
+    deleteIssueLink: (linkId: string) => Promise<{ ok: boolean; error?: string }>;
     updateIssue: (issueKey: string, patch: Partial<Issue>) => Promise<{ ok: boolean; error?: string }>;
     addComment: (
       issueKey: string,
@@ -773,8 +844,20 @@ export interface JiraDesktopBridge {
     addWorklog: (
       issueKey: string,
       timeSpentSeconds: number,
-      comment: string
+      comment: string,
+      startedIso?: string
     ) => Promise<{ ok: boolean; worklog?: WorklogEntry; error?: string }>;
+    updateWorklog: (
+      issueKey: string,
+      worklogId: string,
+      timeSpentSeconds: number,
+      comment: string,
+      startedIso?: string
+    ) => Promise<{ ok: boolean; worklog?: WorklogEntry; error?: string }>;
+    deleteWorklog: (
+      issueKey: string,
+      worklogId: string
+    ) => Promise<{ ok: boolean; error?: string }>;
     answerApproval: (
       issueKey: string,
       approvalId: string,

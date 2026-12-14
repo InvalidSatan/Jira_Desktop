@@ -676,3 +676,243 @@ describe('JiraCloudClient ADF comment & description payloads', () => {
     expect(sent.fields.description).toEqual(verbatimAdf);
   });
 });
+
+describe('JiraCloudClient Phase 3 ticket operations & createmeta', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('parses transition screen fields and submits fields + ADF comment on transitionIssue', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            transitions: [
+              {
+                id: '41',
+                name: 'Resolve',
+                hasScreen: true,
+                to: { id: '5', name: 'Done', statusCategory: { key: 'done' } },
+                fields: {
+                  comment: { name: 'Comment' },
+                  resolution: {
+                    name: 'Resolution',
+                    required: true,
+                    schema: { type: 'resolution' },
+                    allowedValues: [{ id: '10000', name: 'Fixed' }],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    const transitions = await client.getTransitions('DEV-1');
+    expect(String(fetchMock.mock.calls[0][0])).toContain('expand=transitions.fields');
+    expect(transitions[0]?.hasScreen).toBe(true);
+    expect(transitions[0]?.fields?.map((f) => f.key)).toEqual(['resolution']);
+    expect(transitions[0]?.fields?.[0]?.required).toBe(true);
+
+    await client.transitionIssue(
+      'DEV-1',
+      '41',
+      { resolution: { id: '10000' } },
+      'Deployed hotfix'
+    );
+    const sent = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    expect(sent.transition).toEqual({ id: '41' });
+    expect(sent.fields).toEqual({ resolution: { id: '10000' } });
+    expect(sent.update.comment[0].add.body.type).toBe('doc');
+  });
+
+  it('toggles watchers via POST and DELETE /watchers and creates/deletes issue links', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ accountId: 'acc-me', displayName: 'Me' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            watchCount: 2,
+            isWatching: true,
+            watchers: [
+              { accountId: 'acc-1', displayName: 'Lead' },
+              { accountId: 'acc-me', displayName: 'Me' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            watchCount: 1,
+            isWatching: false,
+            watchers: [{ accountId: 'acc-1', displayName: 'Lead' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 201 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    const watched = await client.setWatching('DEV-2', true);
+    expect(watched.isWatching).toBe(true);
+    expect(watched.watchCount).toBe(2);
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toBe('acc-me');
+
+    const unwatched = await client.setWatching('DEV-2', false);
+    expect(unwatched.isWatching).toBe(false);
+    expect(String(fetchMock.mock.calls[3][0])).toContain('accountId=acc-me');
+    expect(fetchMock.mock.calls[3][1]?.method).toBe('DELETE');
+
+    await client.createIssueLink({
+      outwardIssueKey: 'DEV-1',
+      inwardIssueKey: 'DEV-2',
+      linkTypeName: 'Blocks',
+    });
+    const linkPayload = JSON.parse(String(fetchMock.mock.calls[5][1]?.body));
+    expect(linkPayload).toEqual({
+      type: { name: 'Blocks' },
+      outwardIssue: { key: 'DEV-1' },
+      inwardIssue: { key: 'DEV-2' },
+    });
+
+    await client.deleteIssueLink('lnk-77');
+    expect(String(fetchMock.mock.calls[6][0])).toContain('/rest/api/3/issueLink/lnk-77');
+    expect(fetchMock.mock.calls[6][1]?.method).toBe('DELETE');
+  });
+
+  it('updates/deletes worklogs and loads cached project createmeta issue types and fields', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'wl-9',
+            author: { accountId: 'acc-me', displayName: 'Me' },
+            timeSpentSeconds: 3600,
+            timeSpent: '1h',
+            started: '2026-12-14T15:30:00.000+0000',
+            comment: {
+              version: 1,
+              type: 'doc',
+              content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Updated work' }] }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            issueTypes: [
+              { id: '10001', name: 'Incident', subtask: false },
+              { id: '10002', name: 'Sub-task', subtask: true },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            values: [{ id: '4', projectKey: 'ITSM' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            values: [{ id: '55', name: 'Report System Outage', issueTypeId: '10001' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            fields: [
+              {
+                fieldId: 'customfield_900',
+                name: 'Impact Scope',
+                required: true,
+                schema: { type: 'option' },
+                allowedValues: [{ id: '1', value: 'Enterprise' }],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    const updatedWl = await client.updateWorklog(
+      'ITSM-5',
+      'wl-9',
+      3600,
+      'Updated work',
+      '2026-12-14T15:30:00.000Z'
+    );
+    expect(updatedWl.id).toBe('wl-9');
+    const wlBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(wlBody.started).toBe('2026-12-14T15:30:00.000+0000');
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('PUT');
+
+    await client.deleteWorklog('ITSM-5', 'wl-9');
+    expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
+
+    const projMeta = await client.getProjectCreateMeta('ITSM');
+    expect(projMeta.issueTypes).toEqual([
+      { id: '10001', name: 'Incident', description: undefined, subtask: false },
+    ]);
+    expect(projMeta.requestTypes).toEqual([
+      {
+        id: '55',
+        serviceDeskId: '4',
+        name: 'Report System Outage',
+        description: undefined,
+        issueTypeId: '10001',
+      },
+    ]);
+
+    const fields = await client.getCreateMetaFields('ITSM', '10001');
+    expect(fields).toHaveLength(1);
+    expect(fields[0]?.key).toBe('customfield_900');
+    expect(fields[0]?.required).toBe(true);
+    expect(fields[0]?.kind).toBe('select');
+  });
+});

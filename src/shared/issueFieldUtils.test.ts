@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   buildJiraFieldUpdatePayload,
   extractIssueDetailFields,
+  formatJiraWorklogStarted,
+  parseJiraFieldMetadata,
 } from './issueFieldUtils';
 
 describe('extractIssueDetailFields', () => {
@@ -249,5 +251,50 @@ describe('buildJiraFieldUpdatePayload', () => {
         ''
       )
     ).toBeNull();
+  });
+});
+
+describe('parseJiraFieldMetadata & formatJiraWorklogStarted', () => {
+  it('parses transition/createmeta field metadata into IssueDetailField', () => {
+    const resolution = parseJiraFieldMetadata('resolution', {
+      name: 'Resolution',
+      required: true,
+      schema: { type: 'resolution' },
+      allowedValues: [
+        { id: '10000', name: 'Done' },
+        { id: '10001', name: 'Won\'t Do' },
+      ],
+    });
+    expect(resolution.kind).toBe('select');
+    expect(resolution.required).toBe(true);
+    expect(resolution.editable).toBe(true);
+    expect(resolution.allowedValues?.map((o) => o.label)).toEqual(['Done', 'Won\'t Do']);
+
+    const numField = parseJiraFieldMetadata('customfield_10123', {
+      name: 'Users Impacted',
+      required: false,
+      defaultValue: 10,
+      schema: { type: 'number' },
+      operations: ['set'],
+    });
+    expect(numField.kind).toBe('number');
+    expect(numField.displayValue).toBe('10');
+
+    const userField = parseJiraFieldMetadata('customfield_10124', {
+      name: 'Approver',
+      required: true,
+      schema: { type: 'user' },
+    });
+    expect(userField.kind).toBe('user');
+    expect(userField.required).toBe(true);
+  });
+
+  it('formats worklog started timestamp into Jira Cloud ISO+0000 format', () => {
+    const out = formatJiraWorklogStarted(new Date('2026-12-14T15:30:45.123Z'));
+    expect(out).toBe('2026-12-14T15:30:45.123+0000');
+    expect(out.endsWith('Z')).toBe(false);
+
+    const fromStr = formatJiraWorklogStarted('2026-12-14T15:30:00.000Z');
+    expect(fromStr).toBe('2026-12-14T15:30:00.000+0000');
   });
 });

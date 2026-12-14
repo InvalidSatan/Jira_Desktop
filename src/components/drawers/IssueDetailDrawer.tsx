@@ -12,6 +12,7 @@ import {
   Edit3,
   ExternalLink,
   Eye,
+  EyeOff,
   FileCode,
   FileText,
   GitBranch,
@@ -34,6 +35,7 @@ import {
   Trash2,
   Upload,
   UserPlus,
+  Users,
   X,
   XCircle,
   Zap,
@@ -63,8 +65,10 @@ import {
   readBrowserFileForUpload,
 } from '../../utils/attachmentBrowser';
 import type {
+  Issue,
   IssueAttachment,
   IssueDetailField,
+  IssueLinkTypeOption,
   IssueStatus,
   IssueTransitionOption,
   PriorityName,
@@ -83,6 +87,8 @@ import {
 } from '../../utils/formatters';
 import { AdfRenderer } from '../common/AdfRenderer';
 import { RichAdfComposer } from '../common/RichAdfComposer';
+import { TransitionFieldsModal } from '../common/TransitionFieldsModal';
+import { UserPicker } from '../common/UserPicker';
 import { AttachmentPreviewModal } from '../common/AttachmentPreviewModal';
 import {
   AssetStatusBadge,
@@ -603,6 +609,23 @@ function mergeMentionCandidate(
   return [...prev, candidate];
 }
 
+const DEFAULT_DEMO_LINK_TYPES: IssueLinkTypeOption[] = [
+  { id: 'lt-blocks', name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+  { id: 'lt-relates', name: 'Relates', inward: 'relates to', outward: 'relates to' },
+  { id: 'lt-dup', name: 'Duplicate', inward: 'is duplicated by', outward: 'duplicates' },
+  { id: 'lt-cloners', name: 'Cloners', inward: 'is cloned by', outward: 'clones' },
+];
+
+function toDatetimeLocalValue(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+}
+
 export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   embedded = false,
 }) => {
@@ -635,6 +658,12 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     addIssueAttachments,
     deleteIssueAttachment,
     addWorklog,
+    updateWorklog,
+    deleteWorklog,
+    loadIssueWatchers,
+    toggleIssueWatch,
+    addIssueLink,
+    removeIssueLink,
     toggleSubtask,
     addSubtask,
     answerApproval,
@@ -670,6 +699,19 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   const [newTemplateTitle, setNewTemplateTitle] = useState('');
   const [worklogDuration, setWorklogDuration] = useState('30m');
   const [worklogComment, setWorklogComment] = useState('');
+  const [worklogStarted, setWorklogStarted] = useState('');
+  const [editingWorklogId, setEditingWorklogId] = useState<string | null>(null);
+  const [editWorklogDuration, setEditWorklogDuration] = useState('');
+  const [editWorklogComment, setEditWorklogComment] = useState('');
+  const [editWorklogStarted, setEditWorklogStarted] = useState('');
+  const [pendingTransition, setPendingTransition] = useState<IssueTransitionOption | null>(null);
+  const [watchersOpen, setWatchersOpen] = useState(false);
+  const [linkPickerOpen, setLinkPickerOpen] = useState(false);
+  const [linkTypes, setLinkTypes] = useState<IssueLinkTypeOption[]>([]);
+  const [selectedLinkOption, setSelectedLinkOption] = useState('Blocks::outward::blocks');
+  const [linkSearch, setLinkSearch] = useState('');
+  const [remoteLinkMatches, setRemoteLinkMatches] = useState<Issue[]>([]);
+  const [searchingLinks, setSearchingLinks] = useState(false);
   const [newSubtask, setNewSubtask] = useState('');
   const [newLabel, setNewLabel] = useState('');
   const [showEmptyFields, setShowEmptyFields] = useState(false);
@@ -723,6 +765,13 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     setTemplateSearch('');
     setSavingTemplateOpen(false);
     setNewTemplateTitle('');
+    setPendingTransition(null);
+    setWatchersOpen(false);
+    setLinkPickerOpen(false);
+    setLinkSearch('');
+    setRemoteLinkMatches([]);
+    setWorklogStarted('');
+    setEditingWorklogId(null);
     setShowEmptyFields(false);
     setAssetPickerOpen(false);
     setLiveTransitions([]);
@@ -781,6 +830,54 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     },
     [workspaceMode, issue?.key]
   );
+
+  const searchAllUsers = useCallback(
+    async (query: string) => {
+      if (workspaceMode !== 'live') return [];
+      const res = await dataService.searchUsersLive(query);
+      return res.ok ? res.users : [];
+    },
+    [workspaceMode]
+  );
+
+  useEffect(() => {
+    if (!linkPickerOpen || workspaceMode !== 'live') {
+      setRemoteLinkMatches([]);
+      setSearchingLinks(false);
+      return;
+    }
+    const q = linkSearch.trim();
+    if (q.length < 2) {
+      setRemoteLinkMatches([]);
+      setSearchingLinks(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingLinks(true);
+    const timer = window.setTimeout(() => {
+      const sanitized = q.replace(/"/g, '\\"');
+      const jql = /^[A-Z][A-Z0-9_]*-\d+$/i.test(q)
+        ? `key = "${q.toUpperCase()}"`
+        : `text ~ "${sanitized}" ORDER BY updated DESC`;
+      void dataService
+        .searchIssuesLive(jql, 10)
+        .then((res) => {
+          if (cancelled) return;
+          setRemoteLinkMatches(res.ok ? res.issues : []);
+          setSearchingLinks(false);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setRemoteLinkMatches([]);
+            setSearchingLinks(false);
+          }
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [linkPickerOpen, linkSearch, workspaceMode]);
 
   const uploadFilesToIssue = useCallback(
     async (files: File[], isClipboardScreenshot = false) => {
@@ -1077,8 +1174,34 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
       return;
     }
     const msg = worklogComment;
-    setWorklogComment('');
-    await addWorklog(issue.key, secs, msg);
+    const startedArg = worklogStarted || undefined;
+    const ok = await addWorklog(issue.key, secs, msg, startedArg);
+    if (ok) {
+      setWorklogComment('');
+      setWorklogStarted('');
+    }
+  };
+
+  const handleSaveEditedWorklog = async (worklogId: string) => {
+    const secs = parseDurationToSeconds(editWorklogDuration);
+    if (!secs || secs <= 0) {
+      pushToast({
+        type: 'warning',
+        title: 'Invalid duration format',
+        description: 'Use Jira notation such as 1h 30m, 45m, or 2d.',
+      });
+      return;
+    }
+    const ok = await updateWorklog(
+      issue.key,
+      worklogId,
+      secs,
+      editWorklogComment,
+      editWorklogStarted || undefined
+    );
+    if (ok) {
+      setEditingWorklogId(null);
+    }
   };
 
   const handleAddLabel = (e: React.FormEvent) => {
@@ -1185,7 +1308,15 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
               onChange={(e) => {
                 if (workspaceMode === 'live' && liveTransitions.length > 0) {
                   const opt = liveTransitions.find((t) => t.toStatus.name === e.target.value);
-                  if (opt) void transitionIssueStatus(issue.key, opt.toStatus, opt.id);
+                  if (!opt) return;
+                  const needsScreen =
+                    (opt.fields ?? []).some((f) => f.required) ||
+                    (Boolean(opt.hasScreen) && (opt.fields?.length ?? 0) > 0);
+                  if (needsScreen) {
+                    setPendingTransition(opt);
+                  } else {
+                    void transitionIssueStatus(issue.key, opt.toStatus, opt.id);
+                  }
                 } else {
                   const found = DEMO_STATUS_OPTIONS.find((s) => s.name === e.target.value);
                   if (found) void transitionIssueStatus(issue.key, found);
@@ -1244,6 +1375,93 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                 Start Timer
               </button>
             )}
+
+            {/* Watchers Toggle & List */}
+            <div className="relative flex items-center">
+              <button
+                type="button"
+                onClick={() => void toggleIssueWatch(issue.key)}
+                title={issue.watching ? 'Unwatch issue' : 'Watch issue'}
+                className={`inline-flex items-center gap-1 rounded-l-md border px-2 py-1 text-xs font-medium transition-colors ${
+                  issue.watching
+                    ? 'border-accent/45 bg-accent-subtle text-accent'
+                    : 'border-subtle bg-elevated text-txt-secondary hover:text-txt-primary'
+                }`}
+              >
+                {issue.watching ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                <span className="font-mono text-[11px] tabular-nums">
+                  {issue.watchersCount ?? issue.watchers?.length ?? (issue.watching ? 1 : 0)}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextOpen = !watchersOpen;
+                  setWatchersOpen(nextOpen);
+                  if (nextOpen) void loadIssueWatchers(issue.key);
+                }}
+                title="Show watchers"
+                className="rounded-r-md border border-l-0 border-subtle bg-elevated px-1.5 py-1 text-txt-secondary hover:text-txt-primary"
+              >
+                <Users className="h-3.5 w-3.5" />
+              </button>
+
+              {watchersOpen && (
+                <div className="absolute right-0 top-full mt-1.5 z-30 w-60 rounded-xl border border-strong bg-surface p-2.5 shadow-2xl space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
+                      Watchers ({issue.watchersCount ?? issue.watchers?.length ?? 0})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setWatchersOpen(false)}
+                      className="rounded p-0.5 text-txt-muted hover:text-txt-primary"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {(issue.watchers ?? []).length === 0 ? (
+                    <p className="text-[11px] text-txt-muted py-1">No watchers loaded.</p>
+                  ) : (
+                    <div className="max-h-44 overflow-y-auto space-y-1.5">
+                      {(issue.watchers ?? []).map((w) => (
+                        <div key={w.accountId} className="flex items-center gap-2 text-xs text-txt-primary">
+                          <UserAvatar user={w} size="xs" showName />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                openCreateIssueModal({
+                  projectKey: issue.projectKey,
+                  issueType: issue.issueType,
+                  sprintId: issue.sprintId,
+                  epicKey: issue.epicKey,
+                  linkedAssetIds: issue.linkedAssetIds,
+                  summary: `CLONE - ${issue.summary}`,
+                  descriptionText: issue.descriptionText,
+                  priority: issue.priority,
+                  labels: issue.labels,
+                  storyPoints: issue.storyPoints,
+                  dueDate: issue.dueDate,
+                  assigneeAccountId: issue.assignee?.accountId,
+                  reporterAccountId: issue.reporter?.accountId,
+                  isClone: true,
+                  cloneSourceKey: issue.key,
+                })
+              }
+              title="Clone issue"
+              className="inline-flex items-center gap-1 rounded-md border border-subtle bg-elevated px-2 py-1 text-xs font-medium text-txt-secondary hover:border-strong hover:text-txt-primary transition-colors"
+            >
+              <Copy className="h-3 w-3" />
+              <span className="hidden sm:inline">Clone</span>
+            </button>
 
             {workspaceMode === 'live' && connection?.siteUrl && (
               <button
@@ -1844,37 +2062,181 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
             </div>
 
             {/* Linked Issues */}
-            {issue.issueLinks.length > 0 && (
-              <div className="rounded-xl border border-subtle bg-surface p-4 space-y-2">
+            <div className="rounded-xl border border-subtle bg-surface p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <GitBranch className="h-3.5 w-3.5 text-sky-400" />
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-txt-muted">
-                    Linked Issues
+                    Linked Issues ({issue.issueLinks.length})
                   </h3>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextOpen = !linkPickerOpen;
+                    setLinkPickerOpen(nextOpen);
+                    if (nextOpen && linkTypes.length === 0) {
+                      if (workspaceMode === 'live') {
+                        void dataService.getIssueLinkTypesLive().then((res) => {
+                          const loaded = res.ok && res.linkTypes.length > 0 ? res.linkTypes : DEFAULT_DEMO_LINK_TYPES;
+                          setLinkTypes(loaded);
+                          setSelectedLinkOption(`${loaded[0].name}::outward::${loaded[0].outward}`);
+                        });
+                      } else {
+                        setLinkTypes(DEFAULT_DEMO_LINK_TYPES);
+                        setSelectedLinkOption('Blocks::outward::blocks');
+                      }
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-subtle bg-elevated px-2 py-1 text-[11px] font-medium text-txt-secondary hover:text-txt-primary"
+                >
+                  <Plus className="h-3 w-3" />
+                  Link Issue
+                </button>
+              </div>
+
+              {linkPickerOpen && (
+                <div className="rounded-lg border border-strong bg-canvas p-2.5 space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <select
+                      value={selectedLinkOption}
+                      onChange={(e) => setSelectedLinkOption(e.target.value)}
+                      className="rounded-md border border-subtle bg-surface px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                    >
+                      {(linkTypes.length > 0 ? linkTypes : DEFAULT_DEMO_LINK_TYPES).flatMap((lt) => {
+                        const opts = [
+                          {
+                            value: `${lt.name}::outward::${lt.outward}`,
+                            label: `${lt.name} — this issue ${lt.outward}`,
+                          },
+                        ];
+                        if (lt.inward.toLowerCase() !== lt.outward.toLowerCase()) {
+                          opts.push({
+                            value: `${lt.name}::inward::${lt.inward}`,
+                            label: `${lt.name} — this issue ${lt.inward}`,
+                          });
+                        }
+                        return opts.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ));
+                      })}
+                    </select>
+                    <div className="relative flex items-center">
+                      <input
+                        value={linkSearch}
+                        onChange={(e) => setLinkSearch(e.target.value)}
+                        placeholder="Search key or summary..."
+                        className="w-full rounded-md border border-subtle bg-surface px-2.5 py-1.5 text-xs text-txt-primary placeholder:text-txt-muted focus:border-accent focus:outline-none"
+                      />
+                      {searchingLinks && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-accent absolute right-2" />
+                      )}
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const q = linkSearch.trim().toLowerCase();
+                    const merged = new Map<string, Issue>();
+                    for (const candidate of issues) {
+                      if (candidate.key !== issue.key) merged.set(candidate.key, candidate);
+                    }
+                    for (const candidate of remoteLinkMatches) {
+                      if (candidate.key !== issue.key && !merged.has(candidate.key)) {
+                        merged.set(candidate.key, candidate);
+                      }
+                    }
+                    const matches = Array.from(merged.values())
+                      .filter(
+                        (cand) =>
+                          !q ||
+                          cand.key.toLowerCase().includes(q) ||
+                          cand.summary.toLowerCase().includes(q)
+                      )
+                      .slice(0, 8);
+
+                    const [typeName, dirRaw, labelText] = selectedLinkOption.split('::');
+                    const direction: 'outward' | 'inward' =
+                      dirRaw === 'inward' ? 'inward' : 'outward';
+
+                    return matches.length === 0 ? (
+                      <div className="py-2 text-center text-xs text-txt-muted">
+                        No matching issues found.
+                      </div>
+                    ) : (
+                      <div className="max-h-40 overflow-y-auto space-y-1">
+                        {matches.map((cand) => (
+                          <button
+                            key={cand.key}
+                            type="button"
+                            onClick={() => {
+                              void addIssueLink(
+                                issue.key,
+                                cand.key,
+                                typeName || 'Relates',
+                                direction,
+                                labelText || typeName
+                              ).then((ok) => {
+                                if (ok) {
+                                  setLinkPickerOpen(false);
+                                  setLinkSearch('');
+                                }
+                              });
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs hover:bg-hover"
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <span className="font-mono text-accent shrink-0">{cand.key}</span>
+                              <span className="truncate text-txt-primary">{cand.summary}</span>
+                            </span>
+                            <StatusBadge status={cand.status} compact />
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {issue.issueLinks.length === 0 ? (
+                <p className="text-xs text-txt-muted">No linked issues yet.</p>
+              ) : (
                 <div className="space-y-1.5">
                   {issue.issueLinks.map((lnk) => (
-                    <button
+                    <div
                       key={lnk.id}
-                      type="button"
-                      onClick={() => openIssue(lnk.issueKey)}
-                      className="flex w-full items-center justify-between rounded-lg border border-subtle bg-canvas/50 px-3 py-2 text-left hover:border-accent/40 hover:bg-hover transition-colors"
+                      className="group flex items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas/50 px-3 py-2 hover:border-accent/40 hover:bg-hover transition-colors"
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] uppercase text-txt-muted">
+                      <button
+                        type="button"
+                        onClick={() => openIssue(lnk.issueKey)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] uppercase text-txt-muted shrink-0">
                           {lnk.type}
                         </span>
                         <span className="font-mono text-xs font-semibold text-accent shrink-0">
                           {lnk.issueKey}
                         </span>
                         <span className="truncate text-xs text-txt-primary">{lnk.summary}</span>
+                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <StatusBadge status={lnk.status} compact />
+                        <button
+                          type="button"
+                          onClick={() => void removeIssueLink(issue.key, lnk.id)}
+                          title="Remove issue link"
+                          className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
                       </div>
-                      <StatusBadge status={lnk.status} compact />
-                    </button>
+                    </div>
                   ))}
                 </div>
-              </div>
-            )}
+              )}
+            </div>
 
             {/* Activity Tabs: Comments / Worklogs / History */}
             <div className="rounded-xl border border-subtle bg-surface p-4 space-y-4">
@@ -2192,51 +2554,129 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                 <div className="space-y-4">
                   <form
                     onSubmit={(e) => void handleLogWork(e)}
-                    className="grid grid-cols-1 sm:grid-cols-4 gap-2 rounded-xl border border-subtle bg-canvas/60 p-3"
+                    className="space-y-2 rounded-xl border border-subtle bg-canvas/60 p-3"
                   >
-                    <input
-                      value={worklogDuration}
-                      onChange={(e) => setWorklogDuration(e.target.value)}
-                      placeholder="e.g. 1h 30m"
-                      className="rounded-lg border border-subtle bg-surface px-2.5 py-1.5 font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
-                    />
-                    <input
-                      value={worklogComment}
-                      onChange={(e) => setWorklogComment(e.target.value)}
-                      placeholder="Work description..."
-                      className="sm:col-span-2 rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      className="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover"
-                    >
-                      Log Time
-                    </button>
+                    <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
+                      <input
+                        value={worklogDuration}
+                        onChange={(e) => setWorklogDuration(e.target.value)}
+                        placeholder="e.g. 1h 30m"
+                        className="rounded-lg border border-subtle bg-surface px-2.5 py-1.5 font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
+                      />
+                      <input
+                        type="datetime-local"
+                        value={worklogStarted}
+                        onChange={(e) => setWorklogStarted(e.target.value)}
+                        title="Date & time started (optional backfill)"
+                        className="sm:col-span-2 rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                      />
+                      <input
+                        value={worklogComment}
+                        onChange={(e) => setWorklogComment(e.target.value)}
+                        placeholder="Work description..."
+                        className="sm:col-span-2 rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover"
+                      >
+                        Log Time
+                      </button>
+                    </div>
                   </form>
 
                   {issue.worklogs.length === 0 ? (
                     <p className="text-xs text-txt-muted">No time logged on this issue yet.</p>
                   ) : (
                     <div className="space-y-2">
-                      {issue.worklogs.map((w) => (
-                        <div
-                          key={w.id}
-                          className="flex items-center justify-between rounded-lg border border-subtle bg-canvas/60 px-3 py-2"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <UserAvatar user={w.author} size="xs" showName />
-                              <span className="rounded bg-accent-subtle px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
-                                {w.timeSpentLabel}
-                              </span>
+                      {issue.worklogs.map((w) =>
+                        editingWorklogId === w.id ? (
+                          <div
+                            key={w.id}
+                            className="rounded-lg border border-accent/50 bg-canvas p-3 space-y-2"
+                          >
+                            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                              <input
+                                value={editWorklogDuration}
+                                onChange={(e) => setEditWorklogDuration(e.target.value)}
+                                placeholder="Duration (e.g. 45m)"
+                                className="rounded-md border border-subtle bg-surface px-2.5 py-1 font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
+                              />
+                              <input
+                                type="datetime-local"
+                                value={editWorklogStarted}
+                                onChange={(e) => setEditWorklogStarted(e.target.value)}
+                                className="sm:col-span-2 rounded-md border border-subtle bg-surface px-2.5 py-1 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                              />
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSaveEditedWorklog(w.id)}
+                                  className="rounded-md bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-accent-hover"
+                                >
+                                  Save
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingWorklogId(null)}
+                                  className="rounded-md border border-subtle px-2 py-1 text-[11px] text-txt-secondary hover:bg-hover"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
                             </div>
-                            <p className="mt-1 text-xs text-txt-secondary">{w.comment}</p>
+                            <input
+                              value={editWorklogComment}
+                              onChange={(e) => setEditWorklogComment(e.target.value)}
+                              placeholder="Work description..."
+                              className="w-full rounded-md border border-subtle bg-surface px-2.5 py-1 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                            />
                           </div>
-                          <span className="text-[11px] text-txt-muted shrink-0">
-                            {formatRelativeTime(w.started)}
-                          </span>
-                        </div>
-                      ))}
+                        ) : (
+                          <div
+                            key={w.id}
+                            className="group flex items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas/60 px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <UserAvatar user={w.author} size="xs" showName />
+                                <span className="rounded bg-accent-subtle px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
+                                  {w.timeSpentLabel}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-xs text-txt-secondary">{w.comment}</p>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="text-[11px] text-txt-muted">
+                                {formatRelativeTime(w.started)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingWorklogId(w.id);
+                                  setEditWorklogDuration(
+                                    w.timeSpentLabel || formatDuration(w.timeSpentSeconds)
+                                  );
+                                  setEditWorklogComment(w.comment ?? '');
+                                  setEditWorklogStarted(toDatetimeLocalValue(w.started));
+                                }}
+                                title="Edit worklog"
+                                className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-txt-primary"
+                              >
+                                <Edit3 className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void deleteWorklog(issue.key, w.id)}
+                                title="Delete worklog"
+                                className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                        )
+                      )}
                     </div>
                   )}
                 </div>
@@ -2300,39 +2740,28 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                     </button>
                   )}
                 </div>
-                <select
-                  value={issue.assignee?.accountId ?? ''}
-                  onChange={(e) => {
-                    const user = assignablePool.find((u) => u.accountId === e.target.value);
-                    void updateIssue(issue.key, { assignee: user });
-                  }}
-                  className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
-                >
-                  <option value="">Unassigned</option>
-                  {assignablePool.map((u) => (
-                    <option key={u.accountId} value={u.accountId}>
-                      {u.displayName}
-                    </option>
-                  ))}
-                </select>
+                <UserPicker
+                  selectedAccountId={issue.assignee?.accountId}
+                  selectedUser={issue.assignee}
+                  users={assignablePool}
+                  allowUnassigned
+                  unassignedLabel="Unassigned"
+                  onSearchRemote={workspaceMode === 'live' ? searchMentionUsers : undefined}
+                  onSelect={(user) => void updateIssue(issue.key, { assignee: user })}
+                />
               </div>
 
               <div>
                 <label className="block text-[11px] text-txt-muted mb-1">Reporter</label>
-                <select
-                  value={issue.reporter.accountId}
-                  onChange={(e) => {
-                    const user = assignablePool.find((u) => u.accountId === e.target.value);
+                <UserPicker
+                  selectedAccountId={issue.reporter.accountId}
+                  selectedUser={issue.reporter}
+                  users={assignablePool}
+                  onSearchRemote={workspaceMode === 'live' ? searchAllUsers : undefined}
+                  onSelect={(user) => {
                     if (user) void updateIssue(issue.key, { reporter: user });
                   }}
-                  className="w-full rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
-                >
-                  {assignablePool.map((u) => (
-                    <option key={u.accountId} value={u.accountId}>
-                      {u.displayName}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
 
               <div>
@@ -2656,12 +3085,28 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   );
 
   const modalOverlay = (
-    <AttachmentPreviewModal
-      attachments={issue.attachments ?? []}
-      activeAttachmentId={previewAttachmentId}
-      onSelectAttachment={setPreviewAttachmentId}
-      onClose={() => setPreviewAttachmentId(null)}
-    />
+    <>
+      <AttachmentPreviewModal
+        attachments={issue.attachments ?? []}
+        activeAttachmentId={previewAttachmentId}
+        onSelectAttachment={setPreviewAttachmentId}
+        onClose={() => setPreviewAttachmentId(null)}
+      />
+      <TransitionFieldsModal
+        open={Boolean(pendingTransition)}
+        issueKey={issue.key}
+        transition={pendingTransition}
+        users={assignablePool}
+        onSearchUsers={workspaceMode === 'live' ? searchAllUsers : undefined}
+        onCancel={() => setPendingTransition(null)}
+        onConfirm={async (fieldsPayload, comment) => {
+          if (!pendingTransition) return;
+          const tr = pendingTransition;
+          setPendingTransition(null);
+          await transitionIssueStatus(issue.key, tr.toStatus, tr.id, fieldsPayload, comment);
+        }}
+      />
+    </>
   );
 
   if (embedded) {

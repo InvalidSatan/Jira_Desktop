@@ -15,15 +15,20 @@ import type {
   ConnectionTestResult,
   CreateAssetInput,
   CreateIssueInput,
+  CreateMetaIssueType,
   DesktopNotificationPayload,
   ImportedDashboard,
   Issue,
   IssueAttachment,
   IssueComment,
+  IssueDetailField,
+  IssueLinkTypeOption,
   IssueTransitionOption,
+  IssueWatchersInfo,
   JiraConnectionConfig,
   JiraDashboardSummary,
   JiraDesktopBridge,
+  JsmRequestTypeOption,
   LiveWatchPollRequest,
   LiveWorkspaceSyncResult,
   SaveAttachmentResult,
@@ -358,16 +363,94 @@ export const dataService = {
     return bridge.jira.searchAssignableUsers(issueKey, query);
   },
 
-  async transitionIssueLive(issueKey: string, transitionId: string): Promise<{ ok: boolean; error?: string }> {
+  async searchUsersLive(
+    query?: string
+  ): Promise<{ ok: boolean; users: UserRef[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, users: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.searchUsers(query);
+  },
+
+  async transitionIssueLive(
+    issueKey: string,
+    transitionId: string,
+    fields?: Record<string, unknown>,
+    comment?: string
+  ): Promise<{ ok: boolean; error?: string }> {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
-    return bridge.jira.transitionIssue(issueKey, transitionId);
+    return bridge.jira.transitionIssue(issueKey, transitionId, fields, comment);
   },
 
   async createIssueLive(input: CreateIssueInput): Promise<{ ok: boolean; issue?: Issue; error?: string }> {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
     return bridge.jira.createIssue(input);
+  },
+
+  async getProjectCreateMetaLive(projectKey: string): Promise<{
+    ok: boolean;
+    issueTypes: CreateMetaIssueType[];
+    requestTypes: JsmRequestTypeOption[];
+    error?: string;
+  }> {
+    const bridge = getElectronBridge();
+    if (!bridge) {
+      return { ok: false, issueTypes: [], requestTypes: [], error: 'Not in Electron runtime.' };
+    }
+    return bridge.jira.getProjectCreateMeta(projectKey);
+  },
+
+  async getCreateMetaFieldsLive(
+    projectKey: string,
+    issueTypeId: string
+  ): Promise<{ ok: boolean; fields: IssueDetailField[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, fields: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.getCreateMetaFields(projectKey, issueTypeId);
+  },
+
+  async getWatchersLive(
+    issueKey: string
+  ): Promise<{ ok: boolean; watchers?: IssueWatchersInfo; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.getWatchers(issueKey);
+  },
+
+  async setWatchingLive(
+    issueKey: string,
+    watch: boolean
+  ): Promise<{ ok: boolean; watchers?: IssueWatchersInfo; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.setWatching(issueKey, watch);
+  },
+
+  async getIssueLinkTypesLive(): Promise<{
+    ok: boolean;
+    linkTypes: IssueLinkTypeOption[];
+    error?: string;
+  }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, linkTypes: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.getIssueLinkTypes();
+  },
+
+  async createIssueLinkLive(input: {
+    inwardIssueKey: string;
+    outwardIssueKey: string;
+    linkTypeName: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.createIssueLink(input);
+  },
+
+  async deleteIssueLinkLive(linkId: string): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.deleteIssueLink(linkId);
   },
 
   async updateIssueLive(issueKey: string, patch: Partial<Issue>): Promise<{ ok: boolean; error?: string }> {
@@ -443,11 +526,33 @@ export const dataService = {
   async addWorklogLive(
     issueKey: string,
     timeSpentSeconds: number,
-    comment: string
+    comment: string,
+    startedIso?: string
   ): Promise<{ ok: boolean; worklog?: WorklogEntry; error?: string }> {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
-    return bridge.jira.addWorklog(issueKey, timeSpentSeconds, comment);
+    return bridge.jira.addWorklog(issueKey, timeSpentSeconds, comment, startedIso);
+  },
+
+  async updateWorklogLive(
+    issueKey: string,
+    worklogId: string,
+    timeSpentSeconds: number,
+    comment: string,
+    startedIso?: string
+  ): Promise<{ ok: boolean; worklog?: WorklogEntry; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.updateWorklog(issueKey, worklogId, timeSpentSeconds, comment, startedIso);
+  },
+
+  async deleteWorklogLive(
+    issueKey: string,
+    worklogId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.deleteWorklog(issueKey, worklogId);
   },
 
   async answerApprovalLive(

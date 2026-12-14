@@ -1,5 +1,9 @@
 import { adfToPlainText, textToAdf } from '../src/shared/adf';
-import { extractIssueDetailFields } from '../src/shared/issueFieldUtils';
+import {
+  extractIssueDetailFields,
+  formatJiraWorklogStarted,
+  parseJiraFieldMetadata,
+} from '../src/shared/issueFieldUtils';
 import {
   buildDeltaPollJql,
   buildPersonalDeltaJql,
@@ -26,18 +30,23 @@ import type {
   ConnectionTestResult,
   CreateAssetInput,
   CreateIssueInput,
+  CreateMetaIssueType,
   GadgetKind,
   ImportedDashboard,
   ImportedDashboardGadget,
   Issue,
   IssueAttachment,
   IssueComment,
+  IssueDetailField,
   IssueHistoryItem,
   IssueLink,
+  IssueLinkTypeOption,
   IssueStatus,
   IssueTransitionOption,
   IssueTypeName,
+  IssueWatchersInfo,
   JiraDashboardSummary,
+  JsmRequestTypeOption,
   LiveWatchPollRequest,
   LiveWorkspaceSyncResult,
   PriorityName,
@@ -850,6 +859,10 @@ export class JiraCloudClient {
   private allSerialAttrNames = new Set<string>();
   private statusTypesCache: Array<{ id: string; name: string }> | null = null;
   private objectTypeAttrsCache = new Map<string, AssetTypeAttributeDef[]>();
+  private issueLinkTypesCache: IssueLinkTypeOption[] | null = null;
+  private createMetaIssueTypesCache = new Map<string, CreateMetaIssueType[]>();
+  private createMetaFieldsCache = new Map<string, IssueDetailField[]>();
+  private serviceDeskRequestTypesCache = new Map<string, JsmRequestTypeOption[]>();
   private cachedAccountId?: string;
   private discoveredFields: DiscoveredJiraFields | null = null;
   private discoveredFieldsPromise: Promise<DiscoveredJiraFields> | null = null;
@@ -1279,6 +1292,8 @@ export class JiraCloudClient {
       originalEstimateSeconds,
       remainingEstimateSeconds,
       watching: Boolean(fields.watches?.isWatching),
+      watchersCount:
+        typeof fields.watches?.watchCount === 'number' ? fields.watches.watchCount : undefined,
       mentionedMe,
     };
   }
@@ -1370,23 +1385,55 @@ export class JiraCloudClient {
 
   async getTransitions(issueKey: string): Promise<IssueTransitionOption[]> {
     const resp = await this.requestSite<{ transitions?: any[] }>(
-      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/transitions`
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/transitions?expand=transitions.fields`
     );
-    return (resp.transitions ?? []).map((t) => ({
-      id: String(t.id),
-      name: String(t.name),
-      toStatus: {
-        id: String(t.to?.id ?? t.id),
-        name: String(t.to?.name ?? t.name),
-        category: mapStatusCategory(t.to?.statusCategory?.key),
-      },
-    }));
+    return (resp.transitions ?? []).map((t) => {
+      const rawFields = t.fields && typeof t.fields === 'object' ? t.fields : {};
+      const parsedFields: IssueDetailField[] = Object.entries(rawFields)
+        .filter(([key]) => key !== 'comment')
+        .map(([key, meta]) => parseJiraFieldMetadata(key, meta as Record<string, any>))
+        .sort((a, b) => {
+          if (a.required !== b.required) return a.required ? -1 : 1;
+          if (a.key === 'resolution') return -1;
+          if (b.key === 'resolution') return 1;
+          return a.name.localeCompare(b.name);
+        });
+
+      return {
+        id: String(t.id),
+        name: String(t.name),
+        toStatus: {
+          id: String(t.to?.id ?? t.id),
+          name: String(t.to?.name ?? t.name),
+          category: mapStatusCategory(t.to?.statusCategory?.key),
+        },
+        hasScreen: Boolean(t.hasScreen) || parsedFields.length > 0,
+        fields: parsedFields.length > 0 ? parsedFields : undefined,
+      };
+    });
   }
 
-  async transitionIssue(issueKey: string, transitionId: string): Promise<void> {
+  async transitionIssue(
+    issueKey: string,
+    transitionId: string,
+    fields?: Record<string, unknown>,
+    comment?: string
+  ): Promise<void> {
+    const payload: Record<string, unknown> = {
+      transition: { id: transitionId },
+    };
+    if (fields && Object.keys(fields).length > 0) {
+      payload.fields = fields;
+    }
+    if (comment && comment.trim()) {
+      payload.update = {
+        comment: [{ add: { body: textToAdf(comment.trim()) } }],
+      };
+    }
+
     await this.requestSite(`/rest/api/3/issue/${encodeURIComponent(issueKey)}/transitions`, {
       method: 'POST',
-      body: JSON.stringify({ transition: { id: transitionId } }),
+      body: JSON.stringify(payload),
     });
   }
 
@@ -1394,7 +1441,7 @@ export class JiraCloudClient {
     const df = await this.ensureDiscoveredFields();
     const fields: Record<string, unknown> = {
       project: { key: input.projectKey },
-      issuetype: { name: input.issueType },
+      issuetype: input.issueTypeId ? { id: input.issueTypeId } : { name: input.issueType },
       summary: input.summary,
       description: textToAdf(input.descriptionText),
       priority: { name: input.priority },
@@ -1411,6 +1458,14 @@ export class JiraCloudClient {
     }
 
     const optionalKeys: string[] = [];
+    if (input.reporterAccountId) {
+      fields.reporter = { accountId: input.reporterAccountId };
+      optionalKeys.push('reporter');
+    }
+    if (input.requestTypeId && df.requestTypeFieldId) {
+      fields[df.requestTypeFieldId] = input.requestTypeId;
+      optionalKeys.push(df.requestTypeFieldId);
+    }
     if (input.storyPoints !== undefined && Number.isFinite(input.storyPoints)) {
       fields[df.storyPointsFieldId] = input.storyPoints;
       optionalKeys.push(df.storyPointsFieldId);
@@ -1427,6 +1482,22 @@ export class JiraCloudClient {
           : { objectId: id }
       );
       optionalKeys.push(assetKey);
+    }
+    if (input.customFields && typeof input.customFields === 'object') {
+      for (const [k, v] of Object.entries(input.customFields)) {
+        if (
+          !k ||
+          k === 'project' ||
+          k === 'issuetype' ||
+          k === 'summary' ||
+          v === undefined ||
+          v === null ||
+          v === ''
+        ) {
+          continue;
+        }
+        fields[k] = v;
+      }
     }
 
     let created: { id: string; key: string };
@@ -1690,6 +1761,195 @@ export class JiraCloudClient {
       .filter((u): u is UserRef => u !== undefined);
   }
 
+  async searchUsers(query = ''): Promise<UserRef[]> {
+    const qParam = encodeURIComponent(query.trim());
+    const raw = await this.requestSite<any[]>(
+      `/rest/api/3/user/search?query=${qParam}&maxResults=30`
+    );
+    const list: any[] = Array.isArray(raw) ? raw : [];
+    const nonApps = list.filter((u: any) => u && u.accountType !== 'app');
+    const source = nonApps.length > 0 ? nonApps : list;
+    return source
+      .map((item: any) => mapUser(item))
+      .filter((u: UserRef | undefined): u is UserRef => u !== undefined);
+  }
+
+  async getWatchers(issueKey: string): Promise<IssueWatchersInfo> {
+    const raw = await this.requestSite<any>(
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/watchers`
+    );
+    const rawWatchers: any[] = Array.isArray(raw?.watchers) ? raw.watchers : [];
+    const watchers = rawWatchers
+      .map((item: any) => mapUser(item))
+      .filter((u: UserRef | undefined): u is UserRef => u !== undefined);
+    return {
+      watchCount: typeof raw?.watchCount === 'number' ? raw.watchCount : watchers.length,
+      isWatching: Boolean(raw?.isWatching),
+      watchers,
+    };
+  }
+
+  async setWatching(issueKey: string, watch: boolean): Promise<IssueWatchersInfo> {
+    if (!this.cachedAccountId) {
+      const meRaw = await this.requestSite<any>('/rest/api/3/myself');
+      const me = mapUser(meRaw);
+      if (me?.accountId) this.cachedAccountId = me.accountId;
+    }
+    const accountId = this.cachedAccountId;
+    if (!accountId) {
+      throw new Error('Could not resolve current user accountId to update watchers.');
+    }
+
+    const encodedKey = encodeURIComponent(issueKey);
+    if (watch) {
+      await this.requestSite(`/rest/api/3/issue/${encodedKey}/watchers`, {
+        method: 'POST',
+        body: JSON.stringify(accountId),
+      });
+    } else {
+      await this.requestSite(
+        `/rest/api/3/issue/${encodedKey}/watchers?accountId=${encodeURIComponent(accountId)}`,
+        {
+          method: 'DELETE',
+        }
+      );
+    }
+
+    return this.getWatchers(issueKey);
+  }
+
+  async getIssueLinkTypes(): Promise<IssueLinkTypeOption[]> {
+    if (this.issueLinkTypesCache) return this.issueLinkTypesCache;
+    const raw = await this.requestSite<{ issueLinkTypes?: any[] }>('/rest/api/3/issueLinkType');
+    const mapped = (Array.isArray(raw?.issueLinkTypes) ? raw.issueLinkTypes : []).map((t) => ({
+      id: String(t.id),
+      name: String(t.name),
+      inward: String(t.inward ?? t.name),
+      outward: String(t.outward ?? t.name),
+    }));
+    this.issueLinkTypesCache = mapped;
+    return mapped;
+  }
+
+  async createIssueLink(input: {
+    inwardIssueKey: string;
+    outwardIssueKey: string;
+    linkTypeName: string;
+  }): Promise<void> {
+    await this.requestSite('/rest/api/3/issueLink', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: { name: input.linkTypeName },
+        inwardIssue: { key: input.inwardIssueKey },
+        outwardIssue: { key: input.outwardIssueKey },
+      }),
+    });
+  }
+
+  async deleteIssueLink(linkId: string): Promise<void> {
+    await this.requestSite(`/rest/api/3/issueLink/${encodeURIComponent(linkId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async getProjectCreateMeta(projectKey: string): Promise<{
+    issueTypes: CreateMetaIssueType[];
+    requestTypes: JsmRequestTypeOption[];
+  }> {
+    let issueTypes = this.createMetaIssueTypesCache.get(projectKey);
+    if (!issueTypes) {
+      let rawTypes: any[] = [];
+      try {
+        const meta = await this.requestSite<{ issueTypes?: any[]; values?: any[] }>(
+          `/rest/api/3/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes?maxResults=50`
+        );
+        rawTypes = Array.isArray(meta?.issueTypes)
+          ? meta.issueTypes
+          : Array.isArray(meta?.values)
+          ? meta.values
+          : [];
+      } catch {
+        const proj = await this.requestSite<{ issueTypes?: any[] }>(
+          `/rest/api/3/project/${encodeURIComponent(projectKey)}`
+        );
+        rawTypes = Array.isArray(proj?.issueTypes) ? proj.issueTypes : [];
+      }
+
+      issueTypes = rawTypes
+        .filter((t) => t && !t.subtask)
+        .map((t) => ({
+          id: String(t.id),
+          name: String(t.name ?? 'Task'),
+          description: t.description ? String(t.description) : undefined,
+          subtask: Boolean(t.subtask),
+        }));
+      this.createMetaIssueTypesCache.set(projectKey, issueTypes);
+    }
+
+    let requestTypes = this.serviceDeskRequestTypesCache.get(projectKey);
+    if (!requestTypes) {
+      requestTypes = [];
+      try {
+        const desksResp = await this.requestSite<{ values?: any[] }>(
+          '/rest/servicedeskapi/servicedesk?limit=50'
+        );
+        const desk = (desksResp?.values ?? []).find(
+          (sd) => String(sd?.projectKey ?? '').toUpperCase() === projectKey.toUpperCase()
+        );
+        if (desk?.id) {
+          const rtResp = await this.requestSite<{ values?: any[] }>(
+            `/rest/servicedeskapi/servicedesk/${encodeURIComponent(String(desk.id))}/requesttype?limit=100`
+          );
+          requestTypes = (rtResp?.values ?? []).map((rt) => ({
+            id: String(rt.id),
+            serviceDeskId: String(desk.id),
+            name: String(rt.name ?? ''),
+            description: rt.description ? String(rt.description) : undefined,
+            issueTypeId: rt.issueTypeId ? String(rt.issueTypeId) : undefined,
+          }));
+        }
+      } catch {
+        // Project may not be a Jira Service Management desk
+      }
+      this.serviceDeskRequestTypesCache.set(projectKey, requestTypes);
+    }
+
+    return { issueTypes, requestTypes };
+  }
+
+  async getCreateMetaFields(projectKey: string, issueTypeId: string): Promise<IssueDetailField[]> {
+    const cacheKey = `${projectKey}:${issueTypeId}`;
+    const cached = this.createMetaFieldsCache.get(cacheKey);
+    if (cached) return cached;
+
+    const resp = await this.requestSite<{ fields?: any[]; values?: any[] }>(
+      `/rest/api/3/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes/${encodeURIComponent(
+        issueTypeId
+      )}?maxResults=100`
+    );
+    const rawList = Array.isArray(resp?.fields)
+      ? resp.fields
+      : Array.isArray(resp?.values)
+      ? resp.values
+      : [];
+
+    const parsed: IssueDetailField[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const key = String(item.fieldId ?? item.key ?? '').trim();
+      if (!key) continue;
+      parsed.push(parseJiraFieldMetadata(key, item));
+    }
+
+    parsed.sort((a, b) => {
+      if (a.required !== b.required) return a.required ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    this.createMetaFieldsCache.set(cacheKey, parsed);
+    return parsed;
+  }
+
   async getIssueFull(issueKey: string): Promise<{ issue: Issue; assignableUsers: UserRef[] }> {
     const df = await this.ensureDiscoveredFields();
     if (!this.cachedAccountId) {
@@ -1819,15 +2079,25 @@ export class JiraCloudClient {
     return full.issue;
   }
 
-  async addWorklog(issueKey: string, timeSpentSeconds: number, comment: string): Promise<WorklogEntry> {
+  async addWorklog(
+    issueKey: string,
+    timeSpentSeconds: number,
+    comment: string,
+    startedIso?: string
+  ): Promise<WorklogEntry> {
+    const body: Record<string, unknown> = {
+      timeSpentSeconds: Math.max(60, Math.round(timeSpentSeconds)),
+      comment: textToAdf(comment || 'Work logged from JIRA Desktop'),
+    };
+    if (startedIso && startedIso.trim()) {
+      body.started = formatJiraWorklogStarted(startedIso);
+    }
+
     const created = await this.requestSite<any>(
       `/rest/api/3/issue/${encodeURIComponent(issueKey)}/worklog`,
       {
         method: 'POST',
-        body: JSON.stringify({
-          timeSpentSeconds: Math.max(60, Math.round(timeSpentSeconds)),
-          comment: textToAdf(comment || 'Work logged from JIRA Desktop'),
-        }),
+        body: JSON.stringify(body),
       }
     );
 
@@ -1839,6 +2109,48 @@ export class JiraCloudClient {
       started: String(created.started ?? new Date().toISOString()),
       comment: adfToPlainText(created.comment) || comment,
     };
+  }
+
+  async updateWorklog(
+    issueKey: string,
+    worklogId: string,
+    timeSpentSeconds: number,
+    comment: string,
+    startedIso?: string
+  ): Promise<WorklogEntry> {
+    const body: Record<string, unknown> = {
+      timeSpentSeconds: Math.max(60, Math.round(timeSpentSeconds)),
+      comment: textToAdf(comment || 'Work logged from JIRA Desktop'),
+    };
+    if (startedIso && startedIso.trim()) {
+      body.started = formatJiraWorklogStarted(startedIso);
+    }
+
+    const updated = await this.requestSite<any>(
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/worklog/${encodeURIComponent(worklogId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      }
+    );
+
+    return {
+      id: String(updated.id ?? worklogId),
+      author: mapUser(updated.author) ?? { accountId: 'me', displayName: 'You' },
+      timeSpentSeconds: Number(updated.timeSpentSeconds ?? timeSpentSeconds),
+      timeSpentLabel: String(updated.timeSpent ?? `${Math.round(timeSpentSeconds / 60)}m`),
+      started: String(updated.started ?? startedIso ?? new Date().toISOString()),
+      comment: adfToPlainText(updated.comment) || comment,
+    };
+  }
+
+  async deleteWorklog(issueKey: string, worklogId: string): Promise<void> {
+    await this.requestSite(
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/worklog/${encodeURIComponent(worklogId)}`,
+      {
+        method: 'DELETE',
+      }
+    );
   }
 
   async answerApproval(issueKey: string, approvalId: string, decision: 'approve' | 'decline'): Promise<void> {
