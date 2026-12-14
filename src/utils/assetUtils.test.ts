@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   buildAssetsCsvMatrix,
   collectDescendantObjectTypeIds,
+  formatAssetDateInputValue,
+  formatAssetDateTimeInputValue,
   getDisplaySerial,
+  getInitialAssetAttributeDraft,
   mergeAssetAttributesWithDefs,
   mergeReferenceOptions,
+  resolveAssetAttributeSubmitPayload,
 } from './assetUtils';
 import { mapJiraAttributeDef } from '../../electron/jiraCloudClient';
 import type {
@@ -458,5 +462,230 @@ describe('mapJiraAttributeDef', () => {
     );
     expect(nonRefWithTypeValue.kind).toBe('number');
     expect(nonRefWithTypeValue.referenceObjectTypeId).toBeUndefined();
+
+    const dateTimeAttr = mapJiraAttributeDef(
+      {
+        id: '113',
+        name: 'Last Seen',
+        type: 0,
+        defaultType: { id: 6, name: 'DateTime' },
+      },
+      'ot-srv'
+    );
+    expect(dateTimeAttr.kind).toBe('datetime');
+    expect(dateTimeAttr.editable).toBe(true);
+
+    const timeAttr = mapJiraAttributeDef(
+      {
+        id: '114',
+        name: 'Maintenance Window',
+        type: 0,
+        defaultType: { id: 5, name: 'Time' },
+      },
+      'ot-srv'
+    );
+    expect(timeAttr.kind).toBe('text');
+
+    const labelNameAttr = mapJiraAttributeDef(
+      {
+        id: '115',
+        name: 'Name',
+        type: 0,
+        system: true,
+        label: true,
+        editable: true,
+      },
+      'ot-srv'
+    );
+    expect(labelNameAttr.editable).toBe(true);
+
+    const inheritedAttr = mapJiraAttributeDef(
+      {
+        id: '116',
+        name: 'Room',
+        type: 0,
+        system: false,
+        inherited: true,
+        editable: false,
+      },
+      'ot-srv'
+    );
+    expect(inheritedAttr.editable).toBe(true);
+
+    for (const sysName of ['Key', 'Created', 'Updated']) {
+      const sysAttr = mapJiraAttributeDef(
+        {
+          id: `sys-${sysName}`,
+          name: sysName,
+          system: true,
+          editable: true,
+        },
+        'ot-srv'
+      );
+      expect(sysAttr.editable).toBe(false);
+    }
+  });
+});
+
+describe('formatAssetDateInputValue & getInitialAssetAttributeDraft', () => {
+  it('prefers raw ISO date over localized displayValue and avoids UTC timezone day shifts', () => {
+    expect(formatAssetDateInputValue('2025-03-15', '15/Mar/25')).toBe('2025-03-15');
+    expect(formatAssetDateInputValue('2024-09-01T00:00:00.000Z', '01/Sep/24')).toBe('2024-09-01');
+  });
+
+  it('parses localized DD/Mon/YY, DD/Mon/YYYY, and MM/DD/YYYY dates and handles empty/invalid input', () => {
+    expect(formatAssetDateInputValue(undefined, '15/Mar/25')).toBe('2025-03-15');
+    expect(formatAssetDateInputValue(undefined, '04-Nov-2026')).toBe('2026-11-04');
+    expect(formatAssetDateInputValue(undefined, '08/21/2025')).toBe('2025-08-21');
+    expect(formatAssetDateInputValue('', '')).toBe('');
+    expect(formatAssetDateInputValue('not-a-date', 'still-invalid')).toBe('');
+  });
+
+  it('formats datetime values to local YYYY-MM-DDTHH:mm and selects drafts by attribute kind', () => {
+    expect(formatAssetDateTimeInputValue('2026-06-06T13:45:00')).toBe('2026-06-06T13:45');
+    expect(formatAssetDateTimeInputValue('2026-06-06')).toBe('2026-06-06T00:00');
+
+    const utcTs = '2026-06-06T13:45:30.000Z';
+    const d = new Date(utcTs);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const expectedLocal = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(
+      d.getDate()
+    )}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    expect(formatAssetDateTimeInputValue(utcTs)).toBe(expectedLocal);
+
+    const dateRow = mergeAssetAttributesWithDefs(
+      makeSampleAsset({
+        attributes: [
+          {
+            attributeId: 'att-issue-date',
+            name: 'Issue Date',
+            type: 'date',
+            value: '15/Mar/25',
+            rawValue: '2025-03-15',
+          },
+        ],
+      }),
+      [
+        {
+          id: 'att-issue-date',
+          objectTypeId: 'ot-laptop',
+          name: 'Issue Date',
+          kind: 'date',
+          editable: true,
+          required: false,
+          multiValue: false,
+        },
+      ]
+    )[0];
+    expect(getInitialAssetAttributeDraft(dateRow)).toBe('2025-03-15');
+
+    const dtRow = mergeAssetAttributesWithDefs(
+      makeSampleAsset({
+        attributes: [
+          {
+            attributeId: 'att-last-seen',
+            name: 'Last Seen',
+            type: 'date',
+            value: '06/Jun/26 1:45 PM',
+            rawValue: utcTs,
+          },
+        ],
+      }),
+      [
+        {
+          id: 'att-last-seen',
+          objectTypeId: 'ot-laptop',
+          name: 'Last Seen',
+          kind: 'datetime',
+          editable: true,
+          required: false,
+          multiValue: false,
+        },
+      ]
+    )[0];
+    expect(getInitialAssetAttributeDraft(dtRow)).toBe(expectedLocal);
+
+    const textRow = mergeAssetAttributesWithDefs(
+      makeSampleAsset({
+        attributes: [
+          {
+            attributeId: 'att-room',
+            name: 'Room',
+            type: 'text',
+            value: 'Rm 204',
+            rawValue: 'Rm 204',
+          },
+        ],
+      }),
+      [
+        {
+          id: 'att-room',
+          objectTypeId: 'ot-laptop',
+          name: 'Room',
+          kind: 'text',
+          editable: true,
+          required: false,
+          multiValue: false,
+        },
+      ]
+    )[0];
+    expect(getInitialAssetAttributeDraft(textRow)).toBe('Rm 204');
+  });
+});
+
+describe('resolveAssetAttributeSubmitPayload', () => {
+  const makeDef = (kind: AssetTypeAttributeDef['kind']): AssetTypeAttributeDef => ({
+    id: `attr-${kind}`,
+    objectTypeId: 'ot-laptop',
+    name: `Field ${kind}`,
+    kind,
+    editable: true,
+    required: false,
+    multiValue: false,
+  });
+
+  it('returns trimmed draft for both displayValue and rawValue on text-like kinds and clears cleanly', () => {
+    for (const kind of ['text', 'textarea', 'number', 'url', 'email', 'select'] as const) {
+      expect(resolveAssetAttributeSubmitPayload(makeDef(kind), '  New Value 42  ')).toEqual({
+        displayValue: 'New Value 42',
+        rawValue: 'New Value 42',
+      });
+      expect(resolveAssetAttributeSubmitPayload(makeDef(kind), '   ')).toEqual({
+        displayValue: '',
+        rawValue: '',
+      });
+    }
+  });
+
+  it('formats date attributes to YYYY-MM-DD and clears cleanly', () => {
+    const dateDef = makeDef('date');
+    expect(resolveAssetAttributeSubmitPayload(dateDef, '2026-12-20')).toEqual({
+      displayValue: '2026-12-20',
+      rawValue: '2026-12-20',
+    });
+    expect(resolveAssetAttributeSubmitPayload(dateDef, '15/Mar/25')).toEqual({
+      displayValue: '2025-03-15',
+      rawValue: '2025-03-15',
+    });
+    expect(resolveAssetAttributeSubmitPayload(dateDef, '')).toEqual({
+      displayValue: '',
+      rawValue: '',
+    });
+  });
+
+  it('formats datetime-local input to ISO-8601 UTC rawValue and clears cleanly', () => {
+    const dtDef = makeDef('datetime');
+    const localInput = '2026-06-06T13:45';
+    const expectedIso = new Date(localInput).toISOString();
+    const res = resolveAssetAttributeSubmitPayload(dtDef, localInput);
+    expect(res).toEqual({
+      displayValue: '2026-06-06 13:45',
+      rawValue: expectedIso,
+    });
+    expect(res.rawValue.endsWith('Z')).toBe(true);
+    expect(resolveAssetAttributeSubmitPayload(dtDef, '  ')).toEqual({
+      displayValue: '',
+      rawValue: '',
+    });
   });
 });

@@ -2330,7 +2330,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               ? ('status' as const)
               : def.kind === 'user'
               ? ('user' as const)
-              : def.kind === 'date'
+              : def.kind === 'date' || def.kind === 'datetime'
               ? ('date' as const)
               : def.kind === 'number'
               ? ('number' as const)

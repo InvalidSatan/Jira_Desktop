@@ -463,6 +463,7 @@ export function mapJiraAttributeDef(
   const name = String(raw.name ?? `Attribute ${raw.id ?? ''}`);
   const rawType = Number(raw.type ?? 0);
   const defaultTypeId = Number(raw.defaultType?.id ?? raw.defaultTypeId ?? 0);
+  const defaultTypeName = String(raw.defaultType?.name ?? '').trim().toLowerCase();
   const explicitRefTypeId =
     normalizeAssetId(raw.referenceObjectTypeId) ?? normalizeAssetId(raw.referenceObjectType?.id);
 
@@ -478,18 +479,31 @@ export function mapJiraAttributeDef(
   else if (rawType === 0) {
     if (defaultTypeId === 1 || defaultTypeId === 3) kind = 'number';
     else if (defaultTypeId === 2) kind = 'boolean';
-    else if (defaultTypeId === 4 || defaultTypeId === 5 || defaultTypeId === 6) kind = 'date';
-    else if (defaultTypeId === 7) kind = 'url';
+    else if (
+      defaultTypeId === 6 ||
+      defaultTypeName === 'date_time' ||
+      defaultTypeName === 'datetime' ||
+      defaultTypeName === 'date time'
+    ) {
+      kind = 'datetime';
+    } else if (defaultTypeId === 4 || defaultTypeName === 'date') {
+      kind = 'date';
+    } else if (defaultTypeId === 5) {
+      kind = defaultTypeName.includes('date') ? 'datetime' : 'text';
+    } else if (defaultTypeId === 7) kind = 'url';
     else if (defaultTypeId === 8) kind = 'email';
     else if (defaultTypeId === 9) kind = 'textarea';
     else if (defaultTypeId === 10) kind = 'select';
   }
 
   const systemReadOnlyNames = ['key', 'created', 'updated'];
+  const isSystemReadOnlyName = systemReadOnlyNames.includes(name.toLowerCase());
+  const isLabelAttr = name.toLowerCase() === 'name' || raw.label === true;
+  const isInheritedAttr = raw.inherited === true;
   const editable =
-    raw.editable !== false &&
-    raw.system !== true &&
-    !systemReadOnlyNames.includes(name.toLowerCase());
+    !isSystemReadOnlyName &&
+    (isLabelAttr ||
+      (raw.system !== true && (raw.editable !== false || isInheritedAttr)));
 
   const options =
     typeof raw.options === 'string' && raw.options.trim().length > 0
@@ -1643,7 +1657,7 @@ export class JiraCloudClient {
           ? 'status'
           : rawTypeNum === 2 || knownKind === 'user'
           ? 'user'
-          : knownKind === 'date'
+          : knownKind === 'date' || knownKind === 'datetime'
           ? 'date'
           : knownKind === 'number'
           ? 'number'

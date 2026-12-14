@@ -306,6 +306,7 @@ export type AssetAttributeKind =
   | 'number'
   | 'boolean'
   | 'date'
+  | 'datetime'
   | 'url'
   | 'email'
   | 'select'

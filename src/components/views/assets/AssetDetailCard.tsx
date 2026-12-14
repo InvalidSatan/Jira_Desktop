@@ -28,8 +28,10 @@ import type {
 import { useAppStore } from '../../../store/useAppStore';
 import {
   getDisplaySerial,
+  getInitialAssetAttributeDraft,
   mergeAssetAttributesWithDefs,
   mergeReferenceOptions,
+  resolveAssetAttributeSubmitPayload,
   type MergedAssetAttributeRow,
 } from '../../../utils/assetUtils';
 import { formatRelativeTime } from '../../../utils/formatters';
@@ -88,7 +90,7 @@ export const AssetDetailCard: React.FC<Props> = ({
 
   const [editingAttrId, setEditingAttrId] = useState<string | null>(null);
   const [editValueDraft, setEditValueDraft] = useState('');
-  const [editRawDraft, setEditRawDraft] = useState<string | undefined>(undefined);
+  const [editUserAccountId, setEditUserAccountId] = useState('');
   const [savingAttrId, setSavingAttrId] = useState<string | null>(null);
 
   const [editRefSelection, setEditRefSelection] = useState<AssetReferenceOption[]>([]);
@@ -107,6 +109,7 @@ export const AssetDetailCard: React.FC<Props> = ({
     setTitleDraft(asset.label);
     setEditingTitle(false);
     setEditingAttrId(null);
+    setEditUserAccountId('');
     setAttrFilter('');
     setEditRefSelection([]);
     setRefSearchQuery('');
@@ -255,8 +258,8 @@ export const AssetDetailCard: React.FC<Props> = ({
     const { def } = row;
     if (!def.editable) return;
     setEditingAttrId(def.id);
-    setEditValueDraft(row.value);
-    setEditRawDraft(row.rawValue ?? row.refObjectId);
+    setEditValueDraft(getInitialAssetAttributeDraft(row));
+    setEditUserAccountId(def.kind === 'user' ? row.rawValue ?? '' : '');
 
     if (def.kind === 'reference') {
       let initialSelection: AssetReferenceOption[] = [];
@@ -298,12 +301,23 @@ export const AssetDetailCard: React.FC<Props> = ({
     overrideRaw?: string,
     extra?: { rawValues?: string[]; refObjects?: AssetReferenceOption[] }
   ) => {
-    const nextDisplay = overrideDisplay !== undefined ? overrideDisplay : editValueDraft;
-    const nextRaw = overrideRaw !== undefined ? overrideRaw : editRawDraft;
+    const submitted = resolveAssetAttributeSubmitPayload(def, editValueDraft);
+    const nextDisplay = overrideDisplay !== undefined ? overrideDisplay : submitted.displayValue;
+    const nextRaw =
+      overrideRaw !== undefined
+        ? overrideRaw
+        : overrideDisplay !== undefined
+        ? overrideDisplay
+        : submitted.rawValue;
     setSavingAttrId(def.id);
-    await saveAssetAttributeValue(asset.id, def, nextDisplay, nextRaw, extra);
-    setSavingAttrId(null);
-    setEditingAttrId(null);
+    try {
+      const ok = await saveAssetAttributeValue(asset.id, def, nextDisplay, nextRaw, extra);
+      if (ok) {
+        setEditingAttrId(null);
+      }
+    } finally {
+      setSavingAttrId(null);
+    }
   };
 
   const handleSaveTitle = async () => {
@@ -443,7 +457,10 @@ export const AssetDetailCard: React.FC<Props> = ({
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void handleSaveTitle();
-                  if (e.key === 'Escape') setEditingTitle(false);
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setEditingTitle(false);
+                  }
                 }}
                 className="flex-1 rounded-lg border border-accent bg-canvas px-2.5 py-1 text-sm font-semibold text-txt-primary focus:outline-none"
               />
@@ -720,8 +737,9 @@ export const AssetDetailCard: React.FC<Props> = ({
                           ) : row.def.kind === 'user' ? (
                             <select
                               autoFocus
-                              value={editRawDraft ?? ''}
+                              value={editUserAccountId}
                               onChange={(e) => {
+                                setEditUserAccountId(e.target.value);
                                 const u = users.find((x) => x.accountId === e.target.value);
                                 void commitInlineEdit(
                                   row.def,
@@ -776,6 +794,7 @@ export const AssetDetailCard: React.FC<Props> = ({
                                   onChange={(e) => setRefSearchQuery(e.target.value)}
                                   onKeyDown={(e) => {
                                     if (e.key === 'Escape') {
+                                      e.stopPropagation();
                                       refFetchSeqRef.current += 1;
                                       setEditingAttrId(null);
                                     }
@@ -899,20 +918,31 @@ export const AssetDetailCard: React.FC<Props> = ({
                           ) : row.def.kind === 'textarea' ? (
                             <textarea
                               autoFocus
+                              disabled={isSaving}
                               rows={3}
                               value={editValueDraft}
                               onChange={(e) => setEditValueDraft(e.target.value)}
                               onKeyDown={(e) => {
-                                if (e.key === 'Escape') setEditingAttrId(null);
+                                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isSaving) {
+                                  e.preventDefault();
+                                  void commitInlineEdit(row.def);
+                                }
+                                if (e.key === 'Escape') {
+                                  e.stopPropagation();
+                                  setEditingAttrId(null);
+                                }
                               }}
-                              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none"
+                              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none disabled:opacity-60"
                             />
                           ) : (
                             <input
                               autoFocus
+                              disabled={isSaving}
                               type={
                                 row.def.kind === 'date'
                                   ? 'date'
+                                  : row.def.kind === 'datetime'
+                                  ? 'datetime-local'
                                   : row.def.kind === 'number'
                                   ? 'number'
                                   : row.def.kind === 'url'
@@ -921,13 +951,20 @@ export const AssetDetailCard: React.FC<Props> = ({
                                   ? 'email'
                                   : 'text'
                               }
+                              step={row.def.kind === 'number' ? 'any' : undefined}
                               value={editValueDraft}
                               onChange={(e) => setEditValueDraft(e.target.value)}
                               onKeyDown={(e) => {
-                                if (e.key === 'Enter') void commitInlineEdit(row.def);
-                                if (e.key === 'Escape') setEditingAttrId(null);
+                                if (e.key === 'Enter' && !isSaving) {
+                                  e.preventDefault();
+                                  void commitInlineEdit(row.def);
+                                }
+                                if (e.key === 'Escape') {
+                                  e.stopPropagation();
+                                  setEditingAttrId(null);
+                                }
                               }}
-                              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none"
+                              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none disabled:opacity-60"
                             />
                           )}
 
@@ -964,7 +1001,7 @@ export const AssetDetailCard: React.FC<Props> = ({
                                 <X className="inline h-3 w-3 mr-0.5" />
                                 Cancel
                               </button>
-                              {((row.def.kind !== 'select' &&
+                              {((!(row.def.kind === 'select' && row.def.options?.length) &&
                                 row.def.kind !== 'status' &&
                                 row.def.kind !== 'user' &&
                                 row.def.kind !== 'reference') ||

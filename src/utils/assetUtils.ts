@@ -84,6 +84,163 @@ export function getDisplaySerial(obj: AssetObject): string | undefined {
   return attr?.value.trim() || undefined;
 }
 
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function formatValidUtcCalendarDate(year: number, month: number, day: number): string | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
+}
+
+/**
+ * Formats an Asset `date` attribute's raw or localized display value into `YYYY-MM-DD`
+ * for HTML `<input type="date">`, preferring the raw ISO date without timezone day shift.
+ */
+export function formatAssetDateInputValue(rawValue?: string, displayValue?: string): string {
+  for (const candidate of [rawValue, displayValue]) {
+    const trimmed = candidate?.trim();
+    if (!trimmed) continue;
+
+    const isoMatch = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    if (isoMatch) {
+      return isoMatch[1];
+    }
+
+    const monMatch = /^(\d{1,2})[\/-]([A-Za-z]{3})[\/-](\d{2}|\d{4})(?:\s.*)?$/.exec(trimmed);
+    if (monMatch) {
+      const day = Number(monMatch[1]);
+      const month = MONTH_NAME_MAP[monMatch[2].toLowerCase()];
+      const rawYear = Number(monMatch[3]);
+      const year =
+        monMatch[3].length === 2 ? (rawYear <= 69 ? 2000 + rawYear : 1900 + rawYear) : rawYear;
+      if (month) {
+        const formatted = formatValidUtcCalendarDate(year, month, day);
+        if (formatted) return formatted;
+      }
+    }
+
+    const slashNumericMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(trimmed);
+    if (slashNumericMatch) {
+      const month = Number(slashNumericMatch[1]);
+      const day = Number(slashNumericMatch[2]);
+      const year = Number(slashNumericMatch[3]);
+      const formatted = formatValidUtcCalendarDate(year, month, day);
+      if (formatted) return formatted;
+    }
+
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return `${String(parsed.getFullYear()).padStart(4, '0')}-${pad2(
+        parsed.getMonth() + 1
+      )}-${pad2(parsed.getDate())}`;
+    }
+  }
+
+  return '';
+}
+
+/**
+ * Formats an Asset `datetime` attribute's raw or display value into local `YYYY-MM-DDTHH:mm`
+ * for HTML `<input type="datetime-local">`.
+ */
+export function formatAssetDateTimeInputValue(rawValue?: string, displayValue?: string): string {
+  for (const candidate of [rawValue, displayValue]) {
+    const trimmed = candidate?.trim();
+    if (!trimmed) continue;
+
+    const localIsoMatch = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::\d{2})?$/.exec(trimmed);
+    if (localIsoMatch) {
+      return localIsoMatch[1];
+    }
+
+    const dateOnlyMatch = /^(\d{4}-\d{2}-\d{2})$/.exec(trimmed);
+    if (dateOnlyMatch) {
+      return `${dateOnlyMatch[1]}T00:00`;
+    }
+
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return `${String(parsed.getFullYear()).padStart(4, '0')}-${pad2(
+        parsed.getMonth() + 1
+      )}-${pad2(parsed.getDate())}T${pad2(parsed.getHours())}:${pad2(parsed.getMinutes())}`;
+    }
+  }
+
+  return '';
+}
+
+/** Returns the initial draft value when opening an inline attribute editor. */
+export function getInitialAssetAttributeDraft(row: MergedAssetAttributeRow): string {
+  if (row.def.kind === 'date') {
+    return formatAssetDateInputValue(row.rawValue, row.value);
+  }
+  if (row.def.kind === 'datetime') {
+    return formatAssetDateTimeInputValue(row.rawValue, row.value);
+  }
+  return row.value;
+}
+
+/**
+ * Resolves the display value and Jira raw payload value from an edited inline draft.
+ */
+export function resolveAssetAttributeSubmitPayload(
+  def: AssetTypeAttributeDef,
+  draft: string
+): { displayValue: string; rawValue: string } {
+  const trimmed = draft.trim();
+  if (!trimmed) {
+    return { displayValue: '', rawValue: '' };
+  }
+
+  if (def.kind === 'date') {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return { displayValue: trimmed, rawValue: trimmed };
+    }
+    const normalized = formatAssetDateInputValue(trimmed);
+    return {
+      displayValue: normalized || trimmed,
+      rawValue: normalized || trimmed,
+    };
+  }
+
+  if (def.kind === 'datetime') {
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return {
+        displayValue: trimmed.replace('T', ' '),
+        rawValue: parsed.toISOString(),
+      };
+    }
+    return { displayValue: trimmed, rawValue: trimmed };
+  }
+
+  return { displayValue: trimmed, rawValue: trimmed };
+}
+
 export function mergeAssetAttributesWithDefs(
   asset: AssetObject,
   defs: AssetTypeAttributeDef[]
