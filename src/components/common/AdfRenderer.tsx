@@ -1,5 +1,21 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, Image as ImageIcon, Loader2, Paperclip } from 'lucide-react';
+import {
+  AlertOctagon,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  FileText,
+  Image as ImageIcon,
+  Info,
+  Loader2,
+  Paperclip,
+  Square,
+} from 'lucide-react';
 import { textToAdf } from '../../shared/adf';
 import {
   formatFileSize,
@@ -18,6 +34,37 @@ interface MediaContext {
   onPreviewAttachment?: (attachment: IssueAttachment) => void;
 }
 
+export function getSafeHref(url: unknown): string | null {
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (/^(https?:\/\/|mailto:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+export function getSafeCssColor(color: unknown): string | null {
+  if (typeof color !== 'string') return null;
+  const trimmed = color.trim();
+  if (/^#[0-9a-fA-F]{3,8}$/.test(trimmed)) return trimmed;
+  if (/^[a-z]{3,20}$/i.test(trimmed)) return trimmed;
+  return null;
+}
+
+function formatAdfDate(timestamp: unknown): string {
+  const ms = Number(timestamp);
+  if (!Number.isFinite(ms) || ms <= 0) return String(timestamp ?? '');
+  try {
+    return new Date(ms).toLocaleDateString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+}
+
 const AdfMediaItem: React.FC<{
   attrs?: Record<string, unknown>;
   inline?: boolean;
@@ -25,10 +72,10 @@ const AdfMediaItem: React.FC<{
   onPreviewAttachment?: (attachment: IssueAttachment) => void;
 }> = ({ attrs, inline = false, attachments, onPreviewAttachment }) => {
   const matched = resolveAdfMediaAttachment(attrs, attachments);
+  const rawExternal =
+    attrs?.type === 'external' ? getSafeHref(attrs?.url) : null;
   const externalUrl =
-    attrs?.type === 'external' && typeof attrs?.url === 'string' && /^https?:\/\//i.test(attrs.url)
-      ? attrs.url
-      : undefined;
+    rawExternal && /^https?:\/\//i.test(rawExternal) ? rawExternal : undefined;
   const displayName = matched?.filename ?? getAdfMediaDisplayName(attrs);
   const isImage = Boolean(externalUrl || (matched && isImageAttachment(matched)));
 
@@ -172,6 +219,24 @@ const AdfMediaItem: React.FC<{
   );
 };
 
+function statusLozengeClasses(color: unknown): string {
+  switch (String(color ?? 'neutral').toLowerCase()) {
+    case 'purple':
+      return 'border-violet-500/40 bg-violet-500/15 text-violet-300';
+    case 'blue':
+      return 'border-sky-500/40 bg-sky-500/15 text-sky-300';
+    case 'red':
+      return 'border-rose-500/40 bg-rose-500/15 text-rose-300';
+    case 'yellow':
+      return 'border-amber-500/40 bg-amber-500/15 text-amber-300';
+    case 'green':
+      return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300';
+    case 'neutral':
+    default:
+      return 'border-strong bg-elevated text-txt-secondary';
+  }
+}
+
 function renderInlineNodes(nodes?: AdfNode[], mediaCtx?: MediaContext): React.ReactNode {
   if (!nodes) return null;
   return nodes.map((node, idx) => {
@@ -188,17 +253,51 @@ function renderInlineNodes(nodes?: AdfNode[], mediaCtx?: MediaContext): React.Re
         </span>
       );
     }
-    if (node.type === 'inlineCard' && typeof node.attrs?.url === 'string') {
-      const url = node.attrs.url;
+    if (node.type === 'status') {
+      const label = String(node.attrs?.text ?? 'STATUS').trim();
+      return (
+        <span
+          key={idx}
+          className={`mx-0.5 inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide align-middle ${statusLozengeClasses(
+            node.attrs?.color
+          )}`}
+        >
+          {label}
+        </span>
+      );
+    }
+    if (node.type === 'date') {
+      return (
+        <span
+          key={idx}
+          className="mx-0.5 inline-flex items-center rounded border border-subtle bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-txt-secondary align-baseline"
+        >
+          {formatAdfDate(node.attrs?.timestamp)}
+        </span>
+      );
+    }
+    if (node.type === 'emoji') {
+      return (
+        <span key={idx} className="inline-block">
+          {String(node.attrs?.text ?? node.attrs?.shortName ?? '')}
+        </span>
+      );
+    }
+    if (node.type === 'inlineCard') {
+      const safeUrl = getSafeHref(node.attrs?.url);
+      if (!safeUrl) {
+        return <span key={idx}>{String(node.attrs?.url ?? '')}</span>;
+      }
       return (
         <a
           key={idx}
-          href={url}
+          href={safeUrl}
           target="_blank"
           rel="noreferrer"
-          className="text-accent underline decoration-accent/40 hover:decoration-accent"
+          className="inline-flex items-center gap-1 rounded border border-subtle bg-elevated px-1.5 py-0.5 text-xs text-accent underline decoration-accent/40 hover:border-accent/50 hover:decoration-accent align-baseline"
         >
-          {url}
+          <ExternalLink className="h-3 w-3 shrink-0" />
+          <span className="truncate max-w-[340px]">{safeUrl}</span>
         </a>
       );
     }
@@ -217,6 +316,11 @@ function renderInlineNodes(nodes?: AdfNode[], mediaCtx?: MediaContext): React.Re
       const hasCode = node.marks?.some((m) => m.type === 'code');
       const hasBold = node.marks?.some((m) => m.type === 'strong');
       const hasItalic = node.marks?.some((m) => m.type === 'em');
+      const hasStrike = node.marks?.some((m) => m.type === 'strike');
+      const hasUnderline = node.marks?.some((m) => m.type === 'underline');
+      const subsupMark = node.marks?.find((m) => m.type === 'subsup');
+      const textColorMark = node.marks?.find((m) => m.type === 'textColor');
+      const bgColorMark = node.marks?.find((m) => m.type === 'backgroundColor');
       const linkMark = node.marks?.find((m) => m.type === 'link');
 
       let el: React.ReactNode = node.text ?? '';
@@ -233,10 +337,42 @@ function renderInlineNodes(nodes?: AdfNode[], mediaCtx?: MediaContext): React.Re
       if (hasItalic) {
         el = <em className="italic">{el}</em>;
       }
-      if (linkMark && linkMark.attrs?.href) {
+      if (hasStrike) {
+        el = <del className="line-through opacity-75">{el}</del>;
+      }
+      if (hasUnderline) {
+        el = <u className="underline">{el}</u>;
+      }
+      if (subsupMark) {
+        el =
+          subsupMark.attrs?.type === 'sub' ? (
+            <sub className="text-[10px]">{el}</sub>
+          ) : (
+            <sup className="text-[10px]">{el}</sup>
+          );
+      }
+
+      const safeTextColor = getSafeCssColor(textColorMark?.attrs?.color);
+      const safeBgColor = getSafeCssColor(bgColorMark?.attrs?.color);
+      if (safeTextColor || safeBgColor) {
+        el = (
+          <span
+            style={{
+              color: safeTextColor ?? undefined,
+              backgroundColor: safeBgColor ?? undefined,
+            }}
+            className={safeBgColor ? 'rounded px-0.5' : undefined}
+          >
+            {el}
+          </span>
+        );
+      }
+
+      const safeHref = getSafeHref(linkMark?.attrs?.href);
+      if (safeHref) {
         el = (
           <a
-            href={String(linkMark.attrs.href)}
+            href={safeHref}
             target="_blank"
             rel="noreferrer"
             className="text-accent underline decoration-accent/40 hover:decoration-accent"
@@ -283,6 +419,339 @@ const CodeBlockView: React.FC<{ code: string; language?: string }> = ({ code, la
   );
 };
 
+const AdfExpandBlock: React.FC<{
+  title: string;
+  children: React.ReactNode;
+  defaultOpen?: boolean;
+}> = ({ title, children, defaultOpen = false }) => {
+  const [open, setOpen] = useState(defaultOpen);
+
+  return (
+    <div className="my-2 overflow-hidden rounded-lg border border-subtle bg-canvas/50">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center gap-2 bg-elevated/60 px-3 py-2 text-left text-xs font-medium text-txt-primary hover:bg-hover transition-colors"
+      >
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5 text-txt-muted shrink-0" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 text-txt-muted shrink-0" />
+        )}
+        <span className="truncate">{title || 'Details'}</span>
+      </button>
+      {open && <div className="border-t border-subtle px-3 py-2.5 space-y-2">{children}</div>}
+    </div>
+  );
+};
+
+function panelConfig(panelType: unknown) {
+  switch (String(panelType ?? 'info').toLowerCase()) {
+    case 'note':
+      return {
+        boxClass: 'border-violet-500/35 bg-violet-500/10',
+        icon: <FileText className="h-4 w-4 text-violet-400 shrink-0 mt-0.5" />,
+      };
+    case 'warning':
+      return {
+        boxClass: 'border-amber-500/35 bg-amber-500/10',
+        icon: <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />,
+      };
+    case 'error':
+      return {
+        boxClass: 'border-rose-500/35 bg-rose-500/10',
+        icon: <AlertOctagon className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />,
+      };
+    case 'success':
+      return {
+        boxClass: 'border-emerald-500/35 bg-emerald-500/10',
+        icon: <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />,
+      };
+    case 'info':
+    default:
+      return {
+        boxClass: 'border-sky-500/35 bg-sky-500/10',
+        icon: <Info className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />,
+      };
+  }
+}
+
+function renderTaskListNodes(
+  node: AdfNode,
+  mediaCtx: MediaContext | undefined,
+  keyPrefix: string
+): React.ReactNode {
+  return (
+    <ul key={keyPrefix} className="space-y-1.5 pl-1">
+      {(node.content ?? []).map((item, idx) => {
+        if (item.type === 'taskList') {
+          return (
+            <li key={`${keyPrefix}-nested-${idx}`} className="pl-5">
+              {renderTaskListNodes(item, mediaCtx, `${keyPrefix}-nested-${idx}`)}
+            </li>
+          );
+        }
+        const done = String(item.attrs?.state ?? '').toUpperCase() === 'DONE';
+        const hasBlockChildren = (item.content ?? []).some((c) =>
+          ['paragraph', 'bulletList', 'orderedList', 'codeBlock', 'taskList'].includes(c.type)
+        );
+        return (
+          <li key={`${keyPrefix}-${idx}`} className="flex items-start gap-2">
+            {done ? (
+              <CheckSquare className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-1" />
+            ) : (
+              <Square className="h-3.5 w-3.5 text-txt-muted shrink-0 mt-1" />
+            )}
+            <div
+              className={`min-w-0 flex-1 ${
+                done ? 'line-through text-txt-muted' : 'text-txt-secondary'
+              }`}
+            >
+              {hasBlockChildren
+                ? renderBlockNodes(item.content, mediaCtx, `${keyPrefix}-${idx}-b`)
+                : renderInlineNodes(item.content, mediaCtx)}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function renderBlockNodes(
+  nodes?: AdfNode[],
+  mediaCtx?: MediaContext,
+  keyPrefix = 'blk'
+): React.ReactNode {
+  if (!nodes || nodes.length === 0) return null;
+
+  return nodes.map((block, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    switch (block.type) {
+      case 'heading': {
+        const level = Math.min(Math.max(Number(block.attrs?.level ?? 2), 1), 6);
+        const cls =
+          level === 1
+            ? 'text-base font-bold text-txt-primary pt-1'
+            : level === 2
+            ? 'text-[15px] font-semibold text-txt-primary pt-0.5'
+            : level === 3
+            ? 'text-sm font-semibold text-txt-primary pt-0.5'
+            : 'text-xs font-semibold uppercase tracking-wide text-txt-primary/90 pt-0.5';
+        return (
+          <div key={key} className={cls}>
+            {renderInlineNodes(block.content, mediaCtx)}
+          </div>
+        );
+      }
+      case 'paragraph':
+        return (
+          <p key={key} className="leading-relaxed">
+            {renderInlineNodes(block.content, mediaCtx)}
+          </p>
+        );
+      case 'bulletList':
+        return (
+          <ul key={key} className="list-disc space-y-1 pl-5">
+            {(block.content ?? []).map((item, itemIdx) => (
+              <li key={`${key}-li-${itemIdx}`} className="space-y-1">
+                {renderBlockNodes(item.content, mediaCtx, `${key}-li-${itemIdx}`)}
+              </li>
+            ))}
+          </ul>
+        );
+      case 'orderedList':
+        return (
+          <ol key={key} className="list-decimal space-y-1 pl-5">
+            {(block.content ?? []).map((item, itemIdx) => (
+              <li key={`${key}-ol-${itemIdx}`} className="space-y-1">
+                {renderBlockNodes(item.content, mediaCtx, `${key}-ol-${itemIdx}`)}
+              </li>
+            ))}
+          </ol>
+        );
+      case 'taskList':
+        return renderTaskListNodes(block, mediaCtx, key);
+      case 'decisionList':
+        return (
+          <ul key={key} className="space-y-1.5">
+            {(block.content ?? []).map((item, itemIdx) => (
+              <li
+                key={`${key}-dec-${itemIdx}`}
+                className="flex items-start gap-2 rounded-lg border border-subtle bg-canvas/50 px-2.5 py-1.5"
+              >
+                <span className="mt-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-300 shrink-0">
+                  Decision
+                </span>
+                <span className="min-w-0 flex-1">{renderInlineNodes(item.content, mediaCtx)}</span>
+              </li>
+            ))}
+          </ul>
+        );
+      case 'codeBlock': {
+        const code = (block.content ?? []).map((n) => n.text ?? '').join('');
+        return (
+          <CodeBlockView
+            key={key}
+            code={code}
+            language={block.attrs?.language ? String(block.attrs.language) : undefined}
+          />
+        );
+      }
+      case 'blockquote':
+        return (
+          <blockquote
+            key={key}
+            className="border-l-2 border-accent pl-3 italic text-txt-secondary space-y-1.5"
+          >
+            {renderBlockNodes(block.content, mediaCtx, `${key}-bq`)}
+          </blockquote>
+        );
+      case 'panel': {
+        const cfg = panelConfig(block.attrs?.panelType);
+        return (
+          <div
+            key={key}
+            className={`my-2 flex items-start gap-2.5 rounded-lg border px-3 py-2.5 ${cfg.boxClass}`}
+          >
+            {cfg.icon}
+            <div className="min-w-0 flex-1 space-y-1.5">
+              {renderBlockNodes(block.content, mediaCtx, `${key}-pnl`)}
+            </div>
+          </div>
+        );
+      }
+      case 'expand':
+      case 'nestedExpand':
+        return (
+          <AdfExpandBlock key={key} title={String(block.attrs?.title ?? 'Details')}>
+            {renderBlockNodes(block.content, mediaCtx, `${key}-exp`)}
+          </AdfExpandBlock>
+        );
+      case 'layoutSection': {
+        const cols = (block.content ?? []).filter((c) => c.type === 'layoutColumn');
+        return (
+          <div key={key} className="my-2 flex flex-col md:flex-row gap-3">
+            {cols.map((col, colIdx) => {
+              const width = Number(col.attrs?.width);
+              const style =
+                Number.isFinite(width) && width > 0 && width <= 100
+                  ? { flex: `0 0 ${width}%` }
+                  : { flex: '1 1 0%' };
+              return (
+                <div
+                  key={`${key}-col-${colIdx}`}
+                  style={style}
+                  className="min-w-0 space-y-2 rounded-lg border border-subtle/60 bg-canvas/30 p-2.5"
+                >
+                  {renderBlockNodes(col.content, mediaCtx, `${key}-col-${colIdx}`)}
+                </div>
+              );
+            })}
+          </div>
+        );
+      }
+      case 'table':
+        return (
+          <div key={key} className="my-2 overflow-x-auto rounded-lg border border-subtle">
+            <table className="w-full border-collapse text-left text-xs">
+              <tbody>
+                {(block.content ?? []).map((row, rowIdx) => (
+                  <tr key={`${key}-r-${rowIdx}`} className="border-b border-subtle last:border-b-0">
+                    {(row.content ?? []).map((cell, cellIdx) => {
+                      const isHeader = cell.type === 'tableHeader';
+                      const colspan = Number(cell.attrs?.colspan ?? 1);
+                      const rowspan = Number(cell.attrs?.rowspan ?? 1);
+                      const bg = getSafeCssColor(cell.attrs?.background);
+                      const Tag = isHeader ? 'th' : 'td';
+                      return (
+                        <Tag
+                          key={`${key}-r-${rowIdx}-c-${cellIdx}`}
+                          colSpan={colspan > 1 ? colspan : undefined}
+                          rowSpan={rowspan > 1 ? rowspan : undefined}
+                          style={bg ? { backgroundColor: bg } : undefined}
+                          className={`border-r border-subtle last:border-r-0 px-2.5 py-1.5 align-top space-y-1 ${
+                            isHeader
+                              ? 'bg-elevated font-semibold text-txt-primary'
+                              : 'text-txt-secondary'
+                          }`}
+                        >
+                          {renderBlockNodes(cell.content, mediaCtx, `${key}-r-${rowIdx}-c-${cellIdx}`)}
+                        </Tag>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+      case 'blockCard':
+      case 'embedCard': {
+        const safeUrl = getSafeHref(block.attrs?.url);
+        if (!safeUrl) {
+          return (
+            <div
+              key={key}
+              className="my-1.5 rounded-lg border border-subtle bg-elevated px-3 py-2 text-xs text-txt-muted"
+            >
+              {String(block.attrs?.url ?? 'Linked card')}
+            </div>
+          );
+        }
+        return (
+          <a
+            key={key}
+            href={safeUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="my-1.5 flex items-center justify-between gap-2 rounded-lg border border-subtle bg-elevated px-3 py-2 text-xs text-accent hover:border-accent/50 hover:bg-hover transition-colors"
+          >
+            <span className="truncate">{safeUrl}</span>
+            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+          </a>
+        );
+      }
+      case 'mediaSingle':
+      case 'mediaGroup': {
+        const mediaNodes = (block.content ?? []).filter(
+          (n) => n.type === 'media' || n.type === 'mediaInline'
+        );
+        const captionNodes = (block.content ?? []).filter((n) => n.type === 'caption');
+        return (
+          <div
+            key={key}
+            className={
+              block.type === 'mediaGroup' ? 'flex flex-wrap items-start gap-2' : 'space-y-1'
+            }
+          >
+            {mediaNodes.map((mNode, mIdx) => (
+              <AdfMediaItem
+                key={mIdx}
+                attrs={mNode.attrs}
+                inline={false}
+                attachments={mediaCtx?.attachments}
+                onPreviewAttachment={mediaCtx?.onPreviewAttachment}
+              />
+            ))}
+            {captionNodes.map((cNode, cIdx) => (
+              <div key={`cap-${cIdx}`} className="text-[11px] italic text-txt-muted">
+                {renderInlineNodes(cNode.content, mediaCtx)}
+              </div>
+            ))}
+          </div>
+        );
+      }
+      case 'rule':
+        return <hr key={key} className="border-subtle my-2" />;
+      default:
+        return block.content ? (
+          <p key={key}>{renderInlineNodes(block.content, mediaCtx)}</p>
+        ) : null;
+    }
+  });
+}
+
 export const AdfRenderer: React.FC<{
   adf?: AdfDocument;
   fallbackText?: string;
@@ -298,103 +767,7 @@ export const AdfRenderer: React.FC<{
 
   return (
     <div className="space-y-2.5 text-[13px] leading-relaxed text-txt-secondary">
-      {doc.content.map((block, idx) => {
-        switch (block.type) {
-          case 'heading': {
-            const level = Number(block.attrs?.level ?? 2);
-            const cls =
-              level === 1
-                ? 'text-base font-semibold text-txt-primary pt-1'
-                : 'text-sm font-semibold text-txt-primary pt-0.5';
-            return (
-              <div key={idx} className={cls}>
-                {renderInlineNodes(block.content, mediaCtx)}
-              </div>
-            );
-          }
-          case 'paragraph':
-            return (
-              <p key={idx} className="leading-relaxed">
-                {renderInlineNodes(block.content, mediaCtx)}
-              </p>
-            );
-          case 'bulletList':
-            return (
-              <ul key={idx} className="list-disc space-y-1 pl-5">
-                {(block.content ?? []).map((item, itemIdx) => (
-                  <li key={itemIdx}>
-                    {renderInlineNodes(item.content?.[0]?.content ?? item.content, mediaCtx)}
-                  </li>
-                ))}
-              </ul>
-            );
-          case 'orderedList':
-            return (
-              <ol key={idx} className="list-decimal space-y-1 pl-5">
-                {(block.content ?? []).map((item, itemIdx) => (
-                  <li key={itemIdx}>
-                    {renderInlineNodes(item.content?.[0]?.content ?? item.content, mediaCtx)}
-                  </li>
-                ))}
-              </ol>
-            );
-          case 'codeBlock': {
-            const code = (block.content ?? []).map((n) => n.text ?? '').join('');
-            return (
-              <CodeBlockView
-                key={idx}
-                code={code}
-                language={block.attrs?.language ? String(block.attrs.language) : undefined}
-              />
-            );
-          }
-          case 'blockquote':
-            return (
-              <blockquote
-                key={idx}
-                className="border-l-2 border-accent pl-3 italic text-txt-secondary"
-              >
-                {(block.content ?? []).map((n, nIdx) => (
-                  <p key={nIdx}>{renderInlineNodes(n.content, mediaCtx)}</p>
-                ))}
-              </blockquote>
-            );
-          case 'mediaSingle':
-          case 'mediaGroup': {
-            const mediaNodes = (block.content ?? []).filter(
-              (n) => n.type === 'media' || n.type === 'mediaInline'
-            );
-            const captionNodes = (block.content ?? []).filter((n) => n.type === 'caption');
-            return (
-              <div
-                key={idx}
-                className={
-                  block.type === 'mediaGroup' ? 'flex flex-wrap items-start gap-2' : 'space-y-1'
-                }
-              >
-                {mediaNodes.map((mNode, mIdx) => (
-                  <AdfMediaItem
-                    key={mIdx}
-                    attrs={mNode.attrs}
-                    inline={false}
-                    attachments={attachments}
-                    onPreviewAttachment={onPreviewAttachment}
-                  />
-                ))}
-                {captionNodes.map((cNode, cIdx) => (
-                  <div key={`cap-${cIdx}`} className="text-[11px] italic text-txt-muted">
-                    {renderInlineNodes(cNode.content, mediaCtx)}
-                  </div>
-                ))}
-              </div>
-            );
-          }
-          case 'rule':
-            return <hr key={idx} className="border-subtle my-2" />;
-          default:
-            return <p key={idx}>{renderInlineNodes(block.content, mediaCtx)}</p>;
-        }
-      })}
+      {renderBlockNodes(doc.content, mediaCtx, 'doc')}
     </div>
   );
 };

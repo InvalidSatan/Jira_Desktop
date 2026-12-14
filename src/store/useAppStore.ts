@@ -14,9 +14,10 @@ import {
   resetDemoDatasetStorage,
   saveDemoDataset,
 } from '../services/dataService';
-import { textToAdf } from '../shared/adf';
+import { adfToPlainText, textToAdf } from '../shared/adf';
 import type {
   ActiveTimer,
+  AdfDocument,
   AppPreferences,
   AssetObject,
   AssetObjectType,
@@ -188,7 +189,12 @@ interface AppState {
     displayValue: string
   ) => Promise<boolean>;
   createIssue: (input: CreateIssueInput) => Promise<Issue | null>;
-  addComment: (issueKey: string, bodyText: string, isInternal?: boolean) => Promise<void>;
+  addComment: (
+    issueKey: string,
+    bodyText: string,
+    isInternal?: boolean,
+    bodyAdf?: AdfDocument
+  ) => Promise<void>;
   addIssueAttachments: (issueKey: string, files: AttachmentUploadInput[]) => Promise<IssueAttachment[]>;
   deleteIssueAttachment: (issueKey: string, attachmentId: string) => Promise<boolean>;
   addWorklog: (issueKey: string, timeSpentSeconds: number, comment: string) => Promise<boolean>;
@@ -1279,11 +1285,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       const updated = s.issues.map((issue) => {
         if (issue.key !== issueKey) return issue;
         const nextDescAdf =
-          patch.descriptionText !== undefined ? textToAdf(patch.descriptionText) : issue.descriptionAdf;
+          patch.descriptionAdf !== undefined
+            ? patch.descriptionAdf
+            : patch.descriptionText !== undefined
+            ? textToAdf(patch.descriptionText)
+            : issue.descriptionAdf;
+        const nextDescText =
+          patch.descriptionText !== undefined
+            ? patch.descriptionText
+            : patch.descriptionAdf !== undefined
+            ? adfToPlainText(patch.descriptionAdf)
+            : issue.descriptionText;
         return {
           ...issue,
           ...patch,
           descriptionAdf: nextDescAdf,
+          descriptionText: nextDescText,
           updated: nowIso,
         };
       });
@@ -1519,12 +1536,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     return newIssue;
   },
 
-  addComment: async (issueKey, bodyText, isInternal) => {
+  addComment: async (issueKey, bodyText, isInternal, bodyAdf) => {
     const trimmed = bodyText.trim();
     if (!trimmed) return;
 
+    const effectiveAdf = bodyAdf ?? textToAdf(trimmed);
+
     if (get().workspaceMode === 'live') {
-      const res = await dataService.addCommentLive(issueKey, trimmed, isInternal);
+      const res = await dataService.addCommentLive(issueKey, trimmed, isInternal, effectiveAdf);
       if (!res.ok || !res.comment) {
         get().pushToast({ type: 'error', title: 'Comment failed', description: res.error });
         return;
@@ -1552,7 +1571,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       id: `cmt-${Date.now()}`,
       author: get().currentUser,
       bodyText: trimmed,
-      bodyAdf: textToAdf(trimmed),
+      bodyAdf: effectiveAdf,
       created: new Date().toISOString(),
       isInternal,
     };

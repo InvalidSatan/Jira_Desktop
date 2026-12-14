@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   CheckCircle2,
   Clipboard,
@@ -27,6 +28,7 @@ import {
   Plus,
   Send,
   ShieldCheck,
+  Sparkles,
   Square,
   Tag,
   Trash2,
@@ -38,6 +40,19 @@ import {
 } from 'lucide-react';
 import { STATUS_CATALOG } from '../../data/demoData';
 import { dataService } from '../../services/dataService';
+import {
+  adfToPlainText,
+  appendMarkdownToAdf,
+  detectLossyAdfNodes,
+  extractMentionsFromAdf,
+  mergePreservedMediaIntoAdf,
+  textToAdf,
+  type AdfMentionCandidate,
+} from '../../shared/adf';
+import {
+  expandCannedResponseTemplate,
+  resolveCannedResponses,
+} from '../../shared/cannedResponses';
 import {
   classifyAttachmentPreviewKind,
   formatFileSize,
@@ -67,6 +82,7 @@ import {
   parseDurationToSeconds,
 } from '../../utils/formatters';
 import { AdfRenderer } from '../common/AdfRenderer';
+import { RichAdfComposer } from '../common/RichAdfComposer';
 import { AttachmentPreviewModal } from '../common/AttachmentPreviewModal';
 import {
   AssetStatusBadge,
@@ -573,8 +589,19 @@ interface IssueDetailDrawerProps {
   embedded?: boolean;
 }
 
-// Preserves unsaved comment drafts and internal/public toggle across tab switches.
-const commentDraftCache = new Map<string, { text: string; isInternal: boolean }>();
+// Preserves unsaved comment drafts, mentions, and internal/public toggle across tab switches.
+const commentDraftCache = new Map<
+  string,
+  { text: string; isInternal: boolean; mentions: AdfMentionCandidate[] }
+>();
+
+function mergeMentionCandidate(
+  prev: AdfMentionCandidate[],
+  candidate: AdfMentionCandidate
+): AdfMentionCandidate[] {
+  if (prev.some((m) => m.accountId === candidate.accountId)) return prev;
+  return [...prev, candidate];
+}
 
 export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   embedded = false,
@@ -597,6 +624,8 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     assetObjects,
     workspaceMode,
     connection,
+    preferences,
+    updatePreferences,
     activeTimer,
     transitionIssueStatus,
     moveIssueToSprint,
@@ -627,9 +656,18 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   const [summaryDraft, setSummaryDraft] = useState('');
   const [editingDesc, setEditingDesc] = useState(false);
   const [descDraft, setDescDraft] = useState('');
+  const [descEditMode, setDescEditMode] = useState<'append' | 'replace'>('replace');
+  const [descAppendDraft, setDescAppendDraft] = useState('');
+  const [descPreserveMedia, setDescPreserveMedia] = useState(true);
+  const [descMentions, setDescMentions] = useState<AdfMentionCandidate[]>([]);
   const [activityTab, setActivityTab] = useState<'comments' | 'worklogs' | 'history'>('comments');
   const [commentDraft, setCommentDraft] = useState('');
+  const [commentMentions, setCommentMentions] = useState<AdfMentionCandidate[]>([]);
   const [isInternalNote, setIsInternalNote] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [templateSearch, setTemplateSearch] = useState('');
+  const [savingTemplateOpen, setSavingTemplateOpen] = useState(false);
+  const [newTemplateTitle, setNewTemplateTitle] = useState('');
   const [worklogDuration, setWorklogDuration] = useState('30m');
   const [worklogComment, setWorklogComment] = useState('');
   const [newSubtask, setNewSubtask] = useState('');
@@ -666,6 +704,10 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     if (!issue) return;
     setSummaryDraft(issue.summary);
     setDescDraft(issue.descriptionText);
+    setDescAppendDraft('');
+    setDescEditMode('replace');
+    setDescPreserveMedia(true);
+    setDescMentions(extractMentionsFromAdf(issue.descriptionAdf));
     setEditingSummary(false);
     setEditingDesc(false);
     const defaultInternal = Boolean(
@@ -675,7 +717,12 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     );
     const cachedDraft = commentDraftCache.get(issue.key);
     setCommentDraft(cachedDraft?.text ?? '');
+    setCommentMentions(cachedDraft?.mentions ?? []);
     setIsInternalNote(cachedDraft ? cachedDraft.isInternal : defaultInternal);
+    setTemplatesOpen(false);
+    setTemplateSearch('');
+    setSavingTemplateOpen(false);
+    setNewTemplateTitle('');
     setShowEmptyFields(false);
     setAssetPickerOpen(false);
     setLiveTransitions([]);
@@ -704,6 +751,36 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     if (issue?.reporter?.accountId) map.set(issue.reporter.accountId, issue.reporter);
     return Array.from(map.values()).sort((a, b) => a.displayName.localeCompare(b.displayName));
   }, [issue?.key, issue?.assignee, issue?.reporter, issueAssignableUsersByKey, users, currentUser]);
+
+  const lossyDescNodes = useMemo(
+    () => detectLossyAdfNodes(issue?.descriptionAdf),
+    [issue?.descriptionAdf]
+  );
+
+  const cannedTemplates = useMemo(
+    () => resolveCannedResponses(preferences),
+    [preferences]
+  );
+
+  const filteredCannedTemplates = useMemo(() => {
+    const q = templateSearch.trim().toLowerCase();
+    if (!q) return cannedTemplates;
+    return cannedTemplates.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        (t.category ?? '').toLowerCase().includes(q) ||
+        t.body.toLowerCase().includes(q)
+    );
+  }, [cannedTemplates, templateSearch]);
+
+  const searchMentionUsers = useCallback(
+    async (query: string) => {
+      if (workspaceMode !== 'live' || !issue?.key) return [];
+      const res = await dataService.searchAssignableUsersLive(issue.key, query);
+      return res.ok ? res.users : [];
+    },
+    [workspaceMode, issue?.key]
+  );
 
   const uploadFilesToIssue = useCallback(
     async (files: File[], isClipboardScreenshot = false) => {
@@ -877,21 +954,115 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     }
   };
 
+  const startEditingDescription = () => {
+    if (!issue) return;
+    const hasLossy = lossyDescNodes.length > 0;
+    setDescEditMode(hasLossy ? 'append' : 'replace');
+    setDescAppendDraft('');
+    setDescDraft(issue.descriptionText);
+    setDescPreserveMedia(true);
+    setDescMentions(extractMentionsFromAdf(issue.descriptionAdf));
+    setEditingDesc(true);
+  };
+
   const handleSaveDescription = () => {
     setEditingDesc(false);
-    if (descDraft !== issue.descriptionText) {
-      void updateIssue(issue.key, { descriptionText: descDraft });
+    if (descEditMode === 'append') {
+      if (!descAppendDraft.trim()) return;
+      const nextAdf = appendMarkdownToAdf(issue.descriptionAdf, descAppendDraft, {
+        mentionUsers: descMentions,
+      });
+      void updateIssue(issue.key, {
+        descriptionAdf: nextAdf,
+        descriptionText: adfToPlainText(nextAdf),
+      });
+      setDescAppendDraft('');
+      return;
     }
+
+    let nextAdf = textToAdf(descDraft, { mentionUsers: descMentions });
+    if (descPreserveMedia && lossyDescNodes.includes('embedded media/images')) {
+      nextAdf = mergePreservedMediaIntoAdf(issue.descriptionAdf, nextAdf);
+    }
+    const nextPlain = adfToPlainText(nextAdf);
+    if (descDraft !== issue.descriptionText || nextAdf !== issue.descriptionAdf) {
+      void updateIssue(issue.key, {
+        descriptionAdf: nextAdf,
+        descriptionText: nextPlain,
+      });
+    }
+  };
+
+  const submitComment = async () => {
+    if (!commentDraft.trim()) return;
+    const text = commentDraft;
+    const mentions = commentMentions;
+    const bodyAdf = textToAdf(text, { mentionUsers: mentions });
+    setCommentDraft('');
+    setCommentMentions([]);
+    commentDraftCache.delete(issue.key);
+    const internalArg = isJsmIssue ? isInternalNote : isInternalNote ? true : undefined;
+    await addComment(issue.key, text, internalArg, bodyAdf);
   };
 
   const handlePostComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!commentDraft.trim()) return;
-    const text = commentDraft;
-    setCommentDraft('');
-    commentDraftCache.delete(issue.key);
-    const internalArg = isJsmIssue ? isInternalNote : isInternalNote ? true : undefined;
-    await addComment(issue.key, text, internalArg);
+    await submitComment();
+  };
+
+  const handleApplyCannedTemplate = (tplId: string) => {
+    const tpl = cannedTemplates.find((t) => t.id === tplId);
+    if (!tpl || !issue) return;
+    const expanded = expandCannedResponseTemplate(tpl.body, {
+      issueKey: issue.key,
+      summary: issue.summary,
+      reporterName: issue.reporter?.displayName,
+      assigneeName: issue.assignee?.displayName,
+      currentUserName: currentUser?.displayName,
+    });
+    const wasEmpty = !commentDraft.trim();
+    const nextText = wasEmpty ? expanded : `${commentDraft.trimEnd()}\n\n${expanded}`;
+    const nextInternal =
+      wasEmpty && tpl.isInternalDefault !== undefined ? tpl.isInternalDefault : isInternalNote;
+    setCommentDraft(nextText);
+    setIsInternalNote(nextInternal);
+    commentDraftCache.set(issue.key, {
+      text: nextText,
+      isInternal: nextInternal,
+      mentions: commentMentions,
+    });
+    setTemplatesOpen(false);
+  };
+
+  const handleSaveDraftAsTemplate = () => {
+    const title = newTemplateTitle.trim();
+    const body = commentDraft.trim();
+    if (!title || !body) return;
+    const next = [
+      ...cannedTemplates,
+      {
+        id: `canned-${Date.now().toString(36)}`,
+        title,
+        body,
+        category: isInternalNote ? 'Internal' : 'Support',
+        isInternalDefault: isInternalNote,
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+    updatePreferences({ cannedResponses: next });
+    setNewTemplateTitle('');
+    setSavingTemplateOpen(false);
+    pushToast({
+      type: 'success',
+      title: 'Template saved',
+      description: `"${title}" added to canned responses.`,
+    });
+  };
+
+  const handleDeleteTemplate = (tplId: string) => {
+    updatePreferences({
+      cannedResponses: cannedTemplates.filter((t) => t.id !== tplId),
+    });
   };
 
   const handleLogWork = async (e: React.FormEvent) => {
@@ -1229,7 +1400,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                 {!editingDesc && (
                   <button
                     type="button"
-                    onClick={() => setEditingDesc(true)}
+                    onClick={startEditingDescription}
                     className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-txt-secondary hover:bg-hover hover:text-txt-primary"
                   >
                     <Edit3 className="h-3 w-3" />
@@ -1239,29 +1410,99 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
               </div>
 
               {editingDesc ? (
-                <div className="space-y-2.5">
-                  <textarea
-                    rows={7}
-                    value={descDraft}
-                    onChange={(e) => setDescDraft(e.target.value)}
-                    className="w-full rounded-lg border border-accent bg-canvas p-3 font-mono text-xs text-txt-primary focus:outline-none"
+                <div className="space-y-3">
+                  {lossyDescNodes.length > 0 && (
+                    <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 space-y-2 text-xs">
+                      <div className="flex items-start gap-2 text-amber-200">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+                        <div>
+                          <div className="font-semibold text-amber-100">
+                            Rich formatting detected ({lossyDescNodes.join(', ')})
+                          </div>
+                          <p className="text-[11px] text-amber-200/80 mt-0.5">
+                            Appending adds a divider and preserves existing Jira formatting.
+                            Replacing overwrites the full description with Markdown.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setDescEditMode('append')}
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            descEditMode === 'append'
+                              ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
+                              : 'border-subtle bg-canvas text-txt-secondary hover:text-txt-primary'
+                          }`}
+                        >
+                          Append Update (Safe)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDescEditMode('replace')}
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            descEditMode === 'replace'
+                              ? 'border-amber-500/50 bg-amber-500/20 text-amber-100'
+                              : 'border-subtle bg-canvas text-txt-secondary hover:text-txt-primary'
+                          }`}
+                        >
+                          Replace Full Description
+                        </button>
+                      </div>
+                      {descEditMode === 'replace' &&
+                        lossyDescNodes.includes('embedded media/images') && (
+                          <label className="flex items-center gap-2 cursor-pointer text-[11px] text-amber-100">
+                            <input
+                              type="checkbox"
+                              checked={descPreserveMedia}
+                              onChange={(e) => setDescPreserveMedia(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded accent-amber-400"
+                            />
+                            <span>Preserve embedded Jira screenshots/media</span>
+                          </label>
+                        )}
+                    </div>
+                  )}
+
+                  <RichAdfComposer
+                    autoFocus
+                    rows={descEditMode === 'append' ? 5 : 7}
+                    mentionPlacement="bottom"
+                    value={descEditMode === 'append' ? descAppendDraft : descDraft}
+                    onChange={(next) =>
+                      descEditMode === 'append' ? setDescAppendDraft(next) : setDescDraft(next)
+                    }
+                    users={assignablePool}
+                    onSearchUsers={workspaceMode === 'live' ? searchMentionUsers : undefined}
+                    mentionedUsers={descMentions}
+                    onMentionUser={(u) => setDescMentions((prev) => mergeMentionCandidate(prev, u))}
+                    attachments={issue.attachments}
+                    onSubmit={handleSaveDescription}
+                    placeholder={
+                      descEditMode === 'append'
+                        ? 'Write an update to append cleanly below the existing description...'
+                        : 'Edit issue description (supports Markdown tables, checklists, code blocks, and @mentions)...'
+                    }
+                    rightFooterSlot={
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setEditingDesc(false)}
+                          className="rounded-lg border border-subtle px-3 py-1.5 text-xs text-txt-secondary hover:bg-hover"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSaveDescription}
+                          disabled={descEditMode === 'append' && !descAppendDraft.trim()}
+                          className="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover disabled:opacity-40"
+                        >
+                          {descEditMode === 'append' ? 'Append Update' : 'Save Description'}
+                        </button>
+                      </>
+                    }
                   />
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setEditingDesc(false)}
-                      className="rounded-lg border border-subtle px-3 py-1.5 text-xs text-txt-secondary hover:bg-hover"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleSaveDescription}
-                      className="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover"
-                    >
-                      Save Description
-                    </button>
-                  </div>
                 </div>
               ) : (
                 <AdfRenderer
@@ -1688,6 +1929,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                             commentDraftCache.set(issue.key, {
                               text: commentDraft,
                               isInternal: true,
+                              mentions: commentMentions,
                             });
                           }}
                           className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium border transition-colors ${
@@ -1706,6 +1948,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                             commentDraftCache.set(issue.key, {
                               text: commentDraft,
                               isInternal: false,
+                              mentions: commentMentions,
                             });
                           }}
                           className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium border transition-colors ${
@@ -1720,63 +1963,189 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                       </div>
                       <span className="text-[10px] text-txt-muted">
                         {isInternalNote
-                          ? 'Visible to internal team only'
+                          ? 'Visible to internal team only · Ctrl+Enter to post'
                           : isJsmIssue
-                          ? 'Visible to customer on portal'
-                          : 'Visible on issue'}
+                          ? 'Visible to customer on portal · Ctrl+Enter to post'
+                          : 'Visible on issue · Ctrl+Enter to post'}
                       </span>
                     </div>
-                    <textarea
-                      rows={3}
+
+                    <RichAdfComposer
+                      rows={4}
+                      tone={isInternalNote ? 'internal' : 'default'}
                       value={commentDraft}
-                      onChange={(e) => {
-                        const val = e.target.value;
+                      onChange={(val) => {
                         setCommentDraft(val);
                         commentDraftCache.set(issue.key, {
                           text: val,
                           isInternal: isInternalNote,
+                          mentions: commentMentions,
                         });
                       }}
+                      users={assignablePool}
+                      onSearchUsers={workspaceMode === 'live' ? searchMentionUsers : undefined}
+                      mentionedUsers={commentMentions}
+                      onMentionUser={(u) => {
+                        const updated = mergeMentionCandidate(commentMentions, u);
+                        setCommentMentions(updated);
+                        commentDraftCache.set(issue.key, {
+                          text: commentDraft,
+                          isInternal: isInternalNote,
+                          mentions: updated,
+                        });
+                      }}
+                      attachments={issue.attachments}
+                      onSubmit={() => void submitComment()}
                       placeholder={
                         isInternalNote
-                          ? 'Add an internal note (or Ctrl+V to paste a screenshot)...'
+                          ? 'Add an internal note (@mention teammates, Markdown, or Ctrl+V screenshot)...'
                           : isJsmIssue
-                          ? 'Write a public reply to the customer (or Ctrl+V to paste a screenshot)...'
-                          : 'Write a comment or update (or Ctrl+V to paste a screenshot)...'
+                          ? 'Write a public reply to the customer (use Templates, @mention, or Ctrl+V screenshot)...'
+                          : 'Write a comment or update (@mention teammates, Markdown, or Ctrl+V screenshot)...'
                       }
-                      className={`w-full rounded-lg border px-3 py-2 text-xs text-txt-primary placeholder:text-txt-muted focus:outline-none ${
-                        isInternalNote
-                          ? 'border-amber-500/35 bg-amber-500/5 focus:border-amber-400'
-                          : 'border-subtle bg-canvas focus:border-accent'
-                      }`}
+                      leftFooterSlot={
+                        <div className="relative flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={uploadingAttachments}
+                            onClick={() => attachmentInputRef.current?.click()}
+                            className="inline-flex items-center gap-1 rounded-lg border border-subtle bg-canvas px-2.5 py-1.5 text-[11px] font-medium text-txt-secondary hover:border-strong hover:text-txt-primary disabled:opacity-50"
+                          >
+                            <Paperclip className="h-3 w-3" />
+                            Attach File
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTemplatesOpen((o) => !o);
+                              setSavingTemplateOpen(false);
+                            }}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                              templatesOpen
+                                ? 'border-accent bg-accent-subtle text-accent'
+                                : 'border-subtle bg-canvas text-txt-secondary hover:border-strong hover:text-txt-primary'
+                            }`}
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            Templates
+                          </button>
+
+                          {templatesOpen && (
+                            <div className="absolute left-0 bottom-full mb-2 z-30 w-80 max-w-[85vw] rounded-xl border border-strong bg-surface p-2.5 shadow-2xl space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
+                                  Canned Responses
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setTemplatesOpen(false)}
+                                  className="rounded p-0.5 text-txt-muted hover:text-txt-primary"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                              <input
+                                value={templateSearch}
+                                onChange={(e) => setTemplateSearch(e.target.value)}
+                                placeholder="Filter templates..."
+                                className="w-full rounded-lg border border-subtle bg-canvas px-2.5 py-1 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                              />
+                              <div className="max-h-52 overflow-y-auto space-y-1">
+                                {filteredCannedTemplates.length === 0 ? (
+                                  <p className="py-3 text-center text-xs text-txt-muted">
+                                    No matching templates.
+                                  </p>
+                                ) : (
+                                  filteredCannedTemplates.map((tpl) => (
+                                    <div
+                                      key={tpl.id}
+                                      className="group flex items-start justify-between gap-1.5 rounded-lg border border-subtle/60 bg-canvas/50 p-2 hover:border-accent/40 hover:bg-hover transition-colors"
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => handleApplyCannedTemplate(tpl.id)}
+                                        className="min-w-0 flex-1 text-left"
+                                      >
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="truncate text-xs font-medium text-txt-primary">
+                                            {tpl.title}
+                                          </span>
+                                          {tpl.isInternalDefault && (
+                                            <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
+                                              Internal
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="mt-0.5 line-clamp-2 text-[10px] text-txt-muted">
+                                          {tpl.body}
+                                        </div>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteTemplate(tpl.id)}
+                                        title="Delete template"
+                                        className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:text-rose-400"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+
+                              <div className="border-t border-subtle pt-2">
+                                {savingTemplateOpen ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      value={newTemplateTitle}
+                                      onChange={(e) => setNewTemplateTitle(e.target.value)}
+                                      placeholder="Template name..."
+                                      className="min-w-0 flex-1 rounded-md border border-subtle bg-canvas px-2 py-1 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={!newTemplateTitle.trim() || !commentDraft.trim()}
+                                      onClick={handleSaveDraftAsTemplate}
+                                      className="rounded-md bg-accent px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-40"
+                                    >
+                                      Save
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={!commentDraft.trim()}
+                                    onClick={() => setSavingTemplateOpen(true)}
+                                    className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-subtle py-1 text-[11px] font-medium text-txt-secondary hover:border-accent/50 hover:text-accent disabled:opacity-40"
+                                  >
+                                    <Plus className="h-3 w-3" />
+                                    Save draft as template
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      }
+                      rightFooterSlot={
+                        <button
+                          type="submit"
+                          disabled={!commentDraft.trim()}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40 transition-colors ${
+                            isInternalNote
+                              ? 'bg-amber-600 hover:bg-amber-500'
+                              : 'bg-accent hover:bg-accent-hover'
+                          }`}
+                        >
+                          <Send className="h-3 w-3" />
+                          {isInternalNote
+                            ? 'Post Internal Note'
+                            : isJsmIssue
+                            ? 'Reply to Customer'
+                            : 'Post Comment'}
+                        </button>
+                      }
                     />
-                    <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        disabled={uploadingAttachments}
-                        onClick={() => attachmentInputRef.current?.click()}
-                        className="inline-flex items-center gap-1 rounded-lg border border-subtle bg-canvas px-2.5 py-1.5 text-[11px] font-medium text-txt-secondary hover:border-strong hover:text-txt-primary disabled:opacity-50"
-                      >
-                        <Paperclip className="h-3 w-3" />
-                        Attach File
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={!commentDraft.trim()}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40 transition-colors ${
-                          isInternalNote
-                            ? 'bg-amber-600 hover:bg-amber-500'
-                            : 'bg-accent hover:bg-accent-hover'
-                        }`}
-                      >
-                        <Send className="h-3 w-3" />
-                        {isInternalNote
-                          ? 'Post Internal Note'
-                          : isJsmIssue
-                          ? 'Reply to Customer'
-                          : 'Post Comment'}
-                      </button>
-                    </div>
                   </form>
 
                   <div className="space-y-3">

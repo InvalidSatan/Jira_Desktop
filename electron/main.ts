@@ -5,6 +5,7 @@ import { JiraCloudClient, normalizeSiteUrl } from './jiraCloudClient';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../src/shared/liveWatchConfig';
 import type {
   ActiveTimer,
+  AdfDocument,
   AppConfigSnapshot,
   AppPreferences,
   AssetReferenceSearchRequest,
@@ -622,10 +623,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'jira:addComment',
-    async (_event, issueKey: string, bodyText: string, isInternal?: boolean) => {
+    async (_event, issueKey: string, bodyText: string, isInternal?: boolean, bodyAdf?: AdfDocument) => {
       try {
         const { client } = getLiveClient();
-        const comment = await client.addComment(issueKey, bodyText, isInternal);
+        const comment = await client.addComment(issueKey, bodyText, isInternal, bodyAdf);
         return { ok: true, comment };
       } catch (err: any) {
         return { ok: false, error: err?.message ?? 'Add comment failed.' };

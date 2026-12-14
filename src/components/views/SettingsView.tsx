@@ -1,8 +1,29 @@
 import React, { useState } from 'react';
-import { Bell, Keyboard, Moon, RotateCcw, Search, Sliders, Sparkles, Sun } from 'lucide-react';
+import {
+  Bell,
+  Check,
+  Edit3,
+  Keyboard,
+  Lock,
+  MessageSquare,
+  Moon,
+  Plus,
+  RotateCcw,
+  Search,
+  Sliders,
+  Sparkles,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  DEFAULT_CANNED_RESPONSES,
+  resolveCannedResponses,
+} from '../../shared/cannedResponses';
 import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
 import type {
   AccentPalette,
+  CannedResponse,
   DensityMode,
   LiveWatchMinPriority,
   LiveWatchScopeMode,
@@ -41,7 +62,76 @@ export const SettingsView: React.FC = () => {
   } = useAppStore();
 
   const [queueFilter, setQueueFilter] = useState('');
+  const [editingTplId, setEditingTplId] = useState<string | null>(null);
+  const [tplTitle, setTplTitle] = useState('');
+  const [tplCategory, setTplCategory] = useState('Support');
+  const [tplInternal, setTplInternal] = useState(false);
+  const [tplBody, setTplBody] = useState('');
+
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
+  const cannedTemplates = resolveCannedResponses(preferences);
+
+  const openNewTemplateEditor = () => {
+    setEditingTplId('__new__');
+    setTplTitle('');
+    setTplCategory('Support');
+    setTplInternal(false);
+    setTplBody('');
+  };
+
+  const openEditTemplateEditor = (tpl: CannedResponse) => {
+    setEditingTplId(tpl.id);
+    setTplTitle(tpl.title);
+    setTplCategory(tpl.category ?? 'Support');
+    setTplInternal(Boolean(tpl.isInternalDefault));
+    setTplBody(tpl.body);
+  };
+
+  const saveTemplateEditor = () => {
+    const title = tplTitle.trim();
+    const body = tplBody.trim();
+    if (!title || !body) return;
+    const nowIso = new Date().toISOString();
+    if (editingTplId === '__new__') {
+      const created: CannedResponse = {
+        id: `canned-${Date.now().toString(36)}`,
+        title,
+        category: tplCategory.trim() || 'Support',
+        isInternalDefault: tplInternal,
+        body,
+        updatedAt: nowIso,
+      };
+      updatePreferences({ cannedResponses: [...cannedTemplates, created] });
+    } else if (editingTplId) {
+      updatePreferences({
+        cannedResponses: cannedTemplates.map((t) =>
+          t.id === editingTplId
+            ? {
+                ...t,
+                title,
+                category: tplCategory.trim() || 'Support',
+                isInternalDefault: tplInternal,
+                body,
+                updatedAt: nowIso,
+              }
+            : t
+        ),
+      });
+    }
+    setEditingTplId(null);
+  };
+
+  const deleteTemplate = (id: string) => {
+    updatePreferences({
+      cannedResponses: cannedTemplates.filter((t) => t.id !== id),
+    });
+    if (editingTplId === id) setEditingTplId(null);
+  };
+
+  const resetDefaultTemplates = () => {
+    updatePreferences({ cannedResponses: DEFAULT_CANNED_RESPONSES });
+    setEditingTplId(null);
+  };
 
   const toggleWatchedProject = (projectKey: string) => {
     const exists = liveWatch.watchedProjectKeys.includes(projectKey);
@@ -545,6 +635,169 @@ export const SettingsView: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+
+        {/* Canned Responses & Comment Templates */}
+        <div className="rounded-2xl border border-subtle bg-surface p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <MessageSquare className="h-4 w-4 text-accent" />
+              <div>
+                <h2 className="text-sm font-semibold text-txt-primary">
+                  Canned Responses &amp; Comment Templates
+                </h2>
+                <p className="text-[11px] text-txt-muted">
+                  Reusable reply snippets available under Templates in ticket comments
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={resetDefaultTemplates}
+                className="inline-flex items-center gap-1 rounded-xl border border-subtle bg-elevated px-2.5 py-1.5 text-xs font-medium text-txt-secondary hover:bg-hover hover:text-txt-primary"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset Defaults
+              </button>
+              <button
+                type="button"
+                onClick={openNewTemplateEditor}
+                className="inline-flex items-center gap-1 rounded-xl bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Template
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-subtle bg-canvas/60 px-3 py-2 text-[11px] text-txt-muted">
+            Supported placeholders:{' '}
+            <code className="font-mono text-txt-secondary">{'{{issueKey}}'}</code>,{' '}
+            <code className="font-mono text-txt-secondary">{'{{summary}}'}</code>,{' '}
+            <code className="font-mono text-txt-secondary">{'{{reporterName}}'}</code>,{' '}
+            <code className="font-mono text-txt-secondary">{'{{assigneeName}}'}</code>,{' '}
+            <code className="font-mono text-txt-secondary">{'{{currentUserName}}'}</code>
+          </div>
+
+          {editingTplId && (
+            <div className="rounded-xl border border-accent/40 bg-canvas p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-txt-primary">
+                  {editingTplId === '__new__' ? 'New Comment Template' : 'Edit Comment Template'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEditingTplId(null)}
+                  className="rounded p-1 text-txt-muted hover:text-txt-primary"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  value={tplTitle}
+                  onChange={(e) => setTplTitle(e.target.value)}
+                  placeholder="Template title (e.g. Request Logs)"
+                  className="rounded-lg border border-subtle bg-surface px-3 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                />
+                <input
+                  value={tplCategory}
+                  onChange={(e) => setTplCategory(e.target.value)}
+                  placeholder="Category (e.g. Support, Internal)"
+                  className="rounded-lg border border-subtle bg-surface px-3 py-1.5 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                />
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer text-xs text-txt-secondary">
+                <input
+                  type="checkbox"
+                  checked={tplInternal}
+                  onChange={(e) => setTplInternal(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-amber-400"
+                />
+                <span>Default to Internal Note when inserted into an empty comment draft</span>
+              </label>
+              <textarea
+                rows={5}
+                value={tplBody}
+                onChange={(e) => setTplBody(e.target.value)}
+                placeholder="Write reusable Markdown comment body..."
+                className="w-full rounded-lg border border-subtle bg-surface p-3 font-mono text-xs text-txt-primary focus:border-accent focus:outline-none"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingTplId(null)}
+                  className="rounded-lg border border-subtle px-3 py-1.5 text-xs text-txt-secondary hover:bg-hover"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!tplTitle.trim() || !tplBody.trim()}
+                  onClick={saveTemplateEditor}
+                  className="inline-flex items-center gap-1 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover disabled:opacity-40"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Save Template
+                </button>
+              </div>
+            </div>
+          )}
+
+          {cannedTemplates.length === 0 ? (
+            <p className="text-xs italic text-txt-muted py-2">
+              No canned responses configured. Click &ldquo;Add Template&rdquo; or &ldquo;Reset
+              Defaults&rdquo;.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {cannedTemplates.map((tpl) => (
+                <div
+                  key={tpl.id}
+                  className="flex items-start justify-between gap-3 rounded-xl border border-subtle bg-canvas/50 p-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-txt-primary">{tpl.title}</span>
+                      {tpl.category && (
+                        <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-txt-muted">
+                          {tpl.category}
+                        </span>
+                      )}
+                      {tpl.isInternalDefault && (
+                        <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
+                          <Lock className="h-2.5 w-2.5" />
+                          Internal Default
+                        </span>
+                      )}
+                    </div>
+                    <pre className="whitespace-pre-wrap font-sans text-[11px] text-txt-secondary line-clamp-3">
+                      {tpl.body}
+                    </pre>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openEditTemplateEditor(tpl)}
+                      title="Edit template"
+                      className="rounded-lg p-1.5 text-txt-muted hover:bg-hover hover:text-txt-primary"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteTemplate(tpl.id)}
+                      title="Delete template"
+                      className="rounded-lg p-1.5 text-txt-muted hover:bg-hover hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

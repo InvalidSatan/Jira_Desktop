@@ -7,6 +7,7 @@ import {
   buildQueueDeltaJql,
 } from '../src/shared/liveWatchConfig';
 import type {
+  AdfDocument,
   ApprovalItem,
   AssetAttributeKind,
   AssetAttributeValue,
@@ -1462,7 +1463,11 @@ export class JiraCloudClient {
     const df = await this.ensureDiscoveredFields();
     const fields: Record<string, unknown> = {};
     if (patch.summary !== undefined) fields.summary = patch.summary;
-    if (patch.descriptionText !== undefined) fields.description = textToAdf(patch.descriptionText);
+    if (patch.descriptionAdf !== undefined) {
+      fields.description = patch.descriptionAdf;
+    } else if (patch.descriptionText !== undefined) {
+      fields.description = textToAdf(patch.descriptionText);
+    }
     if (patch.priority !== undefined) fields.priority = { name: patch.priority };
     if (patch.labels !== undefined) fields.labels = patch.labels;
     if (patch.dueDate !== undefined) fields.duedate = patch.dueDate || null;
@@ -1501,9 +1506,42 @@ export class JiraCloudClient {
     }
   }
 
-  async addComment(issueKey: string, bodyText: string, isInternal?: boolean): Promise<IssueComment> {
+  async addComment(
+    issueKey: string,
+    bodyText: string,
+    isInternal?: boolean,
+    bodyAdf?: AdfDocument
+  ): Promise<IssueComment> {
+    const effectiveAdf = bodyAdf ?? textToAdf(bodyText);
+    const payload: Record<string, unknown> = { body: effectiveAdf };
     if (isInternal !== undefined) {
-      try {
+      payload.properties = [
+        {
+          key: 'sd.public.comment',
+          value: { internal: isInternal },
+        },
+      ];
+    }
+
+    try {
+      const created = await this.requestSite<any>(
+        `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      );
+
+      return {
+        id: String(created.id ?? Date.now()),
+        author: mapUser(created.author) ?? { accountId: 'me', displayName: 'You' },
+        bodyAdf: created.body ?? effectiveAdf,
+        bodyText: adfToPlainText(created.body) || bodyText,
+        created: String(created.created ?? new Date().toISOString()),
+        isInternal: created.jsdPublic === false || Boolean(isInternal),
+      };
+    } catch (v3Err) {
+      if (isInternal !== undefined) {
         const jsdComment = await this.requestSite<any>(
           `/rest/servicedeskapi/request/${encodeURIComponent(issueKey)}/comment`,
           {
@@ -1521,38 +1559,9 @@ export class JiraCloudClient {
           created: String(jsdComment.created?.iso8601 ?? new Date().toISOString()),
           isInternal: jsdComment.public === false || isInternal,
         };
-      } catch {
-        // Fallback to Jira REST v3 comment with JSM sd.public.comment property
       }
+      throw v3Err;
     }
-
-    const bodyAdf = textToAdf(bodyText);
-    const payload: Record<string, unknown> = { body: bodyAdf };
-    if (isInternal !== undefined) {
-      payload.properties = [
-        {
-          key: 'sd.public.comment',
-          value: { internal: isInternal },
-        },
-      ];
-    }
-
-    const created = await this.requestSite<any>(
-      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
-
-    return {
-      id: String(created.id ?? Date.now()),
-      author: mapUser(created.author) ?? { accountId: 'me', displayName: 'You' },
-      bodyAdf: created.body ?? bodyAdf,
-      bodyText: adfToPlainText(created.body) || bodyText,
-      created: String(created.created ?? new Date().toISOString()),
-      isInternal: created.jsdPublic === false || Boolean(isInternal),
-    };
   }
 
   async uploadIssueAttachments(

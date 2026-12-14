@@ -59,8 +59,8 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:transitionIssue', issueKey, transitionId),
     createIssue: (input) => ipcRenderer.invoke('jira:createIssue', input),
     updateIssue: (issueKey, patch) => ipcRenderer.invoke('jira:updateIssue', issueKey, patch),
-    addComment: (issueKey, bodyText, isInternal) =>
-      ipcRenderer.invoke('jira:addComment', issueKey, bodyText, isInternal),
+    addComment: (issueKey, bodyText, isInternal, bodyAdf) =>
+      ipcRenderer.invoke('jira:addComment', issueKey, bodyText, isInternal, bodyAdf),
     addIssueAttachments: (issueKey, files) =>
       ipcRenderer.invoke('jira:addIssueAttachments', issueKey, files),
     deleteIssueAttachment: (attachmentId) =>

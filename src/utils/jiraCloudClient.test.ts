@@ -16,7 +16,7 @@ import {
   pMapLimit,
   shouldSendAuthOnRedirect,
 } from '../../electron/jiraCloudClient';
-import type { AssetTypeAttributeDef, Issue } from '../shared/types';
+import type { AdfDocument, AssetTypeAttributeDef, Issue } from '../shared/types';
 
 describe('JiraCloudClient URL & bounded JQL helpers', () => {
   it('normalizes Jira Cloud URLs to clean origin without extra paths', () => {
@@ -538,5 +538,141 @@ describe('JiraCloudClient retry handling', () => {
 
     await expect(client.createSprint({ boardId: '10', name: 'Sprint 42' })).rejects.toThrow(/503/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('JiraCloudClient ADF comment & description payloads', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('posts bodyAdf and sd.public.comment property to Jira REST v3 comment endpoint', async () => {
+    const customAdf: AdfDocument = {
+      version: 1,
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'Ping ' },
+            { type: 'mention', attrs: { id: 'acc-9', text: '@Jordan', accessLevel: '' } },
+          ],
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: '10099',
+          author: { accountId: 'acc-1', displayName: 'Agent' },
+          body: customAdf,
+          created: '2026-12-14T10:00:00.000Z',
+          jsdPublic: false,
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    const saved = await client.addComment('ITSM-10', 'Ping @Jordan', true, customAdf);
+    expect(saved.isInternal).toBe(true);
+    expect(saved.bodyAdf).toEqual(customAdf);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/rest/api/3/issue/ITSM-10/comment');
+    const sent = JSON.parse(String(init?.body));
+    expect(sent.body).toEqual(customAdf);
+    expect(sent.properties).toEqual([{ key: 'sd.public.comment', value: { internal: true } }]);
+  });
+
+  it('falls back to JSM servicedeskapi comment when Jira v3 comment fails', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ errorMessages: ['Bad ADF request'] }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: '555',
+            author: { accountId: 'acc-1', displayName: 'Agent' },
+            body: 'Customer reply',
+            created: { iso8601: '2026-12-14T10:01:00.000Z' },
+            public: true,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    const saved = await client.addComment('ITSM-11', 'Customer reply', false);
+    expect(saved.isInternal).toBe(false);
+    expect(saved.bodyText).toBe('Customer reply');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain('/rest/servicedeskapi/request/ITSM-11/comment');
+  });
+
+  it('sends patch.descriptionAdf verbatim in updateIssue without re-parsing descriptionText', async () => {
+    const verbatimAdf: AdfDocument = {
+      version: 1,
+      type: 'doc',
+      content: [
+        {
+          type: 'panel',
+          attrs: { panelType: 'info' },
+          content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Preserved panel' }] }],
+        },
+      ],
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 204,
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    await client.updateIssue('DEV-7', {
+      descriptionAdf: verbatimAdf,
+      descriptionText: 'flattened fallback ignored',
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [putUrl, putInit] = fetchMock.mock.calls[1];
+    expect(String(putUrl)).toContain('/rest/api/3/issue/DEV-7');
+    const sent = JSON.parse(String(putInit?.body));
+    expect(sent.fields.description).toEqual(verbatimAdf);
   });
 });

@@ -560,6 +560,15 @@ export interface DesktopNotificationPayload {
   issueKey?: string;
 }
 
+export interface CannedResponse {
+  id: string;
+  title: string;
+  body: string;
+  category?: string;
+  isInternalDefault?: boolean;
+  updatedAt?: string;
+}
+
 export interface AppPreferences {
   theme: ThemeMode;
   accent: AccentPalette;
@@ -567,6 +576,7 @@ export interface AppPreferences {
   autoRefreshMinutes: number;
   sidebarCollapsed: boolean;
   liveWatch?: LiveWatchSettings;
+  cannedResponses?: CannedResponse[];
 }
 
 export interface JiraConnectionConfig {
@@ -740,7 +750,8 @@ export interface JiraDesktopBridge {
     addComment: (
       issueKey: string,
       bodyText: string,
-      isInternal?: boolean
+      isInternal?: boolean,
+      bodyAdf?: AdfDocument
     ) => Promise<{ ok: boolean; comment?: IssueComment; error?: string }>;
     addIssueAttachments: (
       issueKey: string,

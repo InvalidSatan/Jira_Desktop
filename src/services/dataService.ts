@@ -2,6 +2,7 @@ import { createDemoDataset, type DemoDataset } from '../data/demoData';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../shared/liveWatchConfig';
 import type {
   ActiveTimer,
+  AdfDocument,
   AppConfigSnapshot,
   AppPreferences,
   AssetObject,
@@ -378,11 +379,12 @@ export const dataService = {
   async addCommentLive(
     issueKey: string,
     bodyText: string,
-    isInternal?: boolean
+    isInternal?: boolean,
+    bodyAdf?: AdfDocument
   ): Promise<{ ok: boolean; comment?: IssueComment; error?: string }> {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
-    return bridge.jira.addComment(issueKey, bodyText, isInternal);
+    return bridge.jira.addComment(issueKey, bodyText, isInternal, bodyAdf);
   },
 
   async addIssueAttachmentsLive(
