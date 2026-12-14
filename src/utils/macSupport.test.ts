@@ -222,5 +222,12 @@ describe('macOS build assets and launcher verification', () => {
     expect(workflow).toContain('npm run dist:mac');
     expect(workflow).toContain('lipo -info');
     expect(workflow).toContain('windows-latest');
+    expect(workflow).toContain('unset CSC_LINK');
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    expect(pkg.scripts?.['dist:mac']).toContain('--publish never');
+    expect(pkg.scripts?.['dist:win']).toContain('--publish never');
   });
 });

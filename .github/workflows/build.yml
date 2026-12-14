@@ -33,23 +33,26 @@ jobs:
         run: npm test
 
       - name: Build macOS ARM64 and x64 installers
+        shell: bash
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.CSC_LINK != '' && 'true' || 'false' }}
-        run: npm run dist:mac
+        run: |
+          if [ -z "${CSC_LINK:-}" ]; then
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          npm run dist:mac
 
       - name: Verify macOS binaries and bundle structure
+        shell: bash
         run: |
           set -euo pipefail
           ls -la release/
-          test -n "$(find release -maxdepth 1 -name '*-mac-arm64.dmg' -print -quit)"
-          test -n "$(find release -maxdepth 1 -name '*-mac-x64.dmg' -print -quit)"
-          test -n "$(find release -maxdepth 1 -name '*-mac-arm64.zip' -print -quit)"
-          test -n "$(find release -maxdepth 1 -name '*-mac-x64.zip' -print -quit)"
+          ls release/*-mac-arm64.dmg release/*-mac-x64.dmg release/*-mac-arm64.zip release/*-mac-x64.zip
           lipo -info "release/mac-arm64/JIRA Desktop.app/Contents/MacOS/JIRA Desktop" | grep -q "arm64"
           lipo -info "release/mac/JIRA Desktop.app/Contents/MacOS/JIRA Desktop" | grep -q "x86_64"
           test -f "release/mac-arm64/JIRA Desktop.app/Contents/Resources/icon.icns"
