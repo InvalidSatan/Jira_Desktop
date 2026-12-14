@@ -85,6 +85,7 @@ import {
   formatRelativeTime,
   parseDurationToSeconds,
 } from '../../utils/formatters';
+import { getModifierLabels } from '../../utils/platform';
 import { AdfRenderer } from '../common/AdfRenderer';
 import { RichAdfComposer } from '../common/RichAdfComposer';
 import { TransitionFieldsModal } from '../common/TransitionFieldsModal';
@@ -629,6 +630,7 @@ function toDatetimeLocalValue(iso?: string): string {
 export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   embedded = false,
 }) => {
+  const mods = getModifierLabels();
   const {
     selectedIssueKey,
     issueDetailLoading,
@@ -950,7 +952,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
             <button
               type="button"
               onClick={() => openIssue(null)}
-              title={embedded ? 'Close tab (Ctrl+W)' : 'Close (Esc)'}
+              title={embedded ? `Close tab (${mods.closeTab})` : 'Close (Esc)'}
               className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
             >
               <X className="h-3.5 w-3.5" />
@@ -991,7 +993,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
             <button
               type="button"
               onClick={() => openIssue(null)}
-              title={embedded ? 'Close tab (Ctrl+W)' : 'Close (Esc)'}
+              title={embedded ? `Close tab (${mods.closeTab})` : 'Close (Esc)'}
               className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
             >
               <X className="h-3.5 w-3.5" />
@@ -1234,13 +1236,13 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
       pushToast({
         type: 'info',
         title: 'No image found in clipboard',
-        description: 'Copy a screenshot (Win+Shift+S), then click Paste or press Ctrl+V on the ticket.',
+        description: `Copy a screenshot (${mods.screenshot}), then click Paste or press ${mods.paste} on the ticket.`,
       });
     } catch {
       pushToast({
         type: 'info',
-        title: 'Press Ctrl+V to paste screenshot',
-        description: 'Direct clipboard read requires focus; press Ctrl+V while viewing this ticket.',
+        title: `Press ${mods.paste} to paste screenshot`,
+        description: `Direct clipboard read requires focus; press ${mods.paste} while viewing this ticket.`,
       });
     }
   };
@@ -1488,7 +1490,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
             <button
               type="button"
               onClick={() => openIssue(null)}
-              title={embedded ? 'Close tab (Ctrl+W)' : 'Close (Esc)'}
+              title={embedded ? `Close tab (${mods.closeTab})` : 'Close (Esc)'}
               className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-secondary hover:text-txt-primary"
             >
               <X className="h-3.5 w-3.5" />
@@ -1949,7 +1951,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                     type="button"
                     disabled={uploadingAttachments}
                     onClick={() => void handlePasteFromClipboardButton()}
-                    title="Paste screenshot from clipboard (or press Ctrl+V)"
+                    title={`Paste screenshot from clipboard (or press ${mods.paste})`}
                     className="inline-flex items-center gap-1 rounded-md border border-subtle bg-elevated px-2 py-1 text-[11px] font-medium text-txt-secondary hover:border-strong hover:text-txt-primary disabled:opacity-50"
                   >
                     <Clipboard className="h-3 w-3" />
@@ -1986,7 +1988,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                   className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-subtle bg-canvas/40 px-4 py-4 text-xs text-txt-muted hover:border-accent/50 hover:text-txt-primary transition-colors"
                 >
                   <Upload className="h-3.5 w-3.5 text-accent" />
-                  <span>Drop files here, paste a screenshot (Ctrl+V), or click to attach</span>
+                  <span>Drop files here, paste a screenshot ({mods.paste}), or click to attach</span>
                 </button>
               )}
             </div>
@@ -2325,10 +2327,10 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                       </div>
                       <span className="text-[10px] text-txt-muted">
                         {isInternalNote
-                          ? 'Visible to internal team only · Ctrl+Enter to post'
+                          ? `Visible to internal team only · ${mods.submit} to post`
                           : isJsmIssue
-                          ? 'Visible to customer on portal · Ctrl+Enter to post'
-                          : 'Visible on issue · Ctrl+Enter to post'}
+                          ? `Visible to customer on portal · ${mods.submit} to post`
+                          : `Visible on issue · ${mods.submit} to post`}
                       </span>
                     </div>
 
@@ -2360,10 +2362,10 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                       onSubmit={() => void submitComment()}
                       placeholder={
                         isInternalNote
-                          ? 'Add an internal note (@mention teammates, Markdown, or Ctrl+V screenshot)...'
+                          ? `Add an internal note (@mention teammates, Markdown, or ${mods.paste} screenshot)...`
                           : isJsmIssue
-                          ? 'Write a public reply to the customer (use Templates, @mention, or Ctrl+V screenshot)...'
-                          : 'Write a comment or update (@mention teammates, Markdown, or Ctrl+V screenshot)...'
+                          ? `Write a public reply to the customer (use Templates, @mention, or ${mods.paste} screenshot)...`
+                          : `Write a comment or update (@mention teammates, Markdown, or ${mods.paste} screenshot)...`
                       }
                       leftFooterSlot={
                         <div className="relative flex flex-wrap items-center gap-2">

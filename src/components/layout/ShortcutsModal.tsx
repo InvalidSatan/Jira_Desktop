@@ -1,30 +1,37 @@
 import React from 'react';
 import { Keyboard, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-
-const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
-  { keys: ['Ctrl', 'K'], label: 'Open Global Command Palette' },
-  { keys: ['C'], label: 'Create New Issue' },
-  { keys: ['G', 'M'], label: 'Go to My Work Inbox' },
-  { keys: ['G', 'D'], label: 'Go to Analytics Dashboard' },
-  { keys: ['G', 'E'], label: 'Go to JQL Issue Explorer' },
-  { keys: ['G', 'B'], label: 'Go to Kanban / Scrum Boards' },
-  { keys: ['G', 'S'], label: 'Go to Backlog & Sprints' },
-  { keys: ['G', 'T'], label: 'Go to Roadmap Timeline' },
-  { keys: ['G', 'Q'], label: 'Go to Service Queues' },
-  { keys: ['G', 'A'], label: 'Go to Assets CMDB' },
-  { keys: ['Ctrl', 'Tab'], label: 'Switch to Next Open Tab' },
-  { keys: ['Ctrl', 'Shift', 'Tab'], label: 'Switch to Previous Open Tab' },
-  { keys: ['Ctrl', 'W'], label: 'Close Active Ticket / Asset Tab' },
-  { keys: ['Ctrl', 'Shift', 'T'], label: 'Reopen Last Closed Tab' },
-  { keys: ['?'], label: 'Show Keyboard Shortcuts' },
-  { keys: ['Esc'], label: 'Close Modal / Return to Workspace Tab' },
-];
+import { getModifierLabels, isMacPlatform } from '../../utils/platform';
 
 export const ShortcutsModal: React.FC = () => {
   const { shortcutsModalOpen, setShortcutsModalOpen } = useAppStore();
 
   if (!shortcutsModalOpen) return null;
+
+  const isMac = isMacPlatform();
+  const mods = getModifierLabels();
+
+  const shortcuts: Array<{ keys: string[]; label: string }> = [
+    { keys: [mods.modKeyToken, 'K'], label: 'Open Global Command Palette' },
+    { keys: ['C'], label: 'Create New Issue' },
+    ...(isMac
+      ? [{ keys: [mods.modKeyToken, ','], label: 'Open Appearance & Desktop Preferences' }]
+      : []),
+    { keys: ['G', 'M'], label: 'Go to My Work Inbox' },
+    { keys: ['G', 'D'], label: 'Go to Analytics Dashboard' },
+    { keys: ['G', 'E'], label: 'Go to JQL Issue Explorer' },
+    { keys: ['G', 'B'], label: 'Go to Kanban / Scrum Boards' },
+    { keys: ['G', 'S'], label: 'Go to Backlog & Sprints' },
+    { keys: ['G', 'T'], label: 'Go to Roadmap Timeline' },
+    { keys: ['G', 'Q'], label: 'Go to Service Queues' },
+    { keys: ['G', 'A'], label: 'Go to Assets CMDB' },
+    { keys: mods.nextTabKeys, label: 'Switch to Next Open Tab' },
+    { keys: mods.prevTabKeys, label: 'Switch to Previous Open Tab' },
+    { keys: [mods.modKeyToken, 'W'], label: 'Close Active Ticket / Asset Tab' },
+    { keys: [mods.modKeyToken, mods.shiftKeyToken, 'T'], label: 'Reopen Last Closed Tab' },
+    { keys: ['?'], label: 'Show Keyboard Shortcuts' },
+    { keys: ['Esc'], label: 'Close Modal / Return to Workspace Tab' },
+  ];
 
   return (
     <div
@@ -49,7 +56,7 @@ export const ShortcutsModal: React.FC = () => {
           </button>
         </div>
         <div className="grid grid-cols-1 gap-1.5 p-4 max-h-[70vh] overflow-y-auto">
-          {SHORTCUTS.map((s) => (
+          {shortcuts.map((s) => (
             <div
               key={s.label}
               className="flex items-center justify-between rounded-lg bg-surface px-3 py-2 border border-subtle"

@@ -98,7 +98,7 @@ body,
 body {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: 'Segoe UI Variable', 'Inter', system-ui, -apple-system, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Inter', system-ui, sans-serif;
 }
 
 .tabular-nums {

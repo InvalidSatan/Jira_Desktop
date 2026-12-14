@@ -31,6 +31,7 @@ import type {
   ThemeMode,
 } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import { getOsLabels } from '../../utils/platform';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
 const ACCENTS: Array<{ id: AccentPalette; label: string; color: string }> = [
@@ -48,6 +49,7 @@ const DENSITIES: Array<{ id: DensityMode; label: string; desc: string }> = [
 ];
 
 export const SettingsView: React.FC = () => {
+  const osLabels = getOsLabels();
   const {
     preferences,
     projects,
@@ -271,10 +273,10 @@ export const SettingsView: React.FC = () => {
             <label className="flex items-center justify-between rounded-xl border border-subtle bg-canvas/50 px-3.5 py-2.5 text-xs cursor-pointer hover:border-strong">
               <div>
                 <div className="font-medium text-txt-primary">
-                  Minimize to system tray when closing window
+                  {osLabels.minimizeToTrayTitle}
                 </div>
                 <div className="text-[11px] text-txt-muted">
-                  Keep Live Watch running in the background; quit cleanly from the tray icon menu
+                  {osLabels.minimizeToTrayDesc}
                 </div>
               </div>
               <input
@@ -315,7 +317,7 @@ export const SettingsView: React.FC = () => {
                   Live Watch & Desktop Notifications
                 </h2>
                 <p className="text-[11px] text-txt-muted">
-                  Poll lightweight Jira Cloud deltas in the background and show clickable toast cards + native Windows alerts
+                  Poll lightweight Jira Cloud deltas in the background and show clickable toast cards + {osLabels.notificationsName}
                 </p>
               </div>
             </div>
@@ -434,7 +436,7 @@ export const SettingsView: React.FC = () => {
                   }
                   className="rounded border-subtle accent-[var(--accent)]"
                 />
-                Native Windows desktop notifications
+                {osLabels.notificationsToggle}
               </label>
               <label className="flex items-center gap-2 text-xs text-amber-300 cursor-pointer select-none">
                 <input

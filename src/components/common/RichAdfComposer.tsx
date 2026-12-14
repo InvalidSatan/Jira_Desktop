@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { textToAdf, type AdfMentionCandidate } from '../../shared/adf';
 import type { IssueAttachment, UserRef } from '../../shared/types';
+import { getModifierLabels } from '../../utils/platform';
 import { AdfRenderer } from './AdfRenderer';
 import { UserAvatar } from './Badges';
 
@@ -84,6 +85,7 @@ export const RichAdfComposer: React.FC<RichAdfComposerProps> = ({
   const [searchingRemote, setSearchingRemote] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const mods = getModifierLabels();
 
   const refreshMentionState = (text: string, caret: number | null) => {
     if (caret === null || caret < 0) {
@@ -296,7 +298,7 @@ export const RichAdfComposer: React.FC<RichAdfComposerProps> = ({
             <button
               type="button"
               onClick={() => applyWrap('**', '**', 'bold text')}
-              title="Bold (Ctrl+B)"
+              title={`Bold (${mods.bold})`}
               className="rounded p-1 text-txt-secondary hover:bg-hover hover:text-txt-primary"
             >
               <Bold className="h-3.5 w-3.5" />
@@ -304,7 +306,7 @@ export const RichAdfComposer: React.FC<RichAdfComposerProps> = ({
             <button
               type="button"
               onClick={() => applyWrap('*', '*', 'italic text')}
-              title="Italic (Ctrl+I)"
+              title={`Italic (${mods.italic})`}
               className="rounded p-1 text-txt-secondary hover:bg-hover hover:text-txt-primary"
             >
               <Italic className="h-3.5 w-3.5" />

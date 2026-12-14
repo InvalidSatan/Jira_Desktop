@@ -279,7 +279,7 @@ export const dataService = {
       return {
         ok: false,
         error:
-          'Live Jira connection requires the JIRA Desktop Electron runtime (Node TLS & Windows DPAPI encrypted credential storage). Launch via the desktop app or `npm run dev`.',
+          'Live Jira connection requires the JIRA Desktop Electron runtime (Node TLS & OS-encrypted credential storage). Launch via the desktop app or `npm run dev`.',
       };
     }
     return bridge.jira.testConnection(input);

@@ -789,14 +789,30 @@ export interface AppConfigSnapshot {
   savedActiveView?: NavView;
 }
 
+export type DesktopPlatform = 'darwin' | 'win32' | 'linux' | 'web';
+
+export type MenuAction =
+  | 'new-issue'
+  | 'command-palette'
+  | 'close-tab'
+  | 'reopen-tab'
+  | 'next-tab'
+  | 'prev-tab'
+  | 'sync-now'
+  | 'open-settings'
+  | 'open-shortcuts';
+
 export interface JiraDesktopBridge {
   isElectron: boolean;
+  platform: DesktopPlatform;
   window: {
     minimize: () => Promise<void>;
     maximize: () => Promise<void>;
     close: () => Promise<void>;
     isMaximized: () => Promise<boolean>;
+    isFullScreen: () => Promise<boolean>;
     onMaximizedChanged: (cb: (maximized: boolean) => void) => () => void;
+    onFullScreenChanged: (cb: (fullScreen: boolean) => void) => () => void;
   };
   app: {
     openExternal: (url: string) => Promise<void>;
@@ -804,6 +820,7 @@ export interface JiraDesktopBridge {
     showNotification: (payload: DesktopNotificationPayload) => Promise<boolean>;
     onNotificationClick: (cb: (issueKey: string) => void) => () => void;
     onTrayAction: (cb: (action: 'sync-now' | 'new-issue') => void) => () => void;
+    onMenuAction: (cb: (action: MenuAction) => void) => () => void;
   };
   config: {
     get: () => Promise<AppConfigSnapshot>;

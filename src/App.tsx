@@ -23,6 +23,7 @@ import { getElectronBridge } from './services/dataService';
 import type { NavView } from './shared/types';
 import { normalizeLiveWatch } from './shared/liveWatchConfig';
 import { useAppStore } from './store/useAppStore';
+import { isMacPlatform } from './utils/platform';
 import { WORKSPACE_TAB_ID } from './utils/workspaceTabs';
 
 const G_NAV_MAP: Record<string, NavView> = {
@@ -121,6 +122,57 @@ export const App: React.FC = () => {
   }, [syncLiveWorkspace, setActiveView, openCreateIssueModal]);
 
   useEffect(() => {
+    const bridge = getElectronBridge();
+    if (!bridge?.app?.onMenuAction) return;
+    return bridge.app.onMenuAction((action) => {
+      const store = useAppStore.getState();
+      switch (action) {
+        case 'new-issue':
+          store.openCreateIssueModal();
+          break;
+        case 'command-palette':
+          store.setCommandPaletteOpen(!store.commandPaletteOpen);
+          break;
+        case 'close-tab':
+          if (store.activeTabId !== WORKSPACE_TAB_ID) {
+            store.closeTab(store.activeTabId);
+          } else {
+            void bridge.window.close();
+          }
+          break;
+        case 'reopen-tab':
+          store.reopenLastClosedTab();
+          break;
+        case 'next-tab':
+          if (store.openTabs.length > 0) {
+            store.cycleTab(1);
+          }
+          break;
+        case 'prev-tab':
+          if (store.openTabs.length > 0) {
+            store.cycleTab(-1);
+          }
+          break;
+        case 'sync-now':
+          if (store.workspaceMode === 'live') {
+            void store.syncLiveWorkspace();
+          } else {
+            store.activateTab(WORKSPACE_TAB_ID);
+            store.setActiveView('connections');
+          }
+          break;
+        case 'open-settings':
+          store.activateTab(WORKSPACE_TAB_ID);
+          store.setActiveView('settings');
+          break;
+        case 'open-shortcuts':
+          store.setShortcutsModalOpen(!store.shortcutsModalOpen);
+          break;
+      }
+    });
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const store = useAppStore.getState();
 
@@ -144,12 +196,26 @@ export const App: React.FC = () => {
         }
       }
 
-      if (e.ctrlKey && e.key === 'Tab') {
+      if (
+        (e.ctrlKey && e.key === 'Tab') ||
+        (isMacPlatform() &&
+          e.metaKey &&
+          e.shiftKey &&
+          (e.code === 'BracketRight' || e.code === 'BracketLeft'))
+      ) {
         if (store.openTabs.length > 0) {
           e.preventDefault();
-          store.cycleTab(e.shiftKey ? -1 : 1);
+          const delta = e.key === 'Tab' ? (e.shiftKey ? -1 : 1) : e.code === 'BracketRight' ? 1 : -1;
+          store.cycleTab(delta);
           return;
         }
+      }
+
+      if (isMacPlatform() && e.metaKey && !e.shiftKey && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        store.activateTab(WORKSPACE_TAB_ID);
+        store.setActiveView('settings');
+        return;
       }
 
       if (e.key === 'Escape') {

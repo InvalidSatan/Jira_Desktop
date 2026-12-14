@@ -20,6 +20,7 @@ import { getElectronBridge } from '../../services/dataService';
 import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
 import { useAppStore } from '../../store/useAppStore';
 import { formatClockTimer, formatRelativeTime } from '../../utils/formatters';
+import { getModifierLabels, isMacPlatform } from '../../utils/platform';
 
 export const TitleBar: React.FC = () => {
   const {
@@ -49,10 +50,13 @@ export const TitleBar: React.FC = () => {
   } = useAppStore();
 
   const [isMaximized, setIsMaximized] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
   const [wsMenuOpen, setWsMenuOpen] = useState(false);
   const [liveMenuOpen, setLiveMenuOpen] = useState(false);
   const [tickNow, setTickNow] = useState(() => Date.now());
   const bridge = getElectronBridge();
+  const isMac = isMacPlatform();
+  const mods = getModifierLabels();
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
 
   const scopeLabel =
@@ -75,7 +79,13 @@ export const TitleBar: React.FC = () => {
   useEffect(() => {
     if (!bridge) return;
     void bridge.window.isMaximized().then(setIsMaximized);
-    return bridge.window.onMaximizedChanged(setIsMaximized);
+    const unsubMax = bridge.window.onMaximizedChanged(setIsMaximized);
+    void bridge.window.isFullScreen().then(setIsFullScreen);
+    const unsubFs = bridge.window.onFullScreenChanged(setIsFullScreen);
+    return () => {
+      unsubMax();
+      unsubFs();
+    };
   }, [bridge]);
 
   useEffect(() => {
@@ -90,7 +100,11 @@ export const TitleBar: React.FC = () => {
     : 0;
 
   return (
-    <header className="app-drag relative z-30 flex h-10 shrink-0 items-center justify-between border-b border-subtle bg-sidebar px-3 select-none">
+    <header
+      className={`app-drag relative z-30 flex h-10 shrink-0 items-center justify-between border-b border-subtle bg-sidebar select-none ${
+        bridge && isMac && !isFullScreen ? 'pl-[76px] pr-3' : 'px-3'
+      }`}
+    >
       {/* Left: Brand & Workspace Switcher */}
       <div className="app-no-drag flex items-center gap-2.5">
         <div className="flex items-center gap-2">
@@ -254,7 +268,7 @@ export const TitleBar: React.FC = () => {
             <span className="truncate">Search issues, JQL/AQL assets, commands...</span>
           </span>
           <kbd className="ml-2 shrink-0 rounded border border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-txt-muted">
-            Ctrl+K
+            {mods.cmdK}
           </kbd>
         </button>
       </div>
@@ -453,7 +467,7 @@ export const TitleBar: React.FC = () => {
           )}
         </div>
 
-        {bridge && (
+        {bridge && !isMac && (
           <div className="ml-1 flex items-center border-l border-subtle pl-1.5">
             <button
               type="button"

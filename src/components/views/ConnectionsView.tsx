@@ -28,9 +28,11 @@ import type {
   ProxyConfig,
 } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import { getOsLabels } from '../../utils/platform';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
 export const ConnectionsView: React.FC = () => {
+  const osLabels = getOsLabels();
   const {
     workspaceMode,
     connection,
@@ -395,7 +397,7 @@ export const ConnectionsView: React.FC = () => {
                 </h2>
                 <p className="text-[11px] text-txt-muted">
                   Credentials are encrypted per profile via{' '}
-                  {dpapiAvailable ? 'Windows DPAPI (Electron safeStorage)' : 'Main Process storage'}{' '}
+                  {dpapiAvailable ? osLabels.credentialStore : 'Main Process storage'}{' '}
                   and never exposed to the renderer UI.
                 </p>
               </div>
@@ -741,7 +743,7 @@ export const ConnectionsView: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {(
               [
-                ['system', 'System Default', 'Inherit Windows / OS proxy & PAC scripts'],
+                ['system', 'System Default', osLabels.systemProxyDesc],
                 ['direct', 'Direct Connection', 'Bypass system proxy servers'],
                 ['custom', 'Custom HTTP/HTTPS Proxy', 'Specify explicit corporate proxy host:port'],
               ] as Array<[ProxyConfig['mode'], string, string]>

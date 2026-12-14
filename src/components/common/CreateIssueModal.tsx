@@ -20,6 +20,7 @@ import {
   extractClipboardFiles,
   readBrowserFileForUpload,
 } from '../../utils/attachmentBrowser';
+import { getModifierLabels } from '../../utils/platform';
 import type {
   AttachmentUploadInput,
   CreateMetaIssueType,
@@ -89,6 +90,7 @@ function isCreateFieldEmpty(val: unknown): boolean {
 }
 
 export const CreateIssueModal: React.FC = () => {
+  const mods = getModifierLabels();
   const {
     createIssueModalOpen,
     createIssueDefaults,
@@ -858,7 +860,7 @@ export const CreateIssueModal: React.FC = () => {
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-subtle bg-canvas/40 px-3 py-2.5 text-[11px] text-txt-muted hover:border-accent/50 hover:text-txt-primary"
               >
                 <ImageIcon className="h-3.5 w-3.5 text-accent" />
-                <span>Drop files, paste a screenshot (Ctrl+V), or click to attach</span>
+                <span>Drop files, paste a screenshot ({mods.paste}), or click to attach</span>
               </button>
             ) : (
               <div className="flex flex-wrap gap-2">

@@ -12,12 +12,22 @@ import {
   session,
   shell,
   Tray,
+  type MenuItemConstructorOptions,
   type ProxyConfig as ElectronProxyConfig,
   type Session,
 } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { JiraCloudClient, normalizeSiteUrl } from './jiraCloudClient';
+import {
+  buildBrowserWindowOptions,
+  buildMacApplicationMenuSpec,
+  computePersistedWindowBounds,
+  resolveTrayIconCandidates,
+  shouldQuitOnWindowAllClosed,
+  type MacMenuSpecItem,
+  type TrayIconCandidate,
+} from './platformHelpers';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../src/shared/liveWatchConfig';
 import type {
   ActiveTimer,
@@ -674,15 +684,12 @@ let boundsSaveTimer: NodeJS.Timeout | null = null;
 function persistWindowBoundsNow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const cfg = readConfigFile();
-  const isMax = mainWindow.isMaximized();
-  const currentNormalBounds = !isMax && !mainWindow.isMinimized() ? mainWindow.getBounds() : null;
-  const nextBounds: WindowBoundsState = {
-    x: currentNormalBounds?.x ?? cfg.windowBounds?.x,
-    y: currentNormalBounds?.y ?? cfg.windowBounds?.y,
-    width: currentNormalBounds?.width ?? cfg.windowBounds?.width ?? 1480,
-    height: currentNormalBounds?.height ?? cfg.windowBounds?.height ?? 920,
-    isMaximized: isMax,
-  };
+  const nextBounds = computePersistedWindowBounds(cfg.windowBounds, {
+    isMaximized: mainWindow.isMaximized(),
+    isMinimized: mainWindow.isMinimized(),
+    isFullScreen: mainWindow.isFullScreen(),
+    currentBounds: mainWindow.getBounds(),
+  });
   writeConfigFile({
     ...cfg,
     windowBounds: nextBounds,
@@ -705,19 +712,71 @@ function resolveAppIconPath(): string | undefined {
   return candidates.find((p) => p && fs.existsSync(p));
 }
 
+function resolveTrayIcon(): TrayIconCandidate | undefined {
+  const candidates = resolveTrayIconCandidates(process.platform, [
+    process.resourcesPath || '',
+    path.resolve(__dirname, '..'),
+    app.getAppPath(),
+  ]);
+  return candidates.find((c) => fs.existsSync(c.filePath));
+}
+
 function showAndFocusMainWindow(): void {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
   if (mainWindow.isMinimized()) mainWindow.restore();
   if (!mainWindow.isVisible()) mainWindow.show();
+  if (process.platform === 'darwin') {
+    app.focus({ steal: true });
+  }
   mainWindow.focus();
+}
+
+function sendOrDeliverToMainWindow(
+  channel: string,
+  payload: unknown,
+  createIfMissing = true
+): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!createIfMissing) return;
+    createWindow();
+    const targetWin = mainWindow;
+    targetWin?.webContents.once('did-finish-load', () => {
+      if (!targetWin.isDestroyed()) {
+        targetWin.webContents.send(channel, payload);
+      }
+    });
+    return;
+  }
+  if (createIfMissing) {
+    showAndFocusMainWindow();
+  }
+  mainWindow.webContents.send(channel, payload);
+}
+
+function destroySystemTray(): void {
+  if (!tray) return;
+  tray.destroy();
+  tray = null;
 }
 
 function ensureSystemTray(): void {
   if (tray) return;
-  const iconPath = resolveAppIconPath();
-  let img = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
-  if (!img.isEmpty()) {
-    img = img.resize({ width: 16, height: 16 });
+  const trayIcon = resolveTrayIcon();
+  let img: Electron.NativeImage;
+  if (trayIcon?.isTemplate) {
+    img = nativeImage.createFromPath(trayIcon.filePath);
+    if (!img.isEmpty()) {
+      img.setTemplateImage(true);
+    }
+  } else {
+    const iconPath = trayIcon?.filePath ?? resolveAppIconPath();
+    img = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+    if (!img.isEmpty()) {
+      img = img.resize({ width: 16, height: 16 });
+    }
   }
   tray = new Tray(img);
   tray.setToolTip('JIRA Desktop');
@@ -730,15 +789,13 @@ function ensureSystemTray(): void {
     {
       label: 'Sync Live Workspace',
       click: () => {
-        showAndFocusMainWindow();
-        mainWindow?.webContents.send('app:tray-action', 'sync-now');
+        sendOrDeliverToMainWindow('app:tray-action', 'sync-now');
       },
     },
     {
       label: 'Create New Issue',
       click: () => {
-        showAndFocusMainWindow();
-        mainWindow?.webContents.send('app:tray-action', 'new-issue');
+        sendOrDeliverToMainWindow('app:tray-action', 'new-issue');
       },
     },
     { type: 'separator' },
@@ -752,8 +809,36 @@ function ensureSystemTray(): void {
   ]);
 
   tray.setContextMenu(contextMenu);
-  tray.on('click', () => showAndFocusMainWindow());
-  tray.on('double-click', () => showAndFocusMainWindow());
+  if (process.platform !== 'darwin') {
+    tray.on('click', () => showAndFocusMainWindow());
+    tray.on('double-click', () => showAndFocusMainWindow());
+  }
+}
+
+function mapMacMenuSpecToElectron(items: MacMenuSpecItem[]): MenuItemConstructorOptions[] {
+  return items.map((item) => {
+    const option: MenuItemConstructorOptions = {};
+    if (item.label) option.label = item.label;
+    if (item.type) option.type = item.type;
+    if (item.role) option.role = item.role;
+    if (item.accelerator) option.accelerator = item.accelerator;
+    if (item.action) {
+      const action = item.action;
+      const createIfMissing = item.createIfMissing ?? true;
+      option.click = () => {
+        sendOrDeliverToMainWindow('app:menu-action', action, createIfMissing);
+      };
+    }
+    if (item.submenu) {
+      option.submenu = mapMacMenuSpecToElectron(item.submenu);
+    }
+    return option;
+  });
+}
+
+function setupApplicationMenu(): void {
+  const template = mapMacMenuSpecToElectron(buildMacApplicationMenuSpec());
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function createWindow(): void {
@@ -761,24 +846,14 @@ function createWindow(): void {
   const initialBounds = getSafeInitialWindowBounds(cfg.windowBounds);
   const iconPath = resolveAppIconPath();
 
-  mainWindow = new BrowserWindow({
-    x: initialBounds.x,
-    y: initialBounds.y,
-    width: initialBounds.width,
-    height: initialBounds.height,
-    minWidth: 1100,
-    minHeight: 700,
-    frame: false,
-    icon: iconPath,
-    backgroundColor: '#0B0D12',
-    show: false,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
-  });
+  mainWindow = new BrowserWindow(
+    buildBrowserWindowOptions(
+      process.platform,
+      initialBounds,
+      iconPath,
+      path.join(__dirname, 'preload.cjs')
+    )
+  );
 
   mainWindow.once('ready-to-show', () => {
     if (initialBounds.isMaximized) {
@@ -800,14 +875,35 @@ function createWindow(): void {
     mainWindow?.webContents.send('window:maximized-changed', false);
   });
 
+  mainWindow.on('enter-full-screen', () => {
+    mainWindow?.webContents.send('window:fullscreen-changed', true);
+  });
+
+  mainWindow.on('leave-full-screen', () => {
+    scheduleSaveWindowBounds();
+    mainWindow?.webContents.send('window:fullscreen-changed', false);
+  });
+
   mainWindow.on('close', (event) => {
     persistWindowBoundsNow();
     const latestCfg = readConfigFile();
     if (latestCfg.preferences.minimizeToTray && !isQuitting) {
       event.preventDefault();
       ensureSystemTray();
-      mainWindow?.hide();
+      if (process.platform === 'darwin' && mainWindow?.isFullScreen()) {
+        const win = mainWindow;
+        win.once('leave-full-screen', () => {
+          if (!win.isDestroyed() && !isQuitting) win.hide();
+        });
+        win.setFullScreen(false);
+      } else {
+        mainWindow?.hide();
+      }
     }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -871,21 +967,29 @@ function buildConfigSnapshot(): AppConfigSnapshot {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('window:minimize', () => {
-    mainWindow?.minimize();
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.minimize();
   });
 
   ipcMain.handle('window:maximize', () => {
-    if (!mainWindow) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
     else mainWindow.maximize();
   });
 
   ipcMain.handle('window:close', () => {
-    mainWindow?.close();
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.close();
   });
 
   ipcMain.handle('window:isMaximized', () => {
-    return mainWindow?.isMaximized() ?? false;
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    return mainWindow.isMaximized();
+  });
+
+  ipcMain.handle('window:isFullScreen', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    return mainWindow.isFullScreen();
   });
 
   ipcMain.handle('app:openExternal', async (_event, url: string) => {
@@ -909,13 +1013,10 @@ function registerIpcHandlers(): void {
           silent: false,
         });
         notif.on('click', () => {
-          if (mainWindow) {
-            if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.show();
-            mainWindow.focus();
-            if (payload.issueKey) {
-              mainWindow.webContents.send('app:notification-clicked', payload.issueKey);
-            }
+          if (payload.issueKey) {
+            sendOrDeliverToMainWindow('app:notification-clicked', payload.issueKey, true);
+          } else {
+            showAndFocusMainWindow();
           }
         });
         notif.show();
@@ -945,6 +1046,8 @@ function registerIpcHandlers(): void {
     await applyProxyConfig(nextPrefs.proxy);
     if (nextPrefs.minimizeToTray) {
       ensureSystemTray();
+    } else {
+      destroySystemTray();
     }
   });
 
@@ -2191,6 +2294,15 @@ if (!gotLock) {
     const initialCfg = readConfigFile();
     await applyProxyConfig(initialCfg.preferences.proxy);
     registerIpcHandlers();
+    if (process.platform === 'darwin') {
+      setupApplicationMenu();
+      if (!app.isPackaged && app.dock) {
+        const iconPath = resolveAppIconPath();
+        if (iconPath) {
+          app.dock.setIcon(iconPath);
+        }
+      }
+    }
     createWindow();
     if (initialCfg.preferences.minimizeToTray) {
       ensureSystemTray();
@@ -2207,10 +2319,7 @@ if (!gotLock) {
 
   app.on('window-all-closed', () => {
     const cfg = readConfigFile();
-    if (cfg.preferences.minimizeToTray && !isQuitting) {
-      return;
-    }
-    if (process.platform !== 'darwin') {
+    if (shouldQuitOnWindowAllClosed(process.platform, Boolean(cfg.preferences.minimizeToTray), isQuitting)) {
       app.quit();
     }
   });

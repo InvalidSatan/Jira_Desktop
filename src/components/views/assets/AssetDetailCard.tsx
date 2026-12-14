@@ -41,6 +41,7 @@ import {
   type MergedAssetAttributeRow,
 } from '../../../utils/assetUtils';
 import { formatRelativeTime } from '../../../utils/formatters';
+import { getModifierLabels } from '../../../utils/platform';
 import {
   AssetStatusBadge,
   CriticalityBadge,
@@ -69,6 +70,7 @@ export const AssetDetailCard: React.FC<Props> = ({
   onOpenInCmdb,
   onCloseTab,
 }) => {
+  const mods = getModifierLabels();
   const {
     workspaceMode,
     connection,
@@ -526,7 +528,7 @@ export const AssetDetailCard: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={onCloseTab}
-                    title="Close tab (Ctrl+W)"
+                    title={`Close tab (${mods.closeTab})`}
                     className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-muted hover:text-txt-primary"
                   >
                     <X className="h-3.5 w-3.5" />

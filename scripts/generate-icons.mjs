@@ -124,13 +124,14 @@ function signedDistRoundedRect(
   return outDist + inDist - radius;
 }
 
-function renderIconRgba(size) {
+function renderIconRgba(size, insetFactor = 0.04) {
   const out = Buffer.alloc(size * size * 4);
   const half = size / 2;
-  const cornerRadius = size * 0.22;
-  const pad = size * 0.04;
+  const pad = size * insetFactor;
   const innerHalf = half - pad;
-  const aa = Math.max(1.0 / size, 0.75 / size);
+  const cornerRadius = insetFactor >= 0.08 ? size * 0.20 : size * 0.22;
+  const bodyScale = (0.5 - insetFactor) / 0.46;
+  const aa = Math.max(1.0 / size, 0.75 / size) / bodyScale;
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
@@ -165,9 +166,9 @@ function renderIconRgba(size) {
       g += glow * 64;
       b += glow * 145;
 
-      // Normalize coordinates [0..1] for crisp vector glyphs
-      const nx = fx / size;
-      const ny = fy / size;
+      // Normalize coordinates [0..1] relative to squircle body for crisp vector glyphs
+      const nx = 0.5 + (fx / size - 0.5) / bodyScale;
+      const ny = 0.5 + (fy / size - 0.5) / bodyScale;
 
       // Upper-right cobalt command tile
       const tile1 = signedDistRoundedRect(nx, ny, 0.64, 0.36, 0.17, 0.17, 0.045);
@@ -232,6 +233,53 @@ function buildIco(entries) {
   return Buffer.concat([header, dirEntries, ...entries.map((e) => e.data)]);
 }
 
+function buildIcns(entries) {
+  const chunks = entries.map((entry) => {
+    const chunkLen = 8 + entry.data.length;
+    const chunkHeader = Buffer.alloc(8);
+    chunkHeader.write(entry.type, 0, 4, 'ascii');
+    chunkHeader.writeUInt32BE(chunkLen, 4);
+    return Buffer.concat([chunkHeader, entry.data]);
+  });
+  const totalLen = 8 + chunks.reduce((sum, c) => sum + c.length, 0);
+  const fileHeader = Buffer.alloc(8);
+  fileHeader.write('icns', 0, 4, 'ascii');
+  fileHeader.writeUInt32BE(totalLen, 4);
+  return Buffer.concat([fileHeader, ...chunks]);
+}
+
+function renderTrayTemplateRgba(size) {
+  const out = Buffer.alloc(size * size * 4);
+  const aa = Math.max(1.0 / size, 0.75 / size);
+
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const idx = (y * size + x) * 4;
+      const nx = (x + 0.5) / size;
+      const ny = (y + 0.5) / size;
+
+      const tile1 = signedDistRoundedRect(nx, ny, 0.68, 0.31, 0.17, 0.17, 0.05);
+      const tile2 = signedDistRoundedRect(nx, ny, 0.30, 0.50, 0.16, 0.16, 0.05);
+      const dot = Math.hypot(nx - 0.69, ny - 0.71) - 0.14;
+
+      const dist = Math.min(tile1, tile2, dot);
+      const alpha = Math.max(0, Math.min(1, (aa - dist) / (2 * aa)));
+      if (alpha <= 0) {
+        out[idx + 3] = 0;
+        continue;
+      }
+
+      // macOS template image: pure black RGB with alpha mask
+      out[idx] = 0;
+      out[idx + 1] = 0;
+      out[idx + 2] = 0;
+      out[idx + 3] = clampByte(alpha * 255);
+    }
+  }
+
+  return out;
+}
+
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -254,17 +302,34 @@ const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
 fs.mkdirSync(BUILD_DIR, { recursive: true });
 fs.writeFileSync(path.join(BUILD_DIR, 'icon.svg'), ICON_SVG, 'utf8');
 
-const png256 = encodePng(256, 256, renderIconRgba(256));
-fs.writeFileSync(path.join(BUILD_DIR, 'icon.png'), png256);
+const png256 = encodePng(256, 256, renderIconRgba(256, 0.04));
+const png512 = encodePng(512, 512, renderIconRgba(512, 0.04));
+fs.writeFileSync(path.join(BUILD_DIR, 'icon.png'), png512);
 
 const ico = buildIco([
-  { size: 16, data: encodeIcoBmpFrame(16, renderIconRgba(16)) },
-  { size: 32, data: encodeIcoBmpFrame(32, renderIconRgba(32)) },
-  { size: 48, data: encodeIcoBmpFrame(48, renderIconRgba(48)) },
+  { size: 16, data: encodeIcoBmpFrame(16, renderIconRgba(16, 0.04)) },
+  { size: 32, data: encodeIcoBmpFrame(32, renderIconRgba(32, 0.04)) },
+  { size: 48, data: encodeIcoBmpFrame(48, renderIconRgba(48, 0.04)) },
   { size: 256, data: png256 },
 ]);
 fs.writeFileSync(path.join(BUILD_DIR, 'icon.ico'), ico);
 
+const icns = buildIcns([
+  { type: 'icp4', data: encodePng(16, 16, renderIconRgba(16, 0.09)) },
+  { type: 'icp5', data: encodePng(32, 32, renderIconRgba(32, 0.09)) },
+  { type: 'icp6', data: encodePng(64, 64, renderIconRgba(64, 0.09)) },
+  { type: 'ic07', data: encodePng(128, 128, renderIconRgba(128, 0.09)) },
+  { type: 'ic08', data: encodePng(256, 256, renderIconRgba(256, 0.09)) },
+  { type: 'ic09', data: encodePng(512, 512, renderIconRgba(512, 0.09)) },
+  { type: 'ic10', data: encodePng(1024, 1024, renderIconRgba(1024, 0.09)) },
+]);
+fs.writeFileSync(path.join(BUILD_DIR, 'icon.icns'), icns);
+
+const trayTemplate16 = encodePng(16, 16, renderTrayTemplateRgba(16));
+const trayTemplate32 = encodePng(32, 32, renderTrayTemplateRgba(32));
+fs.writeFileSync(path.join(BUILD_DIR, 'trayTemplate.png'), trayTemplate16);
+fs.writeFileSync(path.join(BUILD_DIR, 'trayTemplate@2x.png'), trayTemplate32);
+
 console.log(
-  `Generated build/icon.svg, build/icon.png (${png256.length} bytes), build/icon.ico (${ico.length} bytes)`
+  `Generated build/icon.svg, build/icon.png (${png512.length} bytes), build/icon.ico (${ico.length} bytes), build/icon.icns (${icns.length} bytes), trayTemplate (${trayTemplate16.length}/${trayTemplate32.length} bytes)`
 );

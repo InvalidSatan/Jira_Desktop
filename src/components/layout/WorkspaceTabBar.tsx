@@ -19,6 +19,7 @@ import {
 import { dataService } from '../../services/dataService';
 import type { NavView, WorkspaceTab } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import { getModifierLabels } from '../../utils/platform';
 import { WORKSPACE_TAB_ID } from '../../utils/workspaceTabs';
 import { IssueTypeIcon } from '../common/Badges';
 
@@ -62,6 +63,7 @@ export const WorkspaceTabBar: React.FC = () => {
 
   const [contextMenu, setContextMenu] = useState<TabContextMenuState | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const mods = getModifierLabels();
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -235,7 +237,7 @@ export const WorkspaceTabBar: React.FC = () => {
                       closeTab(tab.id);
                     }}
                     aria-label={`Close ${title}`}
-                    title={`Close ${title} (Ctrl+W)`}
+                    title={`Close ${title} (${mods.closeTab})`}
                     className={`mr-1 flex h-4 w-4 shrink-0 items-center justify-center rounded text-txt-muted transition-opacity hover:bg-elevated hover:text-txt-primary ${
                       isActive
                         ? 'opacity-80 hover:opacity-100'
@@ -256,7 +258,7 @@ export const WorkspaceTabBar: React.FC = () => {
             <button
               type="button"
               onClick={reopenLastClosedTab}
-              title="Reopen closed tab (Ctrl+Shift+T)"
+              title={`Reopen closed tab (${mods.reopenTab})`}
               className="inline-flex h-6 items-center gap-1 rounded-md border border-subtle bg-elevated px-2 text-[11px] text-txt-secondary hover:border-accent/40 hover:text-txt-primary transition-colors"
             >
               <RotateCcw className="h-3 w-3 text-accent" />
@@ -307,7 +309,7 @@ export const WorkspaceTabBar: React.FC = () => {
             className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-txt-primary hover:bg-hover"
           >
             <span>Close Tab</span>
-            <span className="font-mono text-[10px] text-txt-muted">Ctrl+W</span>
+            <span className="font-mono text-[10px] text-txt-muted">{mods.closeTab}</span>
           </button>
           <button
             type="button"
@@ -390,7 +392,7 @@ export const WorkspaceTabBar: React.FC = () => {
                   <RotateCcw className="h-3.5 w-3.5 text-accent" />
                   <span>Reopen Closed Tab</span>
                 </span>
-                <span className="font-mono text-[10px] text-txt-muted">Ctrl+Shift+T</span>
+                <span className="font-mono text-[10px] text-txt-muted">{mods.reopenTab}</span>
               </button>
             </>
           )}

@@ -30,6 +30,7 @@ import {
   type JqlSuggestionItem,
 } from '../../utils/jqlAutocomplete';
 import { evaluateJql, validateJqlSyntax } from '../../utils/queryEngine';
+import { getModifierLabels } from '../../utils/platform';
 import { IssueTypeIcon, PriorityBadge, StatusBadge, UserAvatar } from '../common/Badges';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { UserPicker } from '../common/UserPicker';
@@ -133,6 +134,7 @@ function loadSavedColumns(): ColumnVisibility {
 }
 
 export const IssueExplorerView: React.FC = () => {
+  const mods = getModifierLabels();
   const {
     issues,
     projects,
@@ -699,7 +701,7 @@ export const IssueExplorerView: React.FC = () => {
                     }
                   }
                 }}
-                placeholder='Enter JQL e.g. project = PLAT AND updated >= -7d ORDER BY priority DESC (Ctrl+Space for suggestions)'
+                placeholder={`Enter JQL e.g. project = PLAT AND updated >= -7d ORDER BY priority DESC (${mods.autocomplete} for suggestions)`}
                 className="w-full rounded-xl border border-strong bg-canvas pl-9 pr-28 py-2 font-mono text-xs text-txt-primary placeholder:text-txt-muted focus:border-accent focus:outline-none"
               />
               <span

@@ -1,18 +1,27 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { JiraDesktopBridge } from '../src/shared/types';
+import type { DesktopPlatform, JiraDesktopBridge, MenuAction } from '../src/shared/types';
 
 const bridge: JiraDesktopBridge = {
   isElectron: true,
+  platform: process.platform as DesktopPlatform,
   window: {
     minimize: () => ipcRenderer.invoke('window:minimize'),
     maximize: () => ipcRenderer.invoke('window:maximize'),
     close: () => ipcRenderer.invoke('window:close'),
     isMaximized: () => ipcRenderer.invoke('window:isMaximized'),
+    isFullScreen: () => ipcRenderer.invoke('window:isFullScreen'),
     onMaximizedChanged: (cb) => {
       const listener = (_event: unknown, maximized: boolean) => cb(maximized);
       ipcRenderer.on('window:maximized-changed', listener);
       return () => {
         ipcRenderer.removeListener('window:maximized-changed', listener);
+      };
+    },
+    onFullScreenChanged: (cb) => {
+      const listener = (_event: unknown, fullScreen: boolean) => cb(fullScreen);
+      ipcRenderer.on('window:fullscreen-changed', listener);
+      return () => {
+        ipcRenderer.removeListener('window:fullscreen-changed', listener);
       };
     },
   },
@@ -32,6 +41,13 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.on('app:tray-action', listener);
       return () => {
         ipcRenderer.removeListener('app:tray-action', listener);
+      };
+    },
+    onMenuAction: (cb) => {
+      const listener = (_event: unknown, action: MenuAction) => cb(action);
+      ipcRenderer.on('app:menu-action', listener);
+      return () => {
+        ipcRenderer.removeListener('app:menu-action', listener);
       };
     },
   },

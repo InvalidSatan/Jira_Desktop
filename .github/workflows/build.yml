@@ -1,0 +1,121 @@
+name: Build Desktop Installers
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    name: Build macOS (ARM64 + x64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build macOS ARM64 and x64 installers
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.CSC_LINK != '' && 'true' || 'false' }}
+        run: npm run dist:mac
+
+      - name: Verify macOS binaries and bundle structure
+        run: |
+          set -euo pipefail
+          ls -la release/
+          test -n "$(find release -maxdepth 1 -name '*-mac-arm64.dmg' -print -quit)"
+          test -n "$(find release -maxdepth 1 -name '*-mac-x64.dmg' -print -quit)"
+          test -n "$(find release -maxdepth 1 -name '*-mac-arm64.zip' -print -quit)"
+          test -n "$(find release -maxdepth 1 -name '*-mac-x64.zip' -print -quit)"
+          lipo -info "release/mac-arm64/JIRA Desktop.app/Contents/MacOS/JIRA Desktop" | grep -q "arm64"
+          lipo -info "release/mac/JIRA Desktop.app/Contents/MacOS/JIRA Desktop" | grep -q "x86_64"
+          test -f "release/mac-arm64/JIRA Desktop.app/Contents/Resources/icon.icns"
+          test -f "release/mac/JIRA Desktop.app/Contents/Resources/icon.icns"
+          test -f "release/mac-arm64/JIRA Desktop.app/Contents/Info.plist"
+          test -f "release/mac/JIRA Desktop.app/Contents/Info.plist"
+          test -f "release/mac-arm64/JIRA Desktop.app/Contents/Resources/app.asar"
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jira-desktop-macos
+          path: |
+            release/*-mac-arm64.dmg
+            release/*-mac-x64.dmg
+            release/*-mac-arm64.zip
+            release/*-mac-x64.zip
+
+  build-windows:
+    name: Build Windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build Windows installers
+        run: npm run dist:win
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jira-desktop-windows
+          path: release/*.exe
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/jira-desktop-macos/*
+            artifacts/jira-desktop-windows/*
+          generate_release_notes: true
