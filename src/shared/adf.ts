@@ -1,4 +1,5 @@
 import type { AdfDocument, AdfNode } from './types';
+import { getAdfMediaDisplayName } from './attachmentUtils';
 
 export function isAdfDocument(value: unknown): value is AdfDocument {
   return (
@@ -28,6 +29,9 @@ function extractInlineText(nodes: AdfNode[] | undefined): string {
       }
       if (node.type === 'inlineCard') {
         return (node.attrs?.url as string) ?? '';
+      }
+      if (node.type === 'media' || node.type === 'mediaInline') {
+        return `[Attachment: ${getAdfMediaDisplayName(node.attrs)}]`;
       }
       if (node.content) return extractInlineText(node.content);
       return '';
@@ -76,6 +80,19 @@ export function adfToPlainText(adf: unknown): string {
       }
       case 'rule': {
         blocks.push('---');
+        break;
+      }
+      case 'mediaSingle':
+      case 'mediaGroup': {
+        const mediaTexts = (block.content ?? [])
+          .filter((child) => child.type === 'media' || child.type === 'mediaInline')
+          .map((child) => `[Attachment: ${getAdfMediaDisplayName(child.attrs)}]`);
+        const captions = (block.content ?? [])
+          .filter((child) => child.type === 'caption')
+          .map((child) => extractInlineText(child.content))
+          .filter(Boolean);
+        const line = [...mediaTexts, ...captions].join(' ').trim();
+        if (line) blocks.push(line);
         break;
       }
       default: {

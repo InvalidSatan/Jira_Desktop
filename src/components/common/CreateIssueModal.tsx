@@ -1,6 +1,14 @@
-import React, { useEffect, useState } from 'react';
-import { Database, Plus, X } from 'lucide-react';
-import type { IssueTypeName, PriorityName } from '../../shared/types';
+import React, { useEffect, useRef, useState } from 'react';
+import { Database, Image as ImageIcon, Paperclip, Plus, Upload, X } from 'lucide-react';
+import {
+  classifyAttachmentPreviewKind,
+  formatFileSize,
+} from '../../shared/attachmentUtils';
+import {
+  extractClipboardFiles,
+  readBrowserFileForUpload,
+} from '../../utils/attachmentBrowser';
+import type { AttachmentUploadInput, IssueTypeName, PriorityName } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
 import { AssetStatusBadge, IssueTypeIcon } from './Badges';
 
@@ -27,6 +35,7 @@ export const CreateIssueModal: React.FC = () => {
     issues,
     assetObjects,
     createIssue,
+    addIssueAttachments,
     openIssue,
   } = useAppStore();
 
@@ -43,7 +52,10 @@ export const CreateIssueModal: React.FC = () => {
   const [labelsInput, setLabelsInput] = useState('');
   const [linkedAssetIds, setLinkedAssetIds] = useState<string[]>([]);
   const [assetFilter, setAssetFilter] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<AttachmentUploadInput[]>([]);
+  const [draggingFiles, setDraggingFiles] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const epics = issues.filter((i) => i.issueType === 'Epic');
 
@@ -62,6 +74,8 @@ export const CreateIssueModal: React.FC = () => {
     setDueDate('');
     setLabelsInput('');
     setAssetFilter('');
+    setPendingAttachments([]);
+    setDraggingFiles(false);
   }, [createIssueModalOpen, createIssueDefaults, projects]);
 
   if (!createIssueModalOpen) return null;
@@ -78,6 +92,27 @@ export const CreateIssueModal: React.FC = () => {
       a.label.toLowerCase().includes(assetFilter.toLowerCase()) ||
       a.objectKey.toLowerCase().includes(assetFilter.toLowerCase())
   );
+
+  const stageFiles = async (files: File[], isClipboardScreenshot = false) => {
+    if (files.length === 0) return;
+    const prepared = await Promise.all(
+      files.map((f) => readBrowserFileForUpload(f, isClipboardScreenshot))
+    );
+    setPendingAttachments((prev) => [...prev, ...prepared]);
+  };
+
+  const handleModalPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    const isEditable = Boolean(
+      target &&
+        (['input', 'textarea', 'select'].includes(target.tagName.toLowerCase()) ||
+          target.isContentEditable)
+    );
+    const files = extractClipboardFiles(e.clipboardData, isEditable);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void stageFiles(files, true);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -100,6 +135,9 @@ export const CreateIssueModal: React.FC = () => {
         .filter(Boolean),
       linkedAssetIds,
     });
+    if (created && pendingAttachments.length > 0) {
+      await addIssueAttachments(created.key, pendingAttachments);
+    }
     setSubmitting(false);
     if (created) {
       closeCreateIssueModal();
@@ -115,6 +153,7 @@ export const CreateIssueModal: React.FC = () => {
       <div
         className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-strong bg-elevated shadow-2xl animate-fade-scale"
         onClick={(e) => e.stopPropagation()}
+        onPaste={handleModalPaste}
       >
         <div className="flex items-center justify-between border-b border-subtle px-5 py-3.5">
           <div className="flex items-center gap-2">
@@ -326,6 +365,102 @@ export const CreateIssueModal: React.FC = () => {
                 );
               })}
             </div>
+          </div>
+
+          {/* Attachments & Screenshots */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!draggingFiles) setDraggingFiles(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+              setDraggingFiles(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDraggingFiles(false);
+              const dropped = Array.from(e.dataTransfer?.files ?? []);
+              if (dropped.length > 0) void stageFiles(dropped, false);
+            }}
+            className={`rounded-xl border p-3 space-y-2 transition-colors ${
+              draggingFiles ? 'border-accent bg-accent-subtle/20' : 'border-subtle bg-surface'
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const selected = Array.from(e.target.files ?? []);
+                e.target.value = '';
+                if (selected.length > 0) void stageFiles(selected, false);
+              }}
+            />
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-txt-primary">
+                <Paperclip className="h-3.5 w-3.5 text-sky-400" />
+                <span>Attachments & Screenshots ({pendingAttachments.length})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded-md border border-subtle bg-canvas px-2.5 py-1 text-[11px] font-medium text-txt-primary hover:border-accent/50 hover:text-accent"
+              >
+                <Upload className="h-3 w-3" />
+                Attach Files
+              </button>
+            </div>
+
+            {pendingAttachments.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-subtle bg-canvas/40 px-3 py-2.5 text-[11px] text-txt-muted hover:border-accent/50 hover:text-txt-primary"
+              >
+                <ImageIcon className="h-3.5 w-3.5 text-accent" />
+                <span>Drop files, paste a screenshot (Ctrl+V), or click to attach</span>
+              </button>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {pendingAttachments.map((att, idx) => {
+                  const isImg = classifyAttachmentPreviewKind(att.mimeType, att.name) === 'image';
+                  return (
+                    <div
+                      key={`${att.name}-${idx}`}
+                      className="flex items-center gap-2 rounded-lg border border-subtle bg-canvas px-2 py-1.5 text-[11px]"
+                    >
+                      {isImg ? (
+                        <img
+                          src={`data:${att.mimeType};base64,${att.base64}`}
+                          alt={att.name}
+                          className="h-7 w-7 rounded object-cover border border-subtle"
+                        />
+                      ) : (
+                        <Paperclip className="h-3.5 w-3.5 text-txt-muted shrink-0" />
+                      )}
+                      <div className="min-w-0 max-w-[160px]">
+                        <div className="truncate font-medium text-txt-primary">{att.name}</div>
+                        <div className="text-[10px] text-txt-muted">
+                          {formatFileSize(att.size ?? 0)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingAttachments((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        title="Remove attachment"
+                        className="rounded p-0.5 text-txt-muted hover:text-rose-400"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-end gap-2 border-t border-subtle pt-3">

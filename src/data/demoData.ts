@@ -1541,6 +1541,11 @@ export function createDemoDataset(): DemoDataset {
           mimeType: 'image/png',
           created: hrAgo(3.2),
           authorName: 'Jordan Vance',
+          previewDataUrl:
+            'data:image/svg+xml;charset=utf-8,' +
+            encodeURIComponent(
+              `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="420" viewBox="0 0 840 420"><rect width="840" height="420" fill="#0B0D12"/><rect x="24" y="24" width="792" height="372" rx="12" fill="#121622" stroke="#242C3D"/><text x="48" y="62" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="16" font-weight="600">pg-primary-01 — WAL Write Latency &amp; Connection Pool Saturation</text><text x="48" y="84" fill="#94A3B8" font-family="monospace" font-size="12">Peak p99: 482ms · PgBouncer waiting clients: 146 · Checkout 502 spike</text><g stroke="#1E293B" stroke-width="1"><line x1="48" y1="130" x2="788" y2="130"/><line x1="48" y1="190" x2="788" y2="190"/><line x1="48" y1="250" x2="788" y2="250"/><line x1="48" y1="310" x2="788" y2="310"/></g><polyline fill="none" stroke="#38BDF8" stroke-width="2.5" points="48,302 140,298 220,294 310,289 390,286 460,262 520,165 565,124 620,136 690,178 788,196"/><polyline fill="none" stroke="#F43F5E" stroke-width="2.5" stroke-dasharray="6 4" points="48,312 310,310 440,296 520,192 575,142 630,154 788,215"/><circle cx="565" cy="124" r="5" fill="#F43F5E"/><text x="578" y="120" fill="#FDA4AF" font-family="monospace" font-size="11">WAL Flush Spike (14:22 UTC)</text></svg>`
+            ),
         },
         {
           id: 'att-301-2',
@@ -1549,6 +1554,32 @@ export function createDemoDataset(): DemoDataset {
           mimeType: 'application/json',
           created: hrAgo(2.8),
           authorName: 'Alex Rivera',
+          previewDataUrl:
+            'data:application/json;charset=utf-8,' +
+            encodeURIComponent(
+              JSON.stringify(
+                {
+                  host: 'pg-primary-01.prod.us-east-1',
+                  capturedAt: '2026-12-14T11:10:00Z',
+                  poolMode: 'transaction',
+                  defaultPoolSize: 80,
+                  activeServerConns: 80,
+                  waitingClients: 146,
+                  avgWaitMs: 482.4,
+                  topBlockingQueries: [
+                    {
+                      pid: 48291,
+                      state: 'active',
+                      waitEvent: 'WALWriteLock',
+                      durationMs: 1940,
+                      query: 'UPDATE checkout_sessions SET status = $1 WHERE id = $2',
+                    },
+                  ],
+                },
+                null,
+                2
+              )
+            ),
         },
       ],
       customFields: [

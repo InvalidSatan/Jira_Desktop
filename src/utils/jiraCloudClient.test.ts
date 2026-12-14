@@ -4,9 +4,12 @@ import {
   buildSerialAqlCandidates,
   classifyGadgetKind,
   ensureBoundedJql,
+  isAllowedJiraAttachmentUrl,
   mapIssueType,
+  mapJiraAttachment,
   mergeDeduplicatedIssues,
   normalizeSiteUrl,
+  shouldSendAuthOnRedirect,
 } from '../../electron/jiraCloudClient';
 import type { Issue } from '../shared/types';
 
@@ -239,5 +242,54 @@ describe('mapIssueType', () => {
     expect(mapIssueType('Initiative / Epic')).toBe('Epic');
     expect(mapIssueType('Sub-task')).toBe('Subtask');
     expect(mapIssueType('UnknownCustomType')).toBe('Task');
+  });
+});
+
+describe('Jira attachment helpers', () => {
+  it('normalizes attachment contentUrl and thumbnailUrl', () => {
+    const mapped = mapJiraAttachment({
+      id: 10555,
+      filename: 'screenshot.png',
+      size: 98321,
+      mimeType: 'image/png',
+      created: '2026-12-14T12:00:00Z',
+      author: { displayName: 'Jordan Vance' },
+      content: 'https://acme.atlassian.net/rest/api/3/attachment/content/10555',
+      thumbnail: 'https://acme.atlassian.net/rest/api/3/attachment/thumbnail/10555',
+    });
+
+    expect(mapped).toEqual({
+      id: '10555',
+      filename: 'screenshot.png',
+      size: 98321,
+      mimeType: 'image/png',
+      created: '2026-12-14T12:00:00Z',
+      authorName: 'Jordan Vance',
+      contentUrl: 'https://acme.atlassian.net/rest/api/3/attachment/content/10555',
+      thumbnailUrl: 'https://acme.atlassian.net/rest/api/3/attachment/thumbnail/10555',
+    });
+  });
+
+  it('validates attachment origins and strips auth on cross-origin redirects', () => {
+    const siteUrl = 'https://acme.atlassian.net';
+    expect(
+      isAllowedJiraAttachmentUrl('https://acme.atlassian.net/rest/api/3/attachment/content/1', siteUrl)
+    ).toBe(true);
+    expect(
+      isAllowedJiraAttachmentUrl('https://api.atlassian.com/ex/jira/123/rest/api/3/attachment/content/1', siteUrl)
+    ).toBe(true);
+    expect(
+      isAllowedJiraAttachmentUrl('https://evil.example.com/payload.png', siteUrl)
+    ).toBe(false);
+    expect(
+      isAllowedJiraAttachmentUrl('http://acme.atlassian.net/rest/api/3/attachment/content/1', siteUrl)
+    ).toBe(false);
+
+    expect(
+      shouldSendAuthOnRedirect('https://acme.atlassian.net/secure/attachment/1/file.png', siteUrl)
+    ).toBe(true);
+    expect(
+      shouldSendAuthOnRedirect('https://api.media.atlassian.com/file/uuid/binary?token=xyz', siteUrl)
+    ).toBe(false);
   });
 });

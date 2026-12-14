@@ -56,6 +56,14 @@ const bridge: JiraDesktopBridge = {
     updateIssue: (issueKey, patch) => ipcRenderer.invoke('jira:updateIssue', issueKey, patch),
     addComment: (issueKey, bodyText, isInternal) =>
       ipcRenderer.invoke('jira:addComment', issueKey, bodyText, isInternal),
+    addIssueAttachments: (issueKey, files) =>
+      ipcRenderer.invoke('jira:addIssueAttachments', issueKey, files),
+    deleteIssueAttachment: (attachmentId) =>
+      ipcRenderer.invoke('jira:deleteIssueAttachment', attachmentId),
+    getAttachmentContent: (targetUrl, fallbackMimeType) =>
+      ipcRenderer.invoke('jira:getAttachmentContent', targetUrl, fallbackMimeType),
+    saveAttachmentFile: (input) =>
+      ipcRenderer.invoke('jira:saveAttachmentFile', input),
     addWorklog: (issueKey, timeSpentSeconds, comment) =>
       ipcRenderer.invoke('jira:addWorklog', issueKey, timeSpentSeconds, comment),
     answerApproval: (issueKey, approvalId, decision) =>

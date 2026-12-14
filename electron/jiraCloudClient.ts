@@ -20,6 +20,7 @@ import type {
   AssetSearchResponse,
   AssetStatus,
   AssetTypeAttributeDef,
+  AttachmentUploadInput,
   Board,
   ConnectionTestResult,
   CreateAssetInput,
@@ -115,6 +116,42 @@ function mapPriority(name?: string): PriorityName {
   if (name === 'Minor') return 'Low';
   if (name === 'Trivial') return 'Lowest';
   return 'Medium';
+}
+
+export function mapJiraAttachment(att: any): IssueAttachment {
+  return {
+    id: String(att?.id ?? ''),
+    filename: String(att?.filename ?? 'attachment'),
+    size: Number(att?.size ?? 0),
+    mimeType: att?.mimeType ? String(att.mimeType) : undefined,
+    created: String(att?.created ?? ''),
+    authorName: att?.author?.displayName ? String(att.author.displayName) : undefined,
+    contentUrl: att?.content ? String(att.content) : undefined,
+    thumbnailUrl: att?.thumbnail ? String(att.thumbnail) : undefined,
+  };
+}
+
+export function isAllowedJiraAttachmentUrl(targetUrl: string, siteUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    const site = new URL(normalizeSiteUrl(siteUrl));
+    if (parsed.protocol !== 'https:' && parsed.origin !== site.origin) {
+      return false;
+    }
+    return parsed.origin === site.origin || parsed.origin === 'https://api.atlassian.com';
+  } catch {
+    return false;
+  }
+}
+
+export function shouldSendAuthOnRedirect(nextUrl: string, siteUrl: string): boolean {
+  try {
+    const parsed = new URL(nextUrl);
+    const site = new URL(normalizeSiteUrl(siteUrl));
+    return parsed.origin === site.origin;
+  } catch {
+    return false;
+  }
 }
 
 export function mapIssueType(name?: string): IssueTypeName {
@@ -823,15 +860,7 @@ export class JiraCloudClient {
       : undefined;
 
     const attachments: IssueAttachment[] | undefined = Array.isArray(fields.attachment)
-      ? fields.attachment.map((att: any) => ({
-          id: String(att.id),
-          filename: String(att.filename ?? 'attachment'),
-          size: Number(att.size ?? 0),
-          mimeType: att.mimeType ? String(att.mimeType) : undefined,
-          created: String(att.created ?? ''),
-          authorName: att.author?.displayName ? String(att.author.displayName) : undefined,
-          contentUrl: att.content ? String(att.content) : undefined,
-        }))
+      ? fields.attachment.map((att: any) => mapJiraAttachment(att))
       : undefined;
 
     let requestType: string | undefined;
@@ -1100,6 +1129,122 @@ export class JiraCloudClient {
       bodyText: adfToPlainText(created.body) || bodyText,
       created: String(created.created ?? new Date().toISOString()),
       isInternal: created.jsdPublic === false || Boolean(isInternal),
+    };
+  }
+
+  async uploadIssueAttachments(
+    issueKey: string,
+    files: AttachmentUploadInput[]
+  ): Promise<IssueAttachment[]> {
+    if (!files || files.length === 0) return [];
+
+    const formData = new FormData();
+    for (const file of files) {
+      const buf = Buffer.from(file.base64, 'base64');
+      const blob = new Blob([buf], { type: file.mimeType || 'application/octet-stream' });
+      formData.append('file', blob, file.name || 'attachment');
+    }
+
+    const endpoint = `/rest/api/3/issue/${encodeURIComponent(issueKey)}/attachments`;
+    const res = await fetch(`${this.siteUrl}${endpoint}`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(60000),
+      headers: {
+        Authorization: this.authHeader,
+        Accept: 'application/json',
+        'X-Atlassian-Token': 'no-check',
+      },
+      body: formData,
+    });
+
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(extractErrorMessage(res.status, text, endpoint));
+    }
+    const parsed = text ? JSON.parse(text) : [];
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    return list.filter(Boolean).map((att) => mapJiraAttachment(att));
+  }
+
+  async deleteIssueAttachment(attachmentId: string): Promise<void> {
+    await this.requestSite(`/rest/api/3/attachment/${encodeURIComponent(attachmentId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async fetchAttachmentBytes(
+    targetUrl: string,
+    fallbackMimeType?: string,
+    maxBytes = 25 * 1024 * 1024
+  ): Promise<{ bytes: Uint8Array; mimeType: string }> {
+    if (!isAllowedJiraAttachmentUrl(targetUrl, this.siteUrl)) {
+      throw new Error('Attachment URL does not match the configured Jira Cloud site.');
+    }
+
+    let currentUrl = targetUrl;
+    let res: Response | null = null;
+    for (let hop = 0; hop < 6; hop++) {
+      const parsed = new URL(currentUrl);
+      if (parsed.protocol !== 'https:' && parsed.origin !== this.siteUrl) {
+        throw new Error('Blocked unsafe non-HTTPS redirect while fetching attachment.');
+      }
+
+      const headers: Record<string, string> = {};
+      if (shouldSendAuthOnRedirect(currentUrl, this.siteUrl)) {
+        headers.Authorization = this.authHeader;
+      }
+
+      res = await fetch(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(30000),
+      });
+
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const location = res.headers.get('location');
+        if (!location) {
+          throw new Error(`HTTP ${res.status} redirect missing Location header.`);
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      break;
+    }
+
+    if (!res || [301, 302, 303, 307, 308].includes(res.status)) {
+      throw new Error('Too many redirects while downloading attachment.');
+    }
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(extractErrorMessage(res.status, errText, 'attachment'));
+    }
+
+    const contentLengthHeader = res.headers.get('content-length');
+    if (contentLengthHeader) {
+      const declaredLength = Number(contentLengthHeader);
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        const mb = (declaredLength / (1024 * 1024)).toFixed(1);
+        throw new Error(`Attachment is ${mb} MB, which exceeds the inline preview limit.`);
+      }
+    }
+
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength > maxBytes) {
+      const mb = (arr.byteLength / (1024 * 1024)).toFixed(1);
+      throw new Error(`Attachment is ${mb} MB, which exceeds the inline preview limit.`);
+    }
+
+    const headerMime = res.headers.get('content-type')?.split(';')[0].trim();
+    const mimeType =
+      headerMime && headerMime !== 'application/octet-stream'
+        ? headerMime
+        : fallbackMimeType || headerMime || 'application/octet-stream';
+
+    return {
+      bytes: new Uint8Array(arr),
+      mimeType,
     };
   }
 

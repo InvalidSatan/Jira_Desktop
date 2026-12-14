@@ -194,6 +194,30 @@ export interface IssueAttachment {
   created: string;
   authorName?: string;
   contentUrl?: string;
+  thumbnailUrl?: string;
+  previewDataUrl?: string;
+}
+
+export interface AttachmentUploadInput {
+  name: string;
+  mimeType: string;
+  base64: string;
+  size?: number;
+}
+
+export interface AttachmentContentResult {
+  ok: boolean;
+  base64?: string;
+  mimeType?: string;
+  byteLength?: number;
+  error?: string;
+}
+
+export interface SaveAttachmentResult {
+  ok: boolean;
+  canceled?: boolean;
+  filePath?: string;
+  error?: string;
 }
 
 export interface Issue {
@@ -700,6 +724,23 @@ export interface JiraDesktopBridge {
       bodyText: string,
       isInternal?: boolean
     ) => Promise<{ ok: boolean; comment?: IssueComment; error?: string }>;
+    addIssueAttachments: (
+      issueKey: string,
+      files: AttachmentUploadInput[]
+    ) => Promise<{ ok: boolean; attachments: IssueAttachment[]; error?: string }>;
+    deleteIssueAttachment: (
+      attachmentId: string
+    ) => Promise<{ ok: boolean; error?: string }>;
+    getAttachmentContent: (
+      targetUrl: string,
+      fallbackMimeType?: string
+    ) => Promise<AttachmentContentResult>;
+    saveAttachmentFile: (input: {
+      filename: string;
+      contentUrl?: string;
+      base64?: string;
+      mimeType?: string;
+    }) => Promise<SaveAttachmentResult>;
     addWorklog: (
       issueKey: string,
       timeSpentSeconds: number,

@@ -1,15 +1,21 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Clipboard,
   Clock,
   Copy,
   Database,
+  Download,
   Edit3,
   ExternalLink,
+  Eye,
+  FileCode,
+  FileText,
   GitBranch,
   History,
+  Image as ImageIcon,
   Loader2,
   Lock,
   Maximize2,
@@ -24,6 +30,7 @@ import {
   Square,
   Tag,
   Trash2,
+  Upload,
   UserPlus,
   X,
   XCircle,
@@ -31,7 +38,17 @@ import {
 } from 'lucide-react';
 import { STATUS_CATALOG } from '../../data/demoData';
 import { dataService } from '../../services/dataService';
+import {
+  classifyAttachmentPreviewKind,
+  formatFileSize,
+  isImageAttachment,
+} from '../../shared/attachmentUtils';
+import {
+  extractClipboardFiles,
+  readBrowserFileForUpload,
+} from '../../utils/attachmentBrowser';
 import type {
+  IssueAttachment,
   IssueDetailField,
   IssueStatus,
   IssueTransitionOption,
@@ -40,11 +57,17 @@ import type {
 } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
 import {
+  evictAttachmentPreview,
+  getCachedAttachmentPreview,
+  loadAttachmentPreview,
+} from '../../utils/attachmentPreviewCache';
+import {
   formatDuration,
   formatRelativeTime,
   parseDurationToSeconds,
 } from '../../utils/formatters';
 import { AdfRenderer } from '../common/AdfRenderer';
+import { AttachmentPreviewModal } from '../common/AttachmentPreviewModal';
 import {
   AssetStatusBadge,
   IssueTypeIcon,
@@ -57,12 +80,189 @@ import {
 const DEMO_STATUS_OPTIONS: IssueStatus[] = Object.values(STATUS_CATALOG);
 const PRIORITIES: PriorityName[] = ['Highest', 'High', 'Medium', 'Low', 'Lowest'];
 
-function formatFileSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+interface AttachmentCardProps {
+  attachment: IssueAttachment;
+  onPreview: (attachmentId: string) => void;
+  onDelete: (attachmentId: string) => Promise<boolean>;
 }
+
+const AttachmentCard: React.FC<AttachmentCardProps> = ({
+  attachment,
+  onPreview,
+  onDelete,
+}) => {
+  const isImage = isImageAttachment(attachment);
+  const previewKind = classifyAttachmentPreviewKind(attachment.mimeType, attachment.filename);
+  const [thumbSrc, setThumbSrc] = useState<string | null>(() =>
+    isImage ? getCachedAttachmentPreview(attachment, true)?.dataUrl ?? null : null
+  );
+  const [thumbLoading, setThumbLoading] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (!isImage) {
+      setThumbSrc(null);
+      return;
+    }
+    const cached = getCachedAttachmentPreview(attachment, true)?.dataUrl;
+    if (cached) {
+      setThumbSrc(cached);
+      return;
+    }
+    let cancelled = false;
+    setThumbLoading(true);
+    void loadAttachmentPreview(attachment, true).then((res) => {
+      if (cancelled) return;
+      setThumbLoading(false);
+      if (res.ok && res.dataUrl) {
+        setThumbSrc(res.dataUrl);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [attachment.id, attachment.thumbnailUrl, attachment.contentUrl, attachment.previewDataUrl, isImage]);
+
+  const handleSave = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const cachedFull = getCachedAttachmentPreview(attachment, false);
+    void dataService.saveAttachmentFile({
+      filename: attachment.filename,
+      contentUrl: attachment.contentUrl,
+      base64: cachedFull?.ok ? cachedFull.base64 : undefined,
+      mimeType: cachedFull?.mimeType ?? attachment.mimeType,
+    });
+  };
+
+  return (
+    <div
+      onClick={() => onPreview(attachment.id)}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onPreview(attachment.id);
+        }
+      }}
+      title={`Preview ${attachment.filename}`}
+      className="group flex flex-col overflow-hidden rounded-xl border border-subtle bg-canvas/60 text-left hover:border-accent/50 hover:bg-hover/40 transition-colors cursor-pointer"
+    >
+      {isImage && (
+        <div className="relative flex h-28 w-full items-center justify-center overflow-hidden border-b border-subtle bg-black/25">
+          {thumbSrc ? (
+            <img
+              src={thumbSrc}
+              alt={attachment.filename}
+              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+            />
+          ) : thumbLoading ? (
+            <Loader2 className="h-4 w-4 animate-spin text-accent" />
+          ) : (
+            <ImageIcon className="h-5 w-5 text-txt-muted" />
+          )}
+          <span className="absolute right-2 top-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-medium text-white opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1">
+            <Eye className="h-2.5 w-2.5" />
+            View
+          </span>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between gap-2 px-3 py-2">
+        <div className="flex items-center gap-2 min-w-0">
+          {!isImage && (
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-subtle bg-elevated">
+              {previewKind === 'text' ? (
+                <FileCode className="h-3.5 w-3.5 text-sky-400" />
+              ) : previewKind === 'pdf' ? (
+                <FileText className="h-3.5 w-3.5 text-rose-400" />
+              ) : (
+                <Paperclip className="h-3.5 w-3.5 text-txt-muted" />
+              )}
+            </div>
+          )}
+          <div className="min-w-0">
+            <div className="truncate text-xs font-medium text-txt-primary group-hover:text-accent">
+              {attachment.filename}
+            </div>
+            <div className="text-[10px] text-txt-muted truncate">
+              {formatFileSize(attachment.size)}
+              {attachment.authorName ? ` · ${attachment.authorName}` : ''}
+            </div>
+          </div>
+        </div>
+
+        <div
+          className="flex items-center gap-0.5 shrink-0"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {confirmDelete ? (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={async () => {
+                  setDeleting(true);
+                  await onDelete(attachment.id);
+                  setDeleting(false);
+                  setConfirmDelete(false);
+                }}
+                className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+              >
+                {deleting ? '...' : 'Delete'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                className="rounded px-1 py-0.5 text-[10px] text-txt-muted hover:text-txt-primary"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onPreview(attachment.id)}
+                title="Preview attachment"
+                className="rounded p-1 text-txt-muted hover:bg-hover hover:text-accent"
+              >
+                <Eye className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleSave}
+                title="Save file to computer"
+                className="rounded p-1 text-txt-muted hover:bg-hover hover:text-accent"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </button>
+              {attachment.contentUrl && (
+                <button
+                  type="button"
+                  onClick={() => void dataService.openExternal(attachment.contentUrl!)}
+                  title="Open in Jira Browser"
+                  className="rounded p-1 text-txt-muted hover:bg-hover hover:text-accent"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                title="Delete attachment"
+                className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-rose-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
 
 function getInitialSelectedIds(field: IssueDetailField): string[] {
   if (Array.isArray(field.rawValue)) {
@@ -402,6 +602,8 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     updateIssue,
     updateIssueCustomField,
     addComment,
+    addIssueAttachments,
+    deleteIssueAttachment,
     addWorklog,
     toggleSubtask,
     addSubtask,
@@ -434,6 +636,14 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   const [showEmptyFields, setShowEmptyFields] = useState(false);
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [liveTransitions, setLiveTransitions] = useState<IssueTransitionOption[]>([]);
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  const [uploadingAttachments, setUploadingAttachments] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const uploadFilesRef = useRef<(files: File[], isClipboardScreenshot?: boolean) => Promise<void>>(
+    async () => {}
+  );
 
   const issueProject = projects.find((p) => p.key === issue?.projectKey);
   const isJsmIssue = Boolean(
@@ -460,6 +670,8 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     setShowEmptyFields(false);
     setAssetPickerOpen(false);
     setLiveTransitions([]);
+    setPreviewAttachmentId(null);
+    setDraggingFiles(false);
 
     if (workspaceMode === 'live') {
       void dataService.getTransitions(issue.key).then(setLiveTransitions);
@@ -483,6 +695,60 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     if (issue?.reporter?.accountId) map.set(issue.reporter.accountId, issue.reporter);
     return Array.from(map.values()).sort((a, b) => a.displayName.localeCompare(b.displayName));
   }, [issue?.key, issue?.assignee, issue?.reporter, issueAssignableUsersByKey, users, currentUser]);
+
+  const uploadFilesToIssue = useCallback(
+    async (files: File[], isClipboardScreenshot = false) => {
+      if (!issue || !files || files.length === 0 || uploadingAttachments) return;
+      setUploadingAttachments(true);
+      try {
+        const prepared = await Promise.all(
+          files.map((file) => readBrowserFileForUpload(file, isClipboardScreenshot))
+        );
+        await addIssueAttachments(issue.key, prepared);
+      } finally {
+        setUploadingAttachments(false);
+      }
+    },
+    [issue, uploadingAttachments, addIssueAttachments]
+  );
+
+  uploadFilesRef.current = uploadFilesToIssue;
+
+  useEffect(() => {
+    if (!issue) return;
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      const store = useAppStore.getState();
+      if (
+        store.createIssueModalOpen ||
+        store.commandPaletteOpen ||
+        store.shortcutsModalOpen ||
+        previewAttachmentId
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        target !== document.body &&
+        panelRef.current &&
+        !panelRef.current.contains(target)
+      ) {
+        return;
+      }
+      const isEditableTarget = Boolean(
+        target &&
+          (['input', 'textarea', 'select'].includes(target.tagName.toLowerCase()) ||
+            target.isContentEditable)
+      );
+      const files = extractClipboardFiles(e.clipboardData, isEditableTarget);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void uploadFilesRef.current(files, true);
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [issue?.key, previewAttachmentId]);
 
   if (!issue) {
     if (!selectedIssueKey) return null;
@@ -645,8 +911,51 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
     setNewLabel('');
   };
 
+  const handlePasteFromClipboardButton = async () => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+        const items = await navigator.clipboard.read();
+        const imageFiles: File[] = [];
+        for (const item of items) {
+          const imageType = item.types.find((t) => t.startsWith('image/'));
+          if (imageType) {
+            const blob = await item.getType(imageType);
+            imageFiles.push(new File([blob], 'image.png', { type: imageType }));
+          }
+        }
+        if (imageFiles.length > 0) {
+          await uploadFilesToIssue(imageFiles, true);
+          return;
+        }
+      }
+      pushToast({
+        type: 'info',
+        title: 'No image found in clipboard',
+        description: 'Copy a screenshot (Win+Shift+S), then click Paste or press Ctrl+V on the ticket.',
+      });
+    } catch {
+      pushToast({
+        type: 'info',
+        title: 'Press Ctrl+V to paste screenshot',
+        description: 'Direct clipboard read requires focus; press Ctrl+V while viewing this ticket.',
+      });
+    }
+  };
+
+  const handleDeleteAttachment = async (attachmentId: string) => {
+    const ok = await deleteIssueAttachment(issue.key, attachmentId);
+    if (ok) {
+      evictAttachmentPreview(attachmentId);
+      if (previewAttachmentId === attachmentId) {
+        setPreviewAttachmentId(null);
+      }
+    }
+    return ok;
+  };
+
   const panel = (
     <div
+      ref={panelRef}
       className={
         embedded
           ? 'flex h-full w-full flex-col bg-sidebar overflow-hidden'
@@ -946,7 +1255,12 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                   </div>
                 </div>
               ) : (
-                <AdfRenderer adf={issue.descriptionAdf} fallbackText={issue.descriptionText} />
+                <AdfRenderer
+                  adf={issue.descriptionAdf}
+                  fallbackText={issue.descriptionText}
+                  attachments={issue.attachments}
+                  onPreviewAttachment={(att) => setPreviewAttachmentId(att.id)}
+                />
               )}
             </div>
 
@@ -1111,44 +1425,103 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
             )}
 
             {/* Attachments */}
-            {issue.attachments && issue.attachments.length > 0 && (
-              <div className="rounded-xl border border-subtle bg-surface p-4 space-y-2.5">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!draggingFiles) setDraggingFiles(true);
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                setDraggingFiles(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDraggingFiles(false);
+                const dropped = Array.from(e.dataTransfer?.files ?? []);
+                if (dropped.length > 0) {
+                  void uploadFilesToIssue(dropped, false);
+                }
+              }}
+              className={`rounded-xl border p-4 space-y-3 transition-colors ${
+                draggingFiles
+                  ? 'border-accent bg-accent-subtle/20'
+                  : 'border-subtle bg-surface'
+              }`}
+            >
+              <input
+                ref={attachmentInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const selected = Array.from(e.target.files ?? []);
+                  e.target.value = '';
+                  if (selected.length > 0) {
+                    void uploadFilesToIssue(selected, false);
+                  }
+                }}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Paperclip className="h-3.5 w-3.5 text-sky-400" />
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-txt-muted">
-                    Attachments ({issue.attachments.length})
+                    Attachments ({issue.attachments?.length ?? 0})
                   </h3>
+                  {uploadingAttachments && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-accent">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Uploading...
+                    </span>
+                  )}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {issue.attachments.map((att) => (
-                    <div
-                      key={att.id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas/50 px-3 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-txt-primary">
-                          {att.filename}
-                        </div>
-                        <div className="text-[10px] text-txt-muted">
-                          {formatFileSize(att.size)}
-                          {att.authorName ? ` · ${att.authorName}` : ''}
-                        </div>
-                      </div>
-                      {att.contentUrl && (
-                        <button
-                          type="button"
-                          onClick={() => void dataService.openExternal(att.contentUrl!)}
-                          title="Open attachment"
-                          className="rounded p-1 text-txt-muted hover:bg-hover hover:text-accent shrink-0"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={uploadingAttachments}
+                    onClick={() => void handlePasteFromClipboardButton()}
+                    title="Paste screenshot from clipboard (or press Ctrl+V)"
+                    className="inline-flex items-center gap-1 rounded-md border border-subtle bg-elevated px-2 py-1 text-[11px] font-medium text-txt-secondary hover:border-strong hover:text-txt-primary disabled:opacity-50"
+                  >
+                    <Clipboard className="h-3 w-3" />
+                    Paste Screenshot
+                  </button>
+                  <button
+                    type="button"
+                    disabled={uploadingAttachments}
+                    onClick={() => attachmentInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 rounded-md border border-subtle bg-elevated px-2.5 py-1 text-[11px] font-medium text-txt-primary hover:border-accent/50 hover:text-accent disabled:opacity-50"
+                  >
+                    <Upload className="h-3 w-3" />
+                    Attach Files
+                  </button>
                 </div>
               </div>
-            )}
+
+              {issue.attachments && issue.attachments.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {issue.attachments.map((att) => (
+                    <AttachmentCard
+                      key={att.id}
+                      attachment={att}
+                      onPreview={setPreviewAttachmentId}
+                      onDelete={handleDeleteAttachment}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={uploadingAttachments}
+                  onClick={() => attachmentInputRef.current?.click()}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-subtle bg-canvas/40 px-4 py-4 text-xs text-txt-muted hover:border-accent/50 hover:text-txt-primary transition-colors"
+                >
+                  <Upload className="h-3.5 w-3.5 text-accent" />
+                  <span>Drop files here, paste a screenshot (Ctrl+V), or click to attach</span>
+                </button>
+              )}
+            </div>
 
             {/* Subtasks */}
             <div className="rounded-xl border border-subtle bg-surface p-4 space-y-2.5">
@@ -1357,10 +1730,10 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                       }}
                       placeholder={
                         isInternalNote
-                          ? 'Add an internal note (visible to team only, hidden from customer)...'
+                          ? 'Add an internal note (or Ctrl+V to paste a screenshot)...'
                           : isJsmIssue
-                          ? 'Write a public reply to the customer...'
-                          : 'Write a comment or update...'
+                          ? 'Write a public reply to the customer (or Ctrl+V to paste a screenshot)...'
+                          : 'Write a comment or update (or Ctrl+V to paste a screenshot)...'
                       }
                       className={`w-full rounded-lg border px-3 py-2 text-xs text-txt-primary placeholder:text-txt-muted focus:outline-none ${
                         isInternalNote
@@ -1368,7 +1741,16 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                           : 'border-subtle bg-canvas focus:border-accent'
                       }`}
                     />
-                    <div className="flex justify-end">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        disabled={uploadingAttachments}
+                        onClick={() => attachmentInputRef.current?.click()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-subtle bg-canvas px-2.5 py-1.5 text-[11px] font-medium text-txt-secondary hover:border-strong hover:text-txt-primary disabled:opacity-50"
+                      >
+                        <Paperclip className="h-3 w-3" />
+                        Attach File
+                      </button>
                       <button
                         type="submit"
                         disabled={!commentDraft.trim()}
@@ -1415,7 +1797,12 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                               {formatRelativeTime(c.created)}
                             </span>
                           </div>
-                          <AdfRenderer adf={c.bodyAdf} fallbackText={c.bodyText} />
+                          <AdfRenderer
+                            adf={c.bodyAdf}
+                            fallbackText={c.bodyText}
+                            attachments={issue.attachments}
+                            onPreviewAttachment={(att) => setPreviewAttachmentId(att.id)}
+                          />
                         </div>
                       ))
                     )}
@@ -1865,13 +2252,32 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
       </div>
   );
 
-  if (embedded) return panel;
+  const modalOverlay = (
+    <AttachmentPreviewModal
+      attachments={issue.attachments ?? []}
+      activeAttachmentId={previewAttachmentId}
+      onSelectAttachment={setPreviewAttachmentId}
+      onClose={() => setPreviewAttachmentId(null)}
+    />
+  );
+
+  if (embedded) {
+    return (
+      <>
+        {panel}
+        {modalOverlay}
+      </>
+    );
+  }
   return (
-    <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[2px]"
-      onClick={() => openIssue(null)}
-    >
-      {panel}
-    </div>
+    <>
+      <div
+        className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[2px]"
+        onClick={() => openIssue(null)}
+      >
+        {panel}
+      </div>
+      {modalOverlay}
+    </>
   );
 };

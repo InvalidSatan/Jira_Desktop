@@ -26,12 +26,14 @@ import type {
   AssetSchema,
   AssetStatus,
   AssetTypeAttributeDef,
+  AttachmentUploadInput,
   Board,
   ConnectionTestResult,
   CreateAssetInput,
   CreateIssueInput,
   ImportedDashboard,
   Issue,
+  IssueAttachment,
   IssueComment,
   IssueDetailField,
   IssueStatus,
@@ -186,6 +188,8 @@ interface AppState {
   ) => Promise<boolean>;
   createIssue: (input: CreateIssueInput) => Promise<Issue | null>;
   addComment: (issueKey: string, bodyText: string, isInternal?: boolean) => Promise<void>;
+  addIssueAttachments: (issueKey: string, files: AttachmentUploadInput[]) => Promise<IssueAttachment[]>;
+  deleteIssueAttachment: (issueKey: string, attachmentId: string) => Promise<boolean>;
   addWorklog: (issueKey: string, timeSpentSeconds: number, comment: string) => Promise<void>;
   toggleSubtask: (issueKey: string, subtaskId: string) => void;
   addSubtask: (issueKey: string, summary: string) => void;
@@ -1547,6 +1551,137 @@ export const useAppStore = create<AppState>((set, get) => ({
       title: isInternal ? 'Internal note added' : 'Comment posted',
       description: issueKey,
     });
+  },
+
+  addIssueAttachments: async (issueKey, files) => {
+    if (!files || files.length === 0) return [];
+    const nowIso = new Date().toISOString();
+    const user = get().currentUser;
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.addIssueAttachmentsLive(issueKey, files);
+      if (!res.ok) {
+        get().pushToast({
+          type: 'error',
+          title: 'Attachment upload failed',
+          description: res.error,
+        });
+        return [];
+      }
+      const added = res.attachments ?? [];
+      set((s) => ({
+        issues: s.issues.map((i) => {
+          if (i.key !== issueKey) return i;
+          const existing = i.attachments ?? [];
+          const existingIds = new Set(existing.map((a) => a.id));
+          const merged = [...existing, ...added.filter((a) => !existingIds.has(a.id))];
+          return {
+            ...i,
+            attachments: merged,
+            updated: nowIso,
+            history: [
+              {
+                id: `hist-${Date.now()}`,
+                author: user,
+                field: 'Attachment',
+                toValue: added.map((a) => a.filename).join(', '),
+                created: nowIso,
+              },
+              ...i.history,
+            ],
+          };
+        }),
+      }));
+      get().pushToast({
+        type: 'success',
+        title: `Attached ${added.length} file${added.length === 1 ? '' : 's'}`,
+        description: `${issueKey} · ${added.map((a) => a.filename).join(', ')}`,
+      });
+      return added;
+    }
+
+    const addedDemo: IssueAttachment[] = files.map((file, idx) => {
+      const mime = file.mimeType || 'application/octet-stream';
+      const approxBytes = file.size ?? Math.floor((file.base64.length * 3) / 4);
+      return {
+        id: `att-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        filename: file.name,
+        size: approxBytes,
+        mimeType: mime,
+        created: nowIso,
+        authorName: user.displayName,
+        previewDataUrl: `data:${mime};base64,${file.base64}`,
+      };
+    });
+
+    set((s) => ({
+      issues: s.issues.map((i) => {
+        if (i.key !== issueKey) return i;
+        return {
+          ...i,
+          attachments: [...(i.attachments ?? []), ...addedDemo],
+          updated: nowIso,
+          history: [
+            {
+              id: `hist-${Date.now()}`,
+              author: user,
+              field: 'Attachment',
+              toValue: addedDemo.map((a) => a.filename).join(', '),
+              created: nowIso,
+            },
+            ...i.history,
+          ],
+        };
+      }),
+    }));
+    persistIfDemo(get());
+    get().pushToast({
+      type: 'success',
+      title: `Attached ${addedDemo.length} file${addedDemo.length === 1 ? '' : 's'}`,
+      description: `${issueKey} · ${addedDemo.map((a) => a.filename).join(', ')}`,
+    });
+    return addedDemo;
+  },
+
+  deleteIssueAttachment: async (issueKey, attachmentId) => {
+    const prevIssues = get().issues;
+    const targetIssue = prevIssues.find((i) => i.key === issueKey);
+    const targetAtt = targetIssue?.attachments?.find((a) => a.id === attachmentId);
+    const nowIso = new Date().toISOString();
+
+    set((s) => ({
+      issues: s.issues.map((i) => {
+        if (i.key !== issueKey) return i;
+        const nextAttachments = (i.attachments ?? []).filter((a) => a.id !== attachmentId);
+        return {
+          ...i,
+          attachments: nextAttachments,
+          updated: nowIso,
+        };
+      }),
+    }));
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.deleteIssueAttachmentLive(attachmentId);
+      if (!res.ok) {
+        set({ issues: prevIssues });
+        get().pushToast({
+          type: 'error',
+          title: 'Failed to remove attachment',
+          description: res.error,
+        });
+        return false;
+      }
+    } else {
+      persistIfDemo(get());
+    }
+
+    get().pushToast({
+      type: 'info',
+      title: 'Removed attachment',
+      description: targetAtt ? `${issueKey} · ${targetAtt.filename}` : issueKey,
+    });
+    return true;
   },
 
   addWorklog: async (issueKey, timeSpentSeconds, comment) => {

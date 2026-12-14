@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Notification, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { JiraCloudClient, normalizeSiteUrl } from './jiraCloudClient';
@@ -7,6 +7,7 @@ import type {
   AppConfigSnapshot,
   AppPreferences,
   AssetReferenceSearchRequest,
+  AttachmentUploadInput,
   CreateAssetInput,
   CreateIssueInput,
   DesktopNotificationPayload,
@@ -467,6 +468,100 @@ function registerIpcHandlers(): void {
         return { ok: true, comment };
       } catch (err: any) {
         return { ok: false, error: err?.message ?? 'Add comment failed.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:addIssueAttachments',
+    async (_event, issueKey: string, files: AttachmentUploadInput[]) => {
+      try {
+        const { client } = getLiveClient();
+        const attachments = await client.uploadIssueAttachments(issueKey, files);
+        return { ok: true, attachments };
+      } catch (err: any) {
+        return {
+          ok: false,
+          attachments: [],
+          error: err?.message ?? 'Attachment upload failed.',
+        };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:deleteIssueAttachment',
+    async (_event, attachmentId: string) => {
+      try {
+        const { client } = getLiveClient();
+        await client.deleteIssueAttachment(attachmentId);
+        return { ok: true };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Failed to delete attachment.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:getAttachmentContent',
+    async (_event, targetUrl: string, fallbackMimeType?: string) => {
+      try {
+        const { client } = getLiveClient();
+        const res = await client.fetchAttachmentBytes(targetUrl, fallbackMimeType, 25 * 1024 * 1024);
+        return {
+          ok: true,
+          base64: Buffer.from(res.bytes).toString('base64'),
+          mimeType: res.mimeType,
+          byteLength: res.bytes.byteLength,
+        };
+      } catch (err: any) {
+        return {
+          ok: false,
+          error: err?.message ?? 'Failed to load attachment preview.',
+        };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:saveAttachmentFile',
+    async (
+      _event,
+      input: {
+        filename: string;
+        contentUrl?: string;
+        base64?: string;
+        mimeType?: string;
+      }
+    ) => {
+      try {
+        const safeName = path.basename(input.filename || 'attachment').replace(/[<>:"/\\|?*]/g, '_');
+        const saveRes = mainWindow
+          ? await dialog.showSaveDialog(mainWindow, { defaultPath: safeName })
+          : await dialog.showSaveDialog({ defaultPath: safeName });
+        if (saveRes.canceled || !saveRes.filePath) {
+          return { ok: false, canceled: true };
+        }
+
+        let fileBytes: Buffer;
+        if (input.base64) {
+          fileBytes = Buffer.from(input.base64, 'base64');
+        } else if (input.contentUrl) {
+          const { client } = getLiveClient();
+          const downloaded = await client.fetchAttachmentBytes(
+            input.contentUrl,
+            input.mimeType,
+            100 * 1024 * 1024
+          );
+          fileBytes = Buffer.from(downloaded.bytes);
+        } else {
+          return { ok: false, error: 'No attachment content available to save.' };
+        }
+
+        fs.writeFileSync(saveRes.filePath, fileBytes);
+        return { ok: true, filePath: saveRes.filePath };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Failed to save attachment.' };
       }
     }
   );

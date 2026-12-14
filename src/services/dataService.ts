@@ -8,12 +8,15 @@ import type {
   AssetReferenceSearchResponse,
   AssetSearchResponse,
   AssetTypeAttributeDef,
+  AttachmentContentResult,
+  AttachmentUploadInput,
   ConnectionTestResult,
   CreateAssetInput,
   CreateIssueInput,
   DesktopNotificationPayload,
   ImportedDashboard,
   Issue,
+  IssueAttachment,
   IssueComment,
   IssueTransitionOption,
   JiraConnectionConfig,
@@ -21,6 +24,7 @@ import type {
   JiraDesktopBridge,
   LiveWatchPollRequest,
   LiveWorkspaceSyncResult,
+  SaveAttachmentResult,
   SavedAssetSearch,
   ServiceQueue,
   UserRef,
@@ -327,6 +331,59 @@ export const dataService = {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
     return bridge.jira.addComment(issueKey, bodyText, isInternal);
+  },
+
+  async addIssueAttachmentsLive(
+    issueKey: string,
+    files: AttachmentUploadInput[]
+  ): Promise<{ ok: boolean; attachments: IssueAttachment[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, attachments: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.addIssueAttachments(issueKey, files);
+  },
+
+  async deleteIssueAttachmentLive(
+    attachmentId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.deleteIssueAttachment(attachmentId);
+  },
+
+  async getAttachmentContentLive(
+    targetUrl: string,
+    fallbackMimeType?: string
+  ): Promise<AttachmentContentResult> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.getAttachmentContent(targetUrl, fallbackMimeType);
+  },
+
+  async saveAttachmentFile(input: {
+    filename: string;
+    contentUrl?: string;
+    base64?: string;
+    mimeType?: string;
+  }): Promise<SaveAttachmentResult> {
+    const bridge = getElectronBridge();
+    if (bridge) {
+      return bridge.jira.saveAttachmentFile(input);
+    }
+    if (input.base64) {
+      const mime = input.mimeType || 'application/octet-stream';
+      const a = document.createElement('a');
+      a.href = `data:${mime};base64,${input.base64}`;
+      a.download = input.filename || 'attachment';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return { ok: true };
+    }
+    if (input.contentUrl) {
+      window.open(input.contentUrl, '_blank', 'noopener,noreferrer');
+      return { ok: true };
+    }
+    return { ok: false, error: 'No downloadable content available.' };
   },
 
   async addWorklogLive(
