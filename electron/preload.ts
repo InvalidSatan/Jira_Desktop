@@ -138,6 +138,12 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:createAssetObject', input, workspaceId),
     updateAssetObject: (objectId, patch, workspaceId) =>
       ipcRenderer.invoke('jira:updateAssetObject', objectId, patch, workspaceId),
+    deleteAssetObject: (objectId, workspaceId) =>
+      ipcRenderer.invoke('jira:deleteAssetObject', objectId, workspaceId),
+    getAssetHistory: (objectId, workspaceId) =>
+      ipcRenderer.invoke('jira:getAssetHistory', objectId, workspaceId),
+    getAssetAttachments: (objectId, workspaceId) =>
+      ipcRenderer.invoke('jira:getAssetAttachments', objectId, workspaceId),
   },
 };
 

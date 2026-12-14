@@ -1016,4 +1016,89 @@ describe('JiraCloudClient Phase 3 ticket operations & createmeta', () => {
     expect(fetchMock.mock.calls[7][1]?.method).toBe('DELETE');
     expect(String(fetchMock.mock.calls[7][0])).toContain('/rest/api/3/filter/10444');
   });
+
+  it('fetches asset history, asset attachments, and deletes asset objects', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 'h-1',
+              actor: { displayName: 'Alex Rivera' },
+              affectedAttribute: 'Environment',
+              oldValue: 'Staging',
+              newValue: 'Production',
+              created: '2026-12-10T10:00:00.000Z',
+            },
+            {
+              id: 'h-2',
+              actor: { displayName: 'Maya Lin' },
+              affectedAttribute: 'Status',
+              oldValue: 'Operational',
+              newValue: 'Degraded',
+              created: '2026-12-12T10:00:00.000Z',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 'att-7',
+              filename: 'rack-diagram.pdf',
+              mimeType: 'application/pdf',
+              filesize: 20480,
+              author: { displayName: 'Maya Lin' },
+              created: '2026-12-11T09:00:00.000Z',
+              url: 'https://api.atlassian.com/jsm/assets/workspace/ws-1/v1/attachments/7',
+              comment: 'Updated rack elevation',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+      assetsWorkspaceId: 'ws-1',
+    });
+
+    const history = await client.getAssetHistory('ws-1', '501');
+    expect(history).toHaveLength(2);
+    expect(history[0]?.id).toBe('h-2');
+    expect(history[0]?.affectedAttribute).toBe('Status');
+    expect(String(fetchMock.mock.calls[0][0])).toContain(
+      '/jsm/assets/workspace/ws-1/v1/object/501/history'
+    );
+
+    const atts = await client.getAssetAttachments('ws-1', '501');
+    expect(atts).toEqual([
+      {
+        id: 'att-7',
+        filename: 'rack-diagram.pdf',
+        mimeType: 'application/pdf',
+        size: 20480,
+        authorName: 'Maya Lin',
+        created: '2026-12-11T09:00:00.000Z',
+        url: 'https://api.atlassian.com/jsm/assets/workspace/ws-1/v1/attachments/7',
+        comment: 'Updated rack elevation',
+      },
+    ]);
+    expect(String(fetchMock.mock.calls[1][0])).toContain(
+      '/jsm/assets/workspace/ws-1/v1/attachments/object/501'
+    );
+
+    await client.deleteAssetObject('ws-1', '501');
+    expect(fetchMock.mock.calls[2][1]?.method).toBe('DELETE');
+    expect(String(fetchMock.mock.calls[2][0])).toContain(
+      '/jsm/assets/workspace/ws-1/v1/object/501'
+    );
+  });
 });

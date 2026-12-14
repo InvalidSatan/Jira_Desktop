@@ -143,6 +143,7 @@ interface AppState {
   assetSchemas: AssetSchema[];
   assetObjectTypes: AssetObjectType[];
   assetObjects: AssetObject[];
+  inspectedAssetById: Record<string, AssetObject>;
   assetTypeAttributes: Record<string, AssetTypeAttributeDef[]>;
   assetReferenceOptionsCache: Record<
     string,
@@ -292,6 +293,16 @@ interface AppState {
   // Assets CMDB actions
   createAssetObject: (input: CreateAssetInput) => Promise<AssetObject | null>;
   updateAssetObject: (objectId: string, patch: Partial<AssetObject>) => Promise<void>;
+  deleteAssetObject: (objectId: string) => Promise<boolean>;
+  bulkUpdateAssets: (
+    objectIds: string[],
+    input: {
+      kind: 'status' | 'owner' | 'attribute';
+      attributeName?: string;
+      displayValue: string;
+      rawValue?: string;
+    }
+  ) => Promise<{ updated: number; failed: number }>;
   linkAssetToIssue: (issueKey: string, assetId: string) => Promise<void>;
   unlinkAssetFromIssue: (issueKey: string, assetId: string) => Promise<void>;
   searchLiveAssetsAql: (aql: string) => Promise<void>;
@@ -318,7 +329,7 @@ interface AppState {
     def: AssetTypeAttributeDef,
     displayValue: string,
     rawValue?: string,
-    extra?: { rawValues?: string[]; refObjects?: AssetReferenceOption[] }
+    extra?: { rawValues?: string[]; refObjects?: AssetReferenceOption[]; silent?: boolean }
   ) => Promise<boolean>;
   saveAssetSearch: (input: Omit<SavedAssetSearch, 'id' | 'createdAt'>) => void;
   toggleAssetSearchFavorite: (id: string) => void;
@@ -596,6 +607,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   assetSchemas: initialDemo.assetSchemas,
   assetObjectTypes: initialDemo.assetObjectTypes,
   assetObjects: initialDemo.assetObjects,
+  inspectedAssetById: {},
   assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
   assetReferenceOptionsCache: {},
   assetDetailLoading: false,
@@ -665,6 +677,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: isLiveStart ? [] : demo.assetSchemas,
       assetObjectTypes: isLiveStart ? [] : demo.assetObjectTypes,
       assetObjects: isLiveStart ? [] : demo.assetObjects,
+      inspectedAssetById: {},
       assetReferenceOptionsCache: {},
       assetTypeAttributes: isLiveStart ? {} : DEMO_OBJECT_TYPE_ATTRIBUTES,
       assetsTotalCount: isLiveStart ? 0 : demo.assetObjects.length,
@@ -788,7 +801,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openAsset: (assetId, switchToView = false) => {
-    const target = get().assetObjects.find((a) => a.id === assetId);
+    const target =
+      get().assetObjects.find((a) => a.id === assetId) ??
+      (assetId ? get().inspectedAssetById[assetId] : undefined);
     set((s) => {
       const assetsTabId = makeViewTabId('assets');
       const hasAssetsViewTab = s.openTabs.some((t) => t.id === assetsTabId);
@@ -826,16 +841,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...nextNavState,
       };
     });
+    if (assetId && !target && get().workspaceMode === 'live') {
+      void get().loadAssetDetails(assetId);
+    }
   },
 
   openAssetTab: (assetId) => {
-    const target = get().assetObjects.find((a) => a.id === assetId);
+    const target =
+      get().assetObjects.find((a) => a.id === assetId) ??
+      get().inspectedAssetById[assetId];
     set((s) => {
       const { tabs, activeTabId } = upsertWorkspaceTab(s.openTabs, {
         id: makeAssetTabId(assetId),
         kind: 'asset',
         assetId,
-        title: target?.objectKey ?? assetId,
+        title: target?.objectKey ?? `#${assetId}`,
         subtitle: target?.label,
       });
       return {
@@ -850,12 +870,15 @@ export const useAppStore = create<AppState>((set, get) => ({
           id: `asset:${assetId}`,
           kind: 'asset',
           assetId,
-          title: target?.objectKey ?? assetId,
+          title: target?.objectKey ?? `#${assetId}`,
           subtitle: target?.label,
           viewedAt: new Date().toISOString(),
         }),
       };
     });
+    if (!target && get().workspaceMode === 'live') {
+      void get().loadAssetDetails(assetId);
+    }
   },
 
   openViewTab: (view, title) => {
@@ -2968,13 +2991,194 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }
 
+    const nowIso = new Date().toISOString();
     set((s) => ({
       assetObjects: s.assetObjects.map((o) =>
-        o.id === objectId ? { ...o, ...patch, updated: new Date().toISOString() } : o
+        o.id === objectId ? { ...o, ...patch, updated: nowIso } : o
       ),
+      inspectedAssetById: s.inspectedAssetById[objectId]
+        ? {
+            ...s.inspectedAssetById,
+            [objectId]: { ...s.inspectedAssetById[objectId], ...patch, updated: nowIso },
+          }
+        : s.inspectedAssetById,
     }));
     persistIfDemo(get());
     get().pushToast({ type: 'success', title: 'Asset updated' });
+  },
+
+  deleteAssetObject: async (objectId) => {
+    const state = get();
+    const target =
+      state.assetObjects.find((o) => o.id === objectId) ??
+      state.inspectedAssetById[objectId];
+
+    if (state.workspaceMode === 'live') {
+      const res = await dataService.deleteAssetObjectLive(
+        objectId,
+        state.connection?.assetsWorkspaceId
+      );
+      if (!res.ok) {
+        get().pushToast({ type: 'error', title: 'Delete asset failed', description: res.error });
+        return false;
+      }
+    }
+
+    const assetTabId = makeAssetTabId(objectId);
+    set((s) => {
+      const wasInList = s.assetObjects.some((o) => o.id === objectId);
+      const nextAssets = s.assetObjects
+        .filter((o) => o.id !== objectId)
+        .map((o) =>
+          o.references.some((r) => r.targetObjectId === objectId)
+            ? { ...o, references: o.references.filter((r) => r.targetObjectId !== objectId) }
+            : o
+        );
+      const nextInspected = { ...s.inspectedAssetById };
+      delete nextInspected[objectId];
+
+      const { tabs, activeTabId } = closeWorkspaceTab(s.openTabs, s.activeTabId, assetTabId);
+      const nextSelectedAssetId =
+        s.selectedAssetId === objectId ? nextAssets[0]?.id ?? null : s.selectedAssetId;
+
+      return {
+        assetObjects: nextAssets,
+        inspectedAssetById: nextInspected,
+        assetsTotalCount: wasInList ? Math.max(0, s.assetsTotalCount - 1) : s.assetsTotalCount,
+        assetSchemas: target
+          ? s.assetSchemas.map((sc) =>
+              sc.id === target.schemaId ? { ...sc, objectCount: Math.max(0, sc.objectCount - 1) } : sc
+            )
+          : s.assetSchemas,
+        assetObjectTypes: target
+          ? s.assetObjectTypes.map((ot) =>
+              ot.id === target.objectTypeId
+                ? { ...ot, objectCount: Math.max(0, ot.objectCount - 1) }
+                : ot
+            )
+          : s.assetObjectTypes,
+        openTabs: tabs,
+        activeTabId,
+        selectedAssetId: nextSelectedAssetId,
+        issues: s.issues.map((iss) =>
+          iss.linkedAssetIds.includes(objectId)
+            ? { ...iss, linkedAssetIds: iss.linkedAssetIds.filter((id) => id !== objectId) }
+            : iss
+        ),
+      };
+    });
+
+    persistIfDemo(get());
+    get().pushToast({
+      type: 'success',
+      title: `Deleted ${target?.objectKey ?? 'asset object'}`,
+    });
+    return true;
+  },
+
+  bulkUpdateAssets: async (objectIds, input) => {
+    const uniqueIds = Array.from(new Set(objectIds)).filter(Boolean);
+    if (uniqueIds.length === 0) return { updated: 0, failed: 0 };
+
+    let updated = 0;
+    let failed = 0;
+
+    for (let i = 0; i < uniqueIds.length; i += 4) {
+      const batch = uniqueIds.slice(i, i + 4);
+      await Promise.all(
+        batch.map(async (objectId) => {
+          const obj =
+            get().assetObjects.find((o) => o.id === objectId) ??
+            get().inspectedAssetById[objectId];
+          if (!obj) {
+            failed += 1;
+            return;
+          }
+
+          let defs = get().assetTypeAttributes[obj.objectTypeId];
+          if ((!defs || defs.length === 0) && obj.objectTypeId) {
+            defs = await get().loadObjectTypeAttributes(obj.objectTypeId);
+          }
+
+          let targetDef: AssetTypeAttributeDef | undefined;
+          let resolvedRaw = input.rawValue;
+
+          if (input.kind === 'status') {
+            targetDef = defs?.find(
+              (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
+            );
+            if (targetDef) {
+              const matchedChoice = targetDef.statusOptions?.find(
+                (st) => st.name.toLowerCase() === input.displayValue.toLowerCase()
+              );
+              resolvedRaw = matchedChoice?.id ?? input.rawValue ?? input.displayValue;
+            }
+          } else if (input.kind === 'owner') {
+            targetDef = defs?.find(
+              (d) =>
+                d.editable &&
+                (d.kind === 'user' || /owner|assigned.?user/i.test(d.name))
+            );
+          } else if (input.kind === 'attribute' && input.attributeName) {
+            const lowerAttr = input.attributeName.toLowerCase();
+            targetDef = defs?.find((d) => d.editable && d.name.toLowerCase() === lowerAttr);
+          }
+
+          if (targetDef) {
+            const ok = await get().saveAssetAttributeValue(
+              objectId,
+              targetDef,
+              input.displayValue,
+              resolvedRaw,
+              { silent: true }
+            );
+            if (ok) updated += 1;
+            else failed += 1;
+            return;
+          }
+
+          if (get().workspaceMode === 'demo' && input.kind === 'status') {
+            set((s) => ({
+              assetObjects: s.assetObjects.map((o) =>
+                o.id === objectId
+                  ? {
+                      ...o,
+                      status: input.displayValue as AssetStatus,
+                      updated: new Date().toISOString(),
+                    }
+                  : o
+              ),
+            }));
+            persistIfDemo(get());
+            updated += 1;
+            return;
+          }
+
+          failed += 1;
+        })
+      );
+    }
+
+    if (failed === 0) {
+      get().pushToast({
+        type: 'success',
+        title: `Updated ${updated} asset${updated === 1 ? '' : 's'}`,
+      });
+    } else if (updated > 0) {
+      get().pushToast({
+        type: 'warning',
+        title: `Updated ${updated} of ${uniqueIds.length} assets`,
+        description: `${failed} skipped or failed (attribute may not apply to every object type).`,
+      });
+    } else {
+      get().pushToast({
+        type: 'error',
+        title: 'Bulk asset update failed',
+        description: 'None of the selected objects had a matching editable attribute.',
+      });
+    }
+
+    return { updated, failed };
   },
 
   linkAssetToIssue: async (issueKey, assetId) => {
@@ -3333,7 +3537,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   loadAssetDetails: async (objectId) => {
-    const target = get().assetObjects.find((o) => o.id === objectId);
+    const target =
+      get().assetObjects.find((o) => o.id === objectId) ??
+      get().inspectedAssetById[objectId];
     if (get().workspaceMode !== 'live') {
       if (target?.objectTypeId && !get().assetTypeAttributes[target.objectTypeId]) {
         const defs = DEMO_OBJECT_TYPE_ATTRIBUTES[target.objectTypeId] ?? [];
@@ -3360,32 +3566,50 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (res.attributes && res.object!.objectTypeId) {
         nextAttrsMap[res.object!.objectTypeId] = res.attributes;
       }
+      const existingObj =
+        s.assetObjects.find((o) => o.id === objectId) ?? s.inspectedAssetById[objectId];
+      const hydrated: AssetObject = {
+        ...res.object!,
+        schemaId: res.object!.schemaId || existingObj?.schemaId || '',
+        references:
+          res.object!.references.length > 0
+            ? res.object!.references
+            : existingObj?.references ?? [],
+      };
+      const assetTabId = makeAssetTabId(objectId);
+      const nextTabs = s.openTabs.map((t) =>
+        t.id === assetTabId
+          ? { ...t, title: hydrated.objectKey, subtitle: hydrated.label }
+          : t
+      );
+
       return {
         assetTypeAttributes: nextAttrsMap,
-        assetObjects: s.assetObjects.map((o) =>
-          o.id === objectId
-            ? {
-                ...res.object!,
-                schemaId: res.object!.schemaId || o.schemaId,
-                references:
-                  res.object!.references.length > 0 ? res.object!.references : o.references,
-              }
-            : o
-        ),
+        inspectedAssetById: {
+          ...s.inspectedAssetById,
+          [objectId]: hydrated,
+        },
+        openTabs: nextTabs,
+        assetObjects: s.assetObjects.map((o) => (o.id === objectId ? hydrated : o)),
       };
     });
   },
 
   saveAssetAttributeValue: async (objectId, def, displayValue, rawValue, extra) => {
     const prevAssets = get().assetObjects;
-    const target = prevAssets.find((o) => o.id === objectId);
+    const prevInspected = get().inspectedAssetById;
+    const target =
+      prevAssets.find((o) => o.id === objectId) ?? prevInspected[objectId];
     if (!target) return false;
 
     const trimmedDisplay = displayValue.trim();
     const isNameField = def.name.toLowerCase() === 'name';
     const isStatusField = def.kind === 'status' || def.name.toLowerCase() === 'status';
     const isSerialField = /serial|service.?tag|s\/n|imei/i.test(def.name);
-    const isOwnerField = def.kind === 'user' || def.name.toLowerCase().includes('owner') || def.name.toLowerCase() === 'assigned user';
+    const isOwnerField =
+      def.kind === 'user' ||
+      def.name.toLowerCase().includes('owner') ||
+      def.name.toLowerCase() === 'assigned user';
 
     const sendValues: string[] =
       extra?.rawValues !== undefined
@@ -3412,93 +3636,131 @@ export const useAppStore = create<AppState>((set, get) => ({
         : 'Operational'
       : undefined;
 
+    const nowIso = new Date().toISOString();
+    const actorName = get().currentUser.displayName;
+    const isDemo = get().workspaceMode !== 'live';
+
+    const applyOptimisticToAsset = (o: AssetObject): AssetObject => {
+      const idx = o.attributes.findIndex(
+        (a) =>
+          (a.attributeId && a.attributeId === def.id) ||
+          a.name.toLowerCase() === def.name.toLowerCase()
+      );
+      const prevAttrValue =
+        idx >= 0
+          ? o.attributes[idx].value
+          : isNameField
+          ? o.label
+          : isStatusField
+          ? o.status
+          : '';
+
+      const nextAttr = {
+        attributeId: def.id,
+        name: def.name,
+        type:
+          def.kind === 'reference'
+            ? ('reference' as const)
+            : def.kind === 'status'
+            ? ('status' as const)
+            : def.kind === 'user'
+            ? ('user' as const)
+            : def.kind === 'date' || def.kind === 'datetime'
+            ? ('date' as const)
+            : def.kind === 'number'
+            ? ('number' as const)
+            : def.kind === 'url'
+            ? ('url' as const)
+            : ('text' as const),
+        value: trimmedDisplay,
+        rawValue: sendValues[0] ?? '',
+        rawValues: sendValues.length > 0 ? sendValues : undefined,
+        multiValues:
+          def.kind === 'reference' && extra?.refObjects && extra.refObjects.length > 1
+            ? extra.refObjects.map((r) => r.label)
+            : undefined,
+        refObjectId: def.kind === 'reference' ? sendValues[0] : undefined,
+        refObjects:
+          def.kind === 'reference' && extra?.refObjects && extra.refObjects.length > 0
+            ? extra.refObjects
+            : undefined,
+      };
+
+      const nextAttrs = [...o.attributes];
+      if (idx >= 0) {
+        if (trimmedDisplay === '' && sendValues.length === 0) {
+          nextAttrs.splice(idx, 1);
+        } else {
+          nextAttrs[idx] = nextAttr;
+        }
+      } else if (trimmedDisplay !== '' || sendValues.length > 0) {
+        nextAttrs.push(nextAttr);
+      }
+
+      let nextReferences = o.references;
+      if (def.kind === 'reference') {
+        const keptRefs = o.references.filter(
+          (r) =>
+            r.direction === 'inbound' ||
+            r.label.toLowerCase() !== def.name.toLowerCase()
+        );
+        const addedRefs =
+          extra?.refObjects && extra.refObjects.length > 0
+            ? extra.refObjects.map((ref) => ({
+                targetObjectId: ref.id,
+                targetKey: ref.objectKey,
+                targetLabel: ref.label,
+                label: def.name,
+                direction: 'outbound' as const,
+              }))
+            : sendValues.map((id) => ({
+                targetObjectId: id,
+                targetLabel: trimmedDisplay || undefined,
+                label: def.name,
+                direction: 'outbound' as const,
+              }));
+        nextReferences = [...keptRefs, ...addedRefs];
+      }
+
+      const nextHistory =
+        isDemo && prevAttrValue !== trimmedDisplay
+          ? [
+              {
+                id: `ah-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                actorName,
+                affectedAttribute: def.name,
+                oldValue: prevAttrValue || undefined,
+                newValue: trimmedDisplay || undefined,
+                created: nowIso,
+              },
+              ...(o.history ?? []),
+            ]
+          : o.history;
+
+      return {
+        ...o,
+        label: isNameField && trimmedDisplay ? trimmedDisplay : o.label,
+        status: mappedStatus ?? o.status,
+        serialNumber: isSerialField ? trimmedDisplay || undefined : o.serialNumber,
+        owner: isOwnerField && mappedUser ? mappedUser : o.owner,
+        attributes: nextAttrs,
+        references: nextReferences,
+        history: nextHistory,
+        updated: nowIso,
+      };
+    };
+
     // Optimistic update
     set((s) => ({
-      assetObjects: s.assetObjects.map((o) => {
-        if (o.id !== objectId) return o;
-        const idx = o.attributes.findIndex(
-          (a) =>
-            (a.attributeId && a.attributeId === def.id) ||
-            a.name.toLowerCase() === def.name.toLowerCase()
-        );
-        const nextAttr = {
-          attributeId: def.id,
-          name: def.name,
-          type:
-            def.kind === 'reference'
-              ? ('reference' as const)
-              : def.kind === 'status'
-              ? ('status' as const)
-              : def.kind === 'user'
-              ? ('user' as const)
-              : def.kind === 'date' || def.kind === 'datetime'
-              ? ('date' as const)
-              : def.kind === 'number'
-              ? ('number' as const)
-              : def.kind === 'url'
-              ? ('url' as const)
-              : ('text' as const),
-          value: trimmedDisplay,
-          rawValue: sendValues[0] ?? '',
-          rawValues: sendValues.length > 0 ? sendValues : undefined,
-          multiValues:
-            def.kind === 'reference' && extra?.refObjects && extra.refObjects.length > 1
-              ? extra.refObjects.map((r) => r.label)
-              : undefined,
-          refObjectId: def.kind === 'reference' ? sendValues[0] : undefined,
-          refObjects:
-            def.kind === 'reference' && extra?.refObjects && extra.refObjects.length > 0
-              ? extra.refObjects
-              : undefined,
-        };
-
-        const nextAttrs = [...o.attributes];
-        if (idx >= 0) {
-          if (trimmedDisplay === '' && sendValues.length === 0) {
-            nextAttrs.splice(idx, 1);
-          } else {
-            nextAttrs[idx] = nextAttr;
+      assetObjects: s.assetObjects.map((o) =>
+        o.id === objectId ? applyOptimisticToAsset(o) : o
+      ),
+      inspectedAssetById: s.inspectedAssetById[objectId]
+        ? {
+            ...s.inspectedAssetById,
+            [objectId]: applyOptimisticToAsset(s.inspectedAssetById[objectId]),
           }
-        } else if (trimmedDisplay !== '' || sendValues.length > 0) {
-          nextAttrs.push(nextAttr);
-        }
-
-        let nextReferences = o.references;
-        if (def.kind === 'reference') {
-          const keptRefs = o.references.filter(
-            (r) =>
-              r.direction === 'inbound' ||
-              r.label.toLowerCase() !== def.name.toLowerCase()
-          );
-          const addedRefs =
-            extra?.refObjects && extra.refObjects.length > 0
-              ? extra.refObjects.map((ref) => ({
-                  targetObjectId: ref.id,
-                  targetKey: ref.objectKey,
-                  targetLabel: ref.label,
-                  label: def.name,
-                  direction: 'outbound' as const,
-                }))
-              : sendValues.map((id) => ({
-                  targetObjectId: id,
-                  targetLabel: trimmedDisplay || undefined,
-                  label: def.name,
-                  direction: 'outbound' as const,
-                }));
-          nextReferences = [...keptRefs, ...addedRefs];
-        }
-
-        return {
-          ...o,
-          label: isNameField && trimmedDisplay ? trimmedDisplay : o.label,
-          status: mappedStatus ?? o.status,
-          serialNumber: isSerialField ? trimmedDisplay || undefined : o.serialNumber,
-          owner: isOwnerField && mappedUser ? mappedUser : o.owner,
-          attributes: nextAttrs,
-          references: nextReferences,
-          updated: new Date().toISOString(),
-        };
-      }),
+        : s.inspectedAssetById,
     }));
 
     if (get().workspaceMode === 'live') {
@@ -3511,37 +3773,48 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
 
       if (!res.ok) {
-        set({ assetObjects: prevAssets });
-        get().pushToast({
-          type: 'error',
-          title: `Failed to update ${def.name}`,
-          description: res.error,
-        });
+        set({ assetObjects: prevAssets, inspectedAssetById: prevInspected });
+        if (!extra?.silent) {
+          get().pushToast({
+            type: 'error',
+            title: `Failed to update ${def.name}`,
+            description: res.error,
+          });
+        }
         return false;
       }
 
       if (res.object) {
-        set((s) => ({
-          assetObjects: s.assetObjects.map((o) => {
-            if (o.id !== objectId) return o;
-            const inboundRefs = o.references.filter((r) => r.direction === 'inbound');
-            return {
-              ...res.object!,
-              schemaId: res.object!.schemaId || o.schemaId,
-              references: [...res.object!.references, ...inboundRefs],
-            };
-          }),
-        }));
+        set((s) => {
+          const existingRefObj =
+            s.assetObjects.find((o) => o.id === objectId) ?? s.inspectedAssetById[objectId];
+          const inboundRefs = existingRefObj
+            ? existingRefObj.references.filter((r) => r.direction === 'inbound')
+            : [];
+          const mergedObj: AssetObject = {
+            ...res.object!,
+            schemaId: res.object!.schemaId || existingRefObj?.schemaId || '',
+            references: [...res.object!.references, ...inboundRefs],
+          };
+          return {
+            assetObjects: s.assetObjects.map((o) => (o.id === objectId ? mergedObj : o)),
+            inspectedAssetById: s.inspectedAssetById[objectId]
+              ? { ...s.inspectedAssetById, [objectId]: mergedObj }
+              : s.inspectedAssetById,
+          };
+        });
       }
     } else {
       persistIfDemo(get());
     }
 
-    get().pushToast({
-      type: 'success',
-      title: `Saved ${def.name}`,
-      description: trimmedDisplay || 'Cleared value',
-    });
+    if (!extra?.silent) {
+      get().pushToast({
+        type: 'success',
+        title: `Saved ${def.name}`,
+        description: trimmedDisplay || 'Cleared value',
+      });
+    }
     return true;
   },
 
@@ -3931,6 +4204,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         assetSchemas: demo.assetSchemas,
         assetObjectTypes: demo.assetObjectTypes,
         assetObjects: demo.assetObjects,
+        inspectedAssetById: {},
         assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
         assetReferenceOptionsCache: {},
         assetsTotalCount: demo.assetObjects.length,
@@ -3983,6 +4257,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: [],
       assetObjectTypes: [],
       assetObjects: [],
+      inspectedAssetById: {},
       assetTypeAttributes: {},
       assetReferenceOptionsCache: {},
       assetsTotalCount: 0,
@@ -4064,6 +4339,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: [],
       assetObjectTypes: [],
       assetObjects: [],
+      inspectedAssetById: {},
       assetTypeAttributes: {},
       assetReferenceOptionsCache: {},
       issues: [],
@@ -4200,6 +4476,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         assetSchemas: res.assetSchemas,
         assetObjectTypes: res.assetObjectTypes,
         assetObjects: nextAssetObjects,
+        inspectedAssetById: Object.fromEntries(
+          Object.entries(s.inspectedAssetById).filter(
+            ([id]) =>
+              id === nextSelectedAssetId ||
+              s.openTabs.some((t) => t.kind === 'asset' && t.assetId === id)
+          )
+        ),
         assetReferenceOptionsCache: {},
         assetsTotalCount: nextAssetsTotalCount,
         assetsIsLast: nextAssetsIsLast,
@@ -4244,6 +4527,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: demo.assetSchemas,
       assetObjectTypes: demo.assetObjectTypes,
       assetObjects: demo.assetObjects,
+      inspectedAssetById: {},
       assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
       assetReferenceOptionsCache: {},
       issues: demo.issues,
@@ -4286,6 +4570,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       assetSchemas: fresh.assetSchemas,
       assetObjectTypes: fresh.assetObjectTypes,
       assetObjects: fresh.assetObjects,
+      inspectedAssetById: {},
       assetTypeAttributes: DEMO_OBJECT_TYPE_ATTRIBUTES,
       assetReferenceOptionsCache: {},
       issues: fresh.issues,

@@ -1,6 +1,18 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Maximize, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Maximize, Maximize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import type { AssetObject } from '../../../shared/types';
+import {
+  clampGraphZoom,
+  computeAssetGraphLayout,
+  computeFitToScreenTransform,
+  computeZoomToCursorTransform,
+  filterAssetsByNeighborhood,
+  GRAPH_MAX_ZOOM,
+  GRAPH_MIN_ZOOM,
+  GRAPH_NODE_H,
+  GRAPH_NODE_W,
+  type GraphScopeMode,
+} from '../../../utils/assetGraphLayout';
 
 interface Props {
   objects: AssetObject[];
@@ -9,126 +21,106 @@ interface Props {
   onSelectAsset: (id: string) => void;
 }
 
-interface PositionedNode {
-  obj: AssetObject;
-  x: number;
-  y: number;
-}
-
-const NODE_W = 200;
-const NODE_H = 68;
-
-function getTierRank(obj: AssetObject): number {
-  const t = obj.objectTypeName.toLowerCase();
-  if (t.includes('service') || t.includes('saas') || t.includes('app')) return 0;
-  if (t.includes('edge') || t.includes('network') || t.includes('workstation') || t.includes('key')) return 1;
-  if (t.includes('kubernetes') || t.includes('cluster') || t.includes('compute')) return 2;
-  if (t.includes('database') || t.includes('cache')) return 3;
-  return 4; // Data Centers
-}
-
 export const AssetDependencyGraph: React.FC<Props> = ({
   objects,
   allObjects,
   selectedAssetId,
   onSelectAsset,
 }) => {
-  const [zoom, setZoom] = useState(0.72);
-  const [pan, setPan] = useState({ x: 14, y: 42 });
+  const [view, setView] = useState({ zoom: 0.72, pan: { x: 18, y: 46 } });
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [includeCrossSchema, setIncludeCrossSchema] = useState(true);
+  const [scopeMode, setScopeMode] = useState<GraphScopeMode>('full');
+
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const draggingRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
     null
   );
 
-  // Build visible node set (optionally including immediate 1-hop neighbors across schemas)
-  const visibleNodes = useMemo(() => {
-    const baseIds = new Set(objects.map((o) => o.id));
-    if (!includeCrossSchema) return objects;
+  const visibleNodes = useMemo(
+    () =>
+      filterAssetsByNeighborhood(
+        objects,
+        allObjects,
+        selectedAssetId,
+        scopeMode,
+        includeCrossSchema
+      ),
+    [objects, allObjects, selectedAssetId, scopeMode, includeCrossSchema]
+  );
 
-    const neighborIds = new Set<string>(baseIds);
-    for (const obj of objects) {
-      for (const ref of obj.references) {
-        neighborIds.add(ref.targetObjectId);
-      }
-    }
-    return allObjects.filter((o) => neighborIds.has(o.id));
-  }, [objects, allObjects, includeCrossSchema]);
+  const { positioned, edges, tierHeaders, bounds } = useMemo(
+    () => computeAssetGraphLayout(visibleNodes),
+    [visibleNodes]
+  );
 
-  const { positioned, edges, canvasWidth, canvasHeight } = useMemo(() => {
-    const lanes = new Map<number, AssetObject[]>();
-    for (const obj of visibleNodes) {
-      const rank = getTierRank(obj);
-      const arr = lanes.get(rank) ?? [];
-      arr.push(obj);
-      lanes.set(rank, arr);
-    }
+  const handleFitToScreen = useCallback(() => {
+    const svg = svgRef.current;
+    const rect = svg?.getBoundingClientRect();
+    const viewport =
+      rect && rect.width > 100 && rect.height > 100
+        ? { width: rect.width, height: rect.height }
+        : { width: 960, height: 600 };
+    setView(computeFitToScreenTransform(bounds, viewport));
+  }, [bounds]);
 
-    const sortedRanks = Array.from(lanes.keys()).sort((a, b) => a - b);
-    const colGap = 240;
-    const rowGap = 90;
-    const nodes: PositionedNode[] = [];
-    let maxRows = 1;
+  // Fit graph neatly whenever neighborhood scope changes
+  useEffect(() => {
+    if (positioned.length === 0) return;
+    handleFitToScreen();
+  }, [scopeMode, positioned.length, handleFitToScreen]);
 
-    sortedRanks.forEach((rank, colIdx) => {
-      const colItems = lanes.get(rank) ?? [];
-      maxRows = Math.max(maxRows, colItems.length);
-      colItems.forEach((obj, rowIdx) => {
-        nodes.push({
-          obj,
-          x: 40 + colIdx * colGap,
-          y: 40 + rowIdx * rowGap,
-        });
-      });
-    });
+  // Attach non-passive native wheel listener for smooth zoom-to-cursor without page scroll interference
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
 
-    const nodeMap = new Map(nodes.map((n) => [n.obj.id, n]));
-    const edgeList: Array<{
-      id: string;
-      from: PositionedNode;
-      to: PositionedNode;
-      label: string;
-    }> = [];
-
-    for (const node of nodes) {
-      for (const ref of node.obj.references) {
-        if (ref.direction !== 'outbound') continue;
-        const target = nodeMap.get(ref.targetObjectId);
-        if (target) {
-          edgeList.push({
-            id: `${node.obj.id}->${target.obj.id}-${ref.label}`,
-            from: node,
-            to: target,
-            label: ref.label,
-          });
-        }
-      }
-    }
-
-    return {
-      positioned: nodes,
-      edges: edgeList,
-      canvasWidth: Math.max(920, sortedRanks.length * colGap + 120),
-      canvasHeight: Math.max(540, maxRows * rowGap + 100),
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      const cursor = {
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top,
+      };
+      const delta = e.deltaY < 0 ? 0.1 : -0.1;
+      setView((prev) => computeZoomToCursorTransform(prev.pan, prev.zoom, cursor, prev.zoom + delta));
     };
-  }, [visibleNodes]);
+
+    svg.addEventListener('wheel', onWheel, { passive: false });
+    return () => svg.removeEventListener('wheel', onWheel);
+  }, []);
 
   // Blast radius traversal from hovered or selected node
   const focusId = hoveredId ?? selectedAssetId;
   const connectedIds = useMemo(() => {
     if (!focusId) return null;
+    const objMap = new Map(visibleNodes.map((o) => [o.id, o]));
+    if (!objMap.has(focusId)) return null;
+
+    const adjacency = new Map<string, Set<string>>();
+    const addAdj = (a: string, b: string) => {
+      if (!adjacency.has(a)) adjacency.set(a, new Set());
+      adjacency.get(a)!.add(b);
+    };
+    for (const o of visibleNodes) {
+      for (const r of o.references) {
+        if (objMap.has(r.targetObjectId)) {
+          addAdj(o.id, r.targetObjectId);
+          addAdj(r.targetObjectId, o.id);
+        }
+      }
+    }
+
     const visited = new Set<string>([focusId]);
     const queue = [focusId];
-    const objMap = new Map(visibleNodes.map((o) => [o.id, o]));
-
     while (queue.length > 0) {
       const curId = queue.shift()!;
-      const cur = objMap.get(curId);
-      if (!cur) continue;
-      for (const ref of cur.references) {
-        if (objMap.has(ref.targetObjectId) && !visited.has(ref.targetObjectId)) {
-          visited.add(ref.targetObjectId);
-          queue.push(ref.targetObjectId);
+      const neighbors = adjacency.get(curId);
+      if (!neighbors) continue;
+      for (const nextId of neighbors) {
+        if (!visited.has(nextId)) {
+          visited.add(nextId);
+          queue.push(nextId);
         }
       }
     }
@@ -140,8 +132,8 @@ export const AssetDependencyGraph: React.FC<Props> = ({
     draggingRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: pan.x,
-      origY: pan.y,
+      origX: view.pan.x,
+      origY: view.pan.y,
     };
   };
 
@@ -149,16 +141,28 @@ export const AssetDependencyGraph: React.FC<Props> = ({
     if (!draggingRef.current) return;
     const dx = e.clientX - draggingRef.current.startX;
     const dy = e.clientY - draggingRef.current.startY;
-    setPan({ x: draggingRef.current.origX + dx, y: draggingRef.current.origY + dy });
+    const nextX = draggingRef.current.origX + dx;
+    const nextY = draggingRef.current.origY + dy;
+    setView((prev) => ({
+      ...prev,
+      pan: { x: nextX, y: nextY },
+    }));
   };
 
   const handleMouseUp = () => {
     draggingRef.current = null;
   };
 
+  const zoomCenter = (delta: number) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    const cursor = rect
+      ? { x: rect.width / 2, y: rect.height / 2 }
+      : { x: 480, y: 300 };
+    setView((prev) => computeZoomToCursorTransform(prev.pan, prev.zoom, cursor, prev.zoom + delta));
+  };
+
   const resetView = () => {
-    setZoom(0.72);
-    setPan({ x: 14, y: 42 });
+    setView({ zoom: clampGraphZoom(0.72), pan: { x: 18, y: 46 } });
   };
 
   return (
@@ -168,31 +172,71 @@ export const AssetDependencyGraph: React.FC<Props> = ({
         <div className="flex items-center gap-1 rounded-xl border border-strong bg-elevated/95 p-1 shadow-lg backdrop-blur">
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.min(1.8, Number((z + 0.12).toFixed(2))))}
+            disabled={view.zoom >= GRAPH_MAX_ZOOM}
+            onClick={() => zoomCenter(0.14)}
             title="Zoom in"
-            className="rounded-lg p-1.5 text-txt-secondary hover:bg-hover hover:text-txt-primary"
+            className="rounded-lg p-1.5 text-txt-secondary hover:bg-hover hover:text-txt-primary disabled:opacity-40"
           >
             <ZoomIn className="h-3.5 w-3.5" />
           </button>
           <span className="px-1.5 font-mono text-[11px] text-txt-secondary tabular-nums">
-            {Math.round(zoom * 100)}%
+            {Math.round(view.zoom * 100)}%
           </span>
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.max(0.45, Number((z - 0.12).toFixed(2))))}
+            disabled={view.zoom <= GRAPH_MIN_ZOOM}
+            onClick={() => zoomCenter(-0.14)}
             title="Zoom out"
-            className="rounded-lg p-1.5 text-txt-secondary hover:bg-hover hover:text-txt-primary"
+            className="rounded-lg p-1.5 text-txt-secondary hover:bg-hover hover:text-txt-primary disabled:opacity-40"
           >
             <ZoomOut className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
+            onClick={handleFitToScreen}
+            title="Fit graph to screen"
+            className="rounded-lg p-1.5 text-txt-secondary hover:bg-hover hover:text-txt-primary"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
             onClick={resetView}
-            title="Reset layout view"
+            title="Reset zoom and pan"
             className="rounded-lg p-1.5 text-txt-secondary hover:bg-hover hover:text-txt-primary"
           >
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
+        </div>
+
+        {/* Neighborhood Scope Selector */}
+        <div className="inline-flex rounded-xl border border-strong bg-elevated/95 p-0.5 text-[11px] shadow-lg backdrop-blur">
+          {(
+            [
+              { id: 'full', label: 'Full Scope' },
+              { id: '1-hop', label: '1-Hop Focus' },
+              { id: '2-hop', label: '2-Hop Focus' },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              disabled={opt.id !== 'full' && !selectedAssetId}
+              onClick={() => setScopeMode(opt.id)}
+              title={
+                opt.id !== 'full' && !selectedAssetId
+                  ? 'Select a node first to focus its neighborhood'
+                  : opt.label
+              }
+              className={`rounded-lg px-2.5 py-1 font-medium transition-colors disabled:opacity-40 ${
+                scopeMode === opt.id
+                  ? 'bg-accent text-white'
+                  : 'text-txt-secondary hover:text-txt-primary'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
 
         <button
@@ -205,39 +249,35 @@ export const AssetDependencyGraph: React.FC<Props> = ({
           }`}
         >
           <Maximize className="h-3.5 w-3.5" />
-          Cross-Schema Impact ({visibleNodes.length} nodes)
+          Cross-Schema ({visibleNodes.length} nodes)
         </button>
       </div>
 
       {/* Legend */}
       <div className="absolute bottom-3 left-3 z-10 flex flex-wrap items-center gap-3 rounded-xl border border-subtle bg-elevated/90 px-3 py-1.5 text-[11px] text-txt-secondary backdrop-blur">
         <span className="flex items-center gap-1.5">
-          <span className="h-2 w-2 rounded-full bg-emerald-400" /> Operational
+          <span className="h-2 w-2 rounded-full bg-emerald-500" /> Operational
         </span>
         <span className="flex items-center gap-1.5">
           <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" /> Degraded / Blast Radius
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="h-2 w-2 rounded-full bg-amber-400" /> Maintenance
+          <span className="h-2 w-2 rounded-full bg-amber-500" /> Maintenance
         </span>
-        <span className="text-txt-muted">· Drag canvas to pan · Click node to inspect</span>
+        <span className="text-txt-muted">· Drag to pan · Scroll to zoom · Click node to inspect</span>
       </div>
 
       <svg
+        ref={svgRef}
         className="h-full w-full cursor-grab active:cursor-grabbing"
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
-        onWheel={(e) => {
-          e.preventDefault();
-          const delta = e.deltaY < 0 ? 0.08 : -0.08;
-          setZoom((z) => Math.min(1.8, Math.max(0.45, Number((z + delta).toFixed(2)))));
-        }}
       >
         <defs>
           <pattern id="cmdbGrid" width="28" height="28" patternUnits="userSpaceOnUse">
-            <circle cx="1" cy="1" r="1" fill="rgba(148,163,184,0.14)" />
+            <circle cx="1" cy="1" r="1" fill="var(--text-muted)" fillOpacity="0.22" />
           </pattern>
           <marker
             id="arrowNormal"
@@ -248,7 +288,7 @@ export const AssetDependencyGraph: React.FC<Props> = ({
             markerHeight="6"
             orient="auto-start-reverse"
           >
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="rgba(148,163,184,0.55)" />
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)" fillOpacity="0.65" />
           </marker>
           <marker
             id="arrowHighlight"
@@ -259,7 +299,7 @@ export const AssetDependencyGraph: React.FC<Props> = ({
             markerHeight="6"
             orient="auto-start-reverse"
           >
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#3B82F6" />
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
           </marker>
           <marker
             id="arrowAlert"
@@ -276,15 +316,57 @@ export const AssetDependencyGraph: React.FC<Props> = ({
 
         <rect width="100%" height="100%" fill="url(#cmdbGrid)" />
 
-        <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+        <g transform={`translate(${view.pan.x}, ${view.pan.y}) scale(${view.zoom})`}>
+          {/* Tier Column Labels */}
+          {tierHeaders.map((hdr) => (
+            <text
+              key={`tier-${hdr.tier}`}
+              x={hdr.x}
+              y={hdr.y}
+              fill="var(--text-muted)"
+              fontSize="10.5"
+              fontWeight="700"
+              letterSpacing="0.06em"
+              fontFamily="Inter, Segoe UI, sans-serif"
+            >
+              {hdr.label.toUpperCase()}
+            </text>
+          ))}
+
           {/* Edges */}
           {edges.map((edge) => {
-            const x1 = edge.from.x + NODE_W;
-            const y1 = edge.from.y + NODE_H / 2;
-            const x2 = edge.to.x;
-            const y2 = edge.to.y + NODE_H / 2;
-            const midX = (x1 + x2) / 2;
-            const d = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
+            let d: string;
+            let labelX: number;
+            let labelY: number;
+
+            if (edge.from.x < edge.to.x) {
+              const x1 = edge.from.x + GRAPH_NODE_W;
+              const y1 = edge.from.y + GRAPH_NODE_H / 2;
+              const x2 = edge.to.x;
+              const y2 = edge.to.y + GRAPH_NODE_H / 2;
+              const midX = (x1 + x2) / 2;
+              d = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
+              labelX = midX;
+              labelY = (y1 + y2) / 2 - 6;
+            } else if (edge.from.x === edge.to.x) {
+              const x1 = edge.from.x + GRAPH_NODE_W;
+              const y1 = edge.from.y + GRAPH_NODE_H / 2;
+              const x2 = edge.to.x + GRAPH_NODE_W;
+              const y2 = edge.to.y + GRAPH_NODE_H / 2;
+              const arcX = x1 + 44;
+              d = `M ${x1} ${y1} C ${arcX} ${y1}, ${arcX} ${y2}, ${x2} ${y2}`;
+              labelX = arcX - 8;
+              labelY = (y1 + y2) / 2 - 6;
+            } else {
+              const x1 = edge.from.x + GRAPH_NODE_W / 2;
+              const y1 = edge.from.y;
+              const x2 = edge.to.x + GRAPH_NODE_W / 2;
+              const y2 = edge.to.y;
+              const arcY = Math.min(y1, y2) - 42;
+              d = `M ${x1} ${y1} C ${x1} ${arcY}, ${x2} ${arcY}, ${x2} ${y2}`;
+              labelX = (x1 + x2) / 2;
+              labelY = arcY - 4;
+            }
 
             const isFocused =
               !connectedIds ||
@@ -296,8 +378,8 @@ export const AssetDependencyGraph: React.FC<Props> = ({
               isFocused && touchesDegraded
                 ? '#F43F5E'
                 : isFocused && connectedIds
-                ? '#3B82F6'
-                : 'rgba(148,163,184,0.32)';
+                ? 'var(--accent)'
+                : 'var(--text-muted)';
 
             const markerEnd =
               isFocused && touchesDegraded
@@ -307,7 +389,7 @@ export const AssetDependencyGraph: React.FC<Props> = ({
                 : 'url(#arrowNormal)';
 
             return (
-              <g key={edge.id} style={{ opacity: isFocused ? 1 : 0.18 }}>
+              <g key={edge.id} style={{ opacity: isFocused ? (connectedIds ? 1 : 0.65) : 0.16 }}>
                 <path
                   d={d}
                   fill="none"
@@ -318,10 +400,10 @@ export const AssetDependencyGraph: React.FC<Props> = ({
                 />
                 {isFocused && connectedIds && (
                   <text
-                    x={midX}
-                    y={(y1 + y2) / 2 - 6}
+                    x={labelX}
+                    y={labelY}
                     textAnchor="middle"
-                    fill="#94A3B8"
+                    fill="var(--text-secondary)"
                     fontSize="10"
                     fontFamily="Inter, sans-serif"
                   >
@@ -340,12 +422,12 @@ export const AssetDependencyGraph: React.FC<Props> = ({
             const isMaint = obj.status === 'Maintenance';
 
             const borderStroke = isSelected
-              ? '#3B82F6'
+              ? 'var(--accent)'
               : isDegraded
               ? '#F43F5E'
               : isMaint
               ? '#F59E0B'
-              : 'rgba(255,255,255,0.13)';
+              : 'var(--border-strong)';
 
             const statusDot = isDegraded
               ? '#F43F5E'
@@ -370,11 +452,11 @@ export const AssetDependencyGraph: React.FC<Props> = ({
                 }}
               >
                 <rect
-                  width={NODE_W}
-                  height={NODE_H}
+                  width={GRAPH_NODE_W}
+                  height={GRAPH_NODE_H}
                   rx={12}
                   ry={12}
-                  fill={isSelected ? '#1E293B' : '#151923'}
+                  fill={isSelected ? 'var(--bg-elevated)' : 'var(--bg-surface)'}
                   stroke={borderStroke}
                   strokeWidth={isSelected || isDegraded ? 2 : 1}
                 />
@@ -382,7 +464,7 @@ export const AssetDependencyGraph: React.FC<Props> = ({
                 <text
                   x={28}
                   y={24}
-                  fill="#60A5FA"
+                  fill="var(--accent)"
                   fontSize="11"
                   fontFamily="Cascadia Code, monospace"
                   fontWeight="600"
@@ -390,19 +472,20 @@ export const AssetDependencyGraph: React.FC<Props> = ({
                   {obj.objectKey}
                 </text>
                 {obj.connectedIssueKeys.length > 0 && (
-                  <g transform={`translate(${NODE_W - 44}, 10)`}>
+                  <g transform={`translate(${GRAPH_NODE_W - 44}, 10)`}>
                     <rect
                       width={34}
                       height={18}
                       rx={9}
-                      fill={isDegraded ? 'rgba(244,63,94,0.2)' : 'rgba(59,130,246,0.18)'}
-                      stroke={isDegraded ? 'rgba(244,63,94,0.45)' : 'rgba(59,130,246,0.35)'}
+                      fill={isDegraded ? 'rgba(244,63,94,0.18)' : 'var(--accent-subtle)'}
+                      stroke={isDegraded ? 'rgba(244,63,94,0.45)' : 'var(--accent)'}
+                      strokeOpacity={isDegraded ? 1 : 0.45}
                     />
                     <text
                       x={17}
                       y={12.5}
                       textAnchor="middle"
-                      fill={isDegraded ? '#FDA4AF' : '#93C5FD'}
+                      fill={isDegraded ? '#F43F5E' : 'var(--accent)'}
                       fontSize="10"
                       fontFamily="monospace"
                       fontWeight="600"
@@ -415,7 +498,7 @@ export const AssetDependencyGraph: React.FC<Props> = ({
                 <text
                   x={14}
                   y={43}
-                  fill="#F1F5F9"
+                  fill="var(--text-primary)"
                   fontSize="12.5"
                   fontWeight="600"
                   fontFamily="Inter, Segoe UI, sans-serif"
@@ -425,7 +508,7 @@ export const AssetDependencyGraph: React.FC<Props> = ({
                 <text
                   x={14}
                   y={58}
-                  fill="#94A3B8"
+                  fill="var(--text-secondary)"
                   fontSize="10.5"
                   fontFamily="Inter, Segoe UI, sans-serif"
                 >
@@ -437,7 +520,7 @@ export const AssetDependencyGraph: React.FC<Props> = ({
           })}
         </g>
 
-        <text x={canvasWidth} y={canvasHeight} fill="transparent">
+        <text x={bounds.maxX + 60} y={bounds.maxY + 60} fill="transparent">
           .
         </text>
       </svg>

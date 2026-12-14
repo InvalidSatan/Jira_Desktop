@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Database, X } from 'lucide-react';
+import { Database, Loader2, X } from 'lucide-react';
 import { CreateIssueModal } from './components/common/CreateIssueModal';
 import { IssueDetailDrawer } from './components/drawers/IssueDetailDrawer';
 import { CommandPalette } from './components/layout/CommandPalette';
@@ -54,6 +54,8 @@ export const App: React.FC = () => {
     openTabs,
     activeTabId,
     assetObjects,
+    inspectedAssetById,
+    assetDetailLoading,
     workspaceMode,
     preferences,
     initApp,
@@ -234,7 +236,9 @@ export const App: React.FC = () => {
     }
 
     if (activeTab.kind === 'asset') {
-      const asset = assetObjects.find((a) => a.id === activeTab.assetId);
+      const asset =
+        assetObjects.find((a) => a.id === activeTab.assetId) ??
+        (activeTab.assetId ? inspectedAssetById[activeTab.assetId] : undefined);
       if (asset) {
         return (
           <AssetDetailCard
@@ -244,6 +248,16 @@ export const App: React.FC = () => {
             onOpenInCmdb={() => openAsset(asset.id, true)}
             onCloseTab={() => closeTab(activeTab.id)}
           />
+        );
+      }
+      if (assetDetailLoading) {
+        return (
+          <div className="flex h-full flex-col items-center justify-center gap-2.5 p-8 text-center bg-sidebar/60">
+            <Loader2 className="h-6 w-6 animate-spin text-accent" />
+            <div className="text-xs font-medium text-txt-secondary">
+              Loading asset {activeTab.title} from Jira Cloud...
+            </div>
+          </div>
         );
       }
       return (

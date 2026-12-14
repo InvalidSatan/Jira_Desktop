@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Barcode,
   Bookmark,
+  Check,
   ChevronDown,
   Cloud,
   Columns3,
@@ -29,6 +30,7 @@ import {
 } from 'lucide-react';
 import { dataService } from '../../services/dataService';
 import type {
+  AssetObject,
   AssetObjectType,
   AssetStatus,
   SavedAssetSearch,
@@ -46,6 +48,8 @@ import {
   CriticalityBadge,
   UserAvatar,
 } from '../common/Badges';
+import { ConfirmDialog } from '../common/ConfirmDialog';
+import { UserPicker } from '../common/UserPicker';
 import { AssetDependencyGraph } from './assets/AssetDependencyGraph';
 import { AssetDetailCard } from './assets/AssetDetailCard';
 import { AssetObjectModal } from './assets/AssetObjectModal';
@@ -85,7 +89,9 @@ export const AssetsView: React.FC = () => {
     assetSchemas,
     assetObjectTypes,
     assetObjects,
+    inspectedAssetById,
     assetTypeAttributes,
+    users,
     assetsTotalCount,
     assetsIsLast,
     assetsLoading,
@@ -100,6 +106,9 @@ export const AssetsView: React.FC = () => {
     openAssetTab,
     setActiveAssetSchemaId,
     updateAssetObject,
+    saveAssetAttributeValue,
+    deleteAssetObject,
+    bulkUpdateAssets,
     loadLiveAssetsScope,
     searchLiveAssetsQuick,
     loadObjectTypeAttributes,
@@ -128,9 +137,17 @@ export const AssetsView: React.FC = () => {
   const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
   const [extraColumns, setExtraColumns] = useState<string[]>([]);
 
+  // Bulk selection state for table view
+  const [selectedTableIds, setSelectedTableIds] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkAttrName, setBulkAttrName] = useState('');
+  const [bulkAttrValue, setBulkAttrValue] = useState('');
+  const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
+
   useEffect(() => {
     setViewMode(workspaceMode === 'live' ? 'table' : 'graph');
     setSelectedTypeId(null);
+    setSelectedTableIds([]);
     setSerialInput('');
     setAppliedSerial('');
     setAqlInput('');
@@ -197,7 +214,10 @@ export const AssetsView: React.FC = () => {
   ]);
 
   const selectedAsset =
-    assetObjects.find((a) => a.id === selectedAssetId) ?? displayedObjects[0] ?? null;
+    assetObjects.find((a) => a.id === selectedAssetId) ??
+    (selectedAssetId ? inspectedAssetById[selectedAssetId] : undefined) ??
+    displayedObjects[0] ??
+    null;
 
   // Gather candidate custom attribute column names from displayed objects & active type definition
   const availableCustomColumns = useMemo(() => {
@@ -217,6 +237,81 @@ export const AssetsView: React.FC = () => {
     return Array.from(names);
   }, [displayedObjects, selectedTypeId, assetTypeAttributes]);
 
+  const editableBulkAttributes = useMemo(() => {
+    const reserved = new Set(['key', 'name', 'status', 'created', 'updated']);
+    const names = new Set<string>();
+    const typeDefs = selectedTypeId ? assetTypeAttributes[selectedTypeId] : undefined;
+    if (typeDefs) {
+      for (const d of typeDefs) {
+        if (d.editable && !reserved.has(d.name.toLowerCase())) names.add(d.name);
+      }
+    }
+    for (const col of availableCustomColumns) {
+      if (!reserved.has(col.toLowerCase())) names.add(col);
+    }
+    return Array.from(names);
+  }, [selectedTypeId, assetTypeAttributes, availableCustomColumns]);
+
+  const effectiveBulkAttrName =
+    bulkAttrName && editableBulkAttributes.includes(bulkAttrName)
+      ? bulkAttrName
+      : editableBulkAttributes[0] ?? '';
+
+  const bulkStatusChoices = useMemo(() => {
+    const typeDefs = selectedTypeId ? assetTypeAttributes[selectedTypeId] : undefined;
+    const statusDef = typeDefs?.find(
+      (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
+    );
+    if (statusDef?.statusOptions && statusDef.statusOptions.length > 0) {
+      return statusDef.statusOptions.map((s) => s.name);
+    }
+    return ['Operational', 'Degraded', 'Maintenance', 'Retired'];
+  }, [selectedTypeId, assetTypeAttributes]);
+
+  const allTableSelected =
+    displayedObjects.length > 0 &&
+    displayedObjects.every((o) => selectedTableIds.includes(o.id));
+
+  const toggleTableSelectAll = () => {
+    if (allTableSelected) {
+      setSelectedTableIds([]);
+    } else {
+      setSelectedTableIds(displayedObjects.map((o) => o.id));
+    }
+  };
+
+  const toggleTableOne = (id: string) => {
+    setSelectedTableIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handleCardStatusChange = async (obj: AssetObject, chosenName: string) => {
+    let defs = assetTypeAttributes[obj.objectTypeId];
+    if ((!defs || defs.length === 0) && obj.objectTypeId) {
+      defs = await loadObjectTypeAttributes(obj.objectTypeId);
+    }
+    const statusDef = defs?.find(
+      (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
+    );
+    if (statusDef) {
+      const matchedChoice = statusDef.statusOptions?.find(
+        (st) => st.name.toLowerCase() === chosenName.toLowerCase()
+      );
+      await saveAssetAttributeValue(
+        obj.id,
+        statusDef,
+        chosenName,
+        matchedChoice?.id ?? chosenName
+      );
+      return;
+    }
+    await updateAssetObject(obj.id, {
+      status: chosenName as AssetStatus,
+      objectTypeId: obj.objectTypeId,
+    });
+  };
+
   const handleSelectAsset = (assetId: string) => {
     openAsset(assetId, false);
   };
@@ -224,6 +319,7 @@ export const AssetsView: React.FC = () => {
   const handleSelectSchema = (schemaId: string) => {
     setActiveAssetSchemaId(schemaId);
     setSelectedTypeId(null);
+    setSelectedTableIds([]);
     setAppliedSerial('');
     setAppliedAql('');
     if (workspaceMode === 'live') {
@@ -233,6 +329,7 @@ export const AssetsView: React.FC = () => {
 
   const handleSelectObjectType = (typeId: string | null) => {
     setSelectedTypeId(typeId);
+    setSelectedTableIds([]);
     setAppliedSerial('');
     setAppliedAql('');
     if (workspaceMode === 'live') {
@@ -241,6 +338,7 @@ export const AssetsView: React.FC = () => {
   };
 
   const handleClearSearch = () => {
+    setSelectedTableIds([]);
     setSerialInput('');
     setAppliedSerial('');
     setAqlInput('');
@@ -257,6 +355,7 @@ export const AssetsView: React.FC = () => {
       handleClearSearch();
       return;
     }
+    setSelectedTableIds([]);
     setAppliedSerial(q);
     if (workspaceMode === 'live') {
       await searchLiveAssetsQuick(q, 'serial', allSchemasSearch ? undefined : currentSchema?.id);
@@ -282,6 +381,7 @@ export const AssetsView: React.FC = () => {
       handleClearSearch();
       return;
     }
+    setSelectedTableIds([]);
     setAppliedAql(q);
     if (workspaceMode === 'live') {
       await searchLiveAssetsQuick(q, 'aql', currentSchema?.id);
@@ -552,19 +652,19 @@ export const AssetsView: React.FC = () => {
           </div>
           <div className="flex justify-between text-txt-secondary">
             <span>Operational</span>
-            <span className="font-mono text-emerald-400 tabular-nums">
+            <span className="font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
               {assetObjects.filter((o) => o.status === 'Operational').length.toLocaleString()}
             </span>
           </div>
           <div className="flex justify-between text-txt-secondary">
             <span>Degraded</span>
-            <span className="font-mono text-rose-400 tabular-nums">
+            <span className="font-mono text-rose-700 dark:text-rose-400 tabular-nums">
               {assetObjects.filter((o) => o.status === 'Degraded').length.toLocaleString()}
             </span>
           </div>
           <div className="flex justify-between text-txt-secondary">
             <span>Maintenance</span>
-            <span className="font-mono text-amber-400 tabular-nums">
+            <span className="font-mono text-amber-700 dark:text-amber-400 tabular-nums">
               {assetObjects.filter((o) => o.status === 'Maintenance').length.toLocaleString()}
             </span>
           </div>
@@ -586,7 +686,7 @@ export const AssetsView: React.FC = () => {
       </aside>
 
       {/* Center Pane */}
-      <div className="flex flex-1 flex-col overflow-hidden min-w-0">
+      <div className="relative flex flex-1 flex-col overflow-hidden min-w-0">
         <div className="border-b border-subtle bg-surface/80 p-3.5 space-y-2.5">
           <div className="flex flex-wrap items-center gap-2">
             {/* Search Mode Switcher */}
@@ -1015,7 +1115,7 @@ export const AssetsView: React.FC = () => {
           )}
 
           {viewMode === 'table' && (
-            <div className="h-full overflow-auto">
+            <div className="h-full overflow-auto pb-16">
               {displayedObjects.length === 0 ? (
                 <div className="py-16 text-center text-xs text-txt-muted">
                   {assetsLoading
@@ -1026,7 +1126,21 @@ export const AssetsView: React.FC = () => {
                 <table className="w-full border-collapse text-left text-xs">
                   <thead className="sticky top-0 z-10 border-b border-subtle bg-elevated">
                     <tr className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
-                      <th className="px-4 py-2.5">Key</th>
+                      <th className="w-10 px-4 py-2.5">
+                        <button
+                          type="button"
+                          onClick={toggleTableSelectAll}
+                          aria-label="Select all visible assets"
+                          className={`flex h-4 w-4 items-center justify-center rounded border ${
+                            allTableSelected
+                              ? 'border-accent bg-accent text-white'
+                              : 'border-strong bg-canvas'
+                          }`}
+                        >
+                          {allTableSelected && <Check className="h-3 w-3" />}
+                        </button>
+                      </th>
+                      <th className="px-3 py-2.5">Key</th>
                       <th className="px-3 py-2.5">Name</th>
                       <th className="px-3 py-2.5">Serial Number</th>
                       <th className="px-3 py-2.5">Object Type</th>
@@ -1043,6 +1157,7 @@ export const AssetsView: React.FC = () => {
                   <tbody className="divide-y divide-subtle">
                     {displayedObjects.map((obj) => {
                       const isSel = selectedAsset?.id === obj.id;
+                      const isChecked = selectedTableIds.includes(obj.id);
                       return (
                         <tr
                           key={obj.id}
@@ -1050,10 +1165,29 @@ export const AssetsView: React.FC = () => {
                           onDoubleClick={() => openAssetTab(obj.id)}
                           title="Click to inspect · Double-click to open in top tab"
                           className={`group cursor-pointer transition-colors ${
-                            isSel ? 'bg-accent-subtle/60' : 'hover:bg-hover/60'
+                            isChecked || isSel ? 'bg-accent-subtle/60' : 'hover:bg-hover/60'
                           }`}
                         >
-                          <td className="px-4 density-row font-mono font-semibold text-accent whitespace-nowrap">
+                          <td
+                            className="px-4 density-row"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleTableOne(obj.id);
+                            }}
+                          >
+                            <button
+                              type="button"
+                              aria-label={`Select ${obj.objectKey}`}
+                              className={`flex h-4 w-4 items-center justify-center rounded border ${
+                                isChecked
+                                  ? 'border-accent bg-accent text-white'
+                                  : 'border-strong bg-canvas'
+                              }`}
+                            >
+                              {isChecked && <Check className="h-3 w-3" />}
+                            </button>
+                          </td>
+                          <td className="px-3 density-row font-mono font-semibold text-accent whitespace-nowrap">
                             {obj.objectKey}
                           </td>
                           <td className="px-3 density-row font-medium text-txt-primary">
@@ -1115,6 +1249,14 @@ export const AssetsView: React.FC = () => {
               {displayedObjects.map((obj) => {
                 const isSel = selectedAsset?.id === obj.id;
                 const sn = getDisplaySerial(obj);
+                const statusDef = assetTypeAttributes[obj.objectTypeId]?.find(
+                  (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
+                );
+                const cardStatusOptions =
+                  statusDef?.statusOptions && statusDef.statusOptions.length > 0
+                    ? statusDef.statusOptions.map((s) => s.name)
+                    : ['Operational', 'Degraded', 'Maintenance', 'Retired'];
+
                 return (
                   <div
                     key={obj.id}
@@ -1134,18 +1276,17 @@ export const AssetsView: React.FC = () => {
                       <select
                         value={obj.status}
                         onClick={(e) => e.stopPropagation()}
-                        onChange={(e) =>
-                          void updateAssetObject(obj.id, {
-                            status: e.target.value as AssetStatus,
-                            objectTypeId: obj.objectTypeId,
-                          })
-                        }
+                        onChange={(e) => void handleCardStatusChange(obj, e.target.value)}
                         className="rounded-md border border-subtle bg-canvas px-1.5 py-0.5 text-[11px] font-medium text-txt-primary focus:border-accent focus:outline-none"
                       >
-                        <option value="Operational">Operational</option>
-                        <option value="Degraded">Degraded</option>
-                        <option value="Maintenance">Maintenance</option>
-                        <option value="Retired">Retired</option>
+                        {!cardStatusOptions.includes(obj.status) && (
+                          <option value={obj.status}>{obj.status}</option>
+                        )}
+                        {cardStatusOptions.map((stName) => (
+                          <option key={stName} value={stName}>
+                            {stName}
+                          </option>
+                        ))}
                       </select>
                     </div>
                     <div className="mt-1.5 text-sm font-semibold text-txt-primary truncate">
@@ -1172,6 +1313,141 @@ export const AssetsView: React.FC = () => {
             </div>
           )}
         </div>
+
+        {/* Floating Bulk Asset Edit Bar */}
+        {viewMode === 'table' && selectedTableIds.length > 0 && (
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center gap-2 rounded-2xl border border-accent/50 bg-elevated px-4 py-2.5 shadow-2xl animate-fade-scale max-w-[96%]">
+            <span className="rounded-md bg-accent px-2 py-0.5 text-xs font-semibold text-white tabular-nums whitespace-nowrap">
+              {selectedTableIds.length} selected
+            </span>
+
+            <select
+              defaultValue=""
+              disabled={bulkBusy}
+              onChange={(e) => {
+                const chosen = e.target.value;
+                e.target.value = '';
+                if (!chosen) return;
+                setBulkBusy(true);
+                void bulkUpdateAssets(selectedTableIds, {
+                  kind: 'status',
+                  displayValue: chosen,
+                }).finally(() => setBulkBusy(false));
+              }}
+              className="rounded-lg border border-subtle bg-surface px-2.5 py-1 text-xs text-txt-primary disabled:opacity-50"
+            >
+              <option value="" disabled>
+                Set Status...
+              </option>
+              {bulkStatusChoices.map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                </option>
+              ))}
+            </select>
+
+            <div className="w-40">
+              <UserPicker
+                compact
+                placement="top"
+                allowUnassigned
+                unassignedLabel="Clear Owner"
+                placeholder="Set Owner..."
+                users={users}
+                onSearchRemote={
+                  workspaceMode === 'live'
+                    ? async (q) => {
+                        const res = await dataService.searchUsersLive(q);
+                        return res.ok ? res.users : [];
+                      }
+                    : undefined
+                }
+                onSelect={(u) => {
+                  setBulkBusy(true);
+                  void bulkUpdateAssets(selectedTableIds, {
+                    kind: 'owner',
+                    displayValue: u?.displayName ?? '',
+                    rawValue: u?.accountId ?? '',
+                  }).finally(() => setBulkBusy(false));
+                }}
+              />
+            </div>
+
+            {editableBulkAttributes.length > 0 && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!effectiveBulkAttrName || bulkBusy) return;
+                  setBulkBusy(true);
+                  void bulkUpdateAssets(selectedTableIds, {
+                    kind: 'attribute',
+                    attributeName: effectiveBulkAttrName,
+                    displayValue: bulkAttrValue,
+                  }).finally(() => setBulkBusy(false));
+                }}
+                className="flex items-center gap-1"
+              >
+                <select
+                  value={effectiveBulkAttrName}
+                  onChange={(e) => setBulkAttrName(e.target.value)}
+                  className="rounded-lg border border-subtle bg-surface px-2 py-1 text-xs text-txt-primary max-w-[130px]"
+                >
+                  {editableBulkAttributes.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={bulkAttrValue}
+                  onChange={(e) => setBulkAttrValue(e.target.value)}
+                  placeholder="Value..."
+                  className="w-28 rounded-lg border border-subtle bg-canvas px-2 py-1 text-xs text-txt-primary focus:border-accent focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={bulkBusy || !effectiveBulkAttrName}
+                  className="rounded-lg border border-accent/40 bg-accent-subtle px-2 py-1 text-xs font-medium text-accent hover:bg-accent/20 disabled:opacity-40"
+                >
+                  Apply
+                </button>
+              </form>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = displayedObjects.filter((o) => selectedTableIds.includes(o.id));
+                const defs = selectedTypeId ? assetTypeAttributes[selectedTypeId] : undefined;
+                const { headers, rows } = buildAssetsCsvMatrix(chosen, defs);
+                exportToCsv('cmdb-assets-selected.csv', headers, rows);
+                pushToast({ type: 'success', title: `Exported ${chosen.length} selected objects` });
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-subtle bg-surface px-2.5 py-1 text-xs text-txt-secondary hover:text-txt-primary"
+            >
+              <Download className="h-3 w-3" />
+              CSV
+            </button>
+
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => setConfirmBulkDeleteOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+            >
+              <Trash2 className="h-3 w-3" />
+              Delete
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSelectedTableIds([])}
+              className="ml-1 text-xs text-txt-muted hover:text-txt-primary"
+            >
+              Clear
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Right Pane: Expandable Inline-Editable Asset Detail Card */}
@@ -1186,7 +1462,30 @@ export const AssetsView: React.FC = () => {
       <AssetObjectModal
         open={createModalOpen}
         defaultSchemaId={currentSchema?.id ?? ''}
+        defaultObjectTypeId={selectedTypeId ?? undefined}
         onClose={() => setCreateModalOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmBulkDeleteOpen}
+        tone="danger"
+        title={`Delete ${selectedTableIds.length} asset${selectedTableIds.length === 1 ? '' : 's'}?`}
+        description={
+          workspaceMode === 'live'
+            ? 'These asset objects will be permanently deleted from Jira Cloud Assets CMDB.'
+            : 'These asset objects will be permanently deleted from the workspace.'
+        }
+        confirmLabel={`Delete ${selectedTableIds.length}`}
+        onCancel={() => setConfirmBulkDeleteOpen(false)}
+        onConfirm={() => {
+          const toDelete = [...selectedTableIds];
+          setConfirmBulkDeleteOpen(false);
+          setSelectedTableIds([]);
+          setBulkBusy(true);
+          void Promise.all(toDelete.map((id) => deleteAssetObject(id))).finally(() =>
+            setBulkBusy(false)
+          );
+        }}
       />
     </div>
   );

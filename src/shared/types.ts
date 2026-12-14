@@ -423,6 +423,26 @@ export interface AssetReference {
   direction: 'outbound' | 'inbound';
 }
 
+export interface AssetHistoryEntry {
+  id: string;
+  actorName: string;
+  affectedAttribute: string;
+  oldValue?: string;
+  newValue?: string;
+  created: string;
+}
+
+export interface AssetAttachment {
+  id: string;
+  filename: string;
+  mimeType?: string;
+  size?: number;
+  authorName?: string;
+  created?: string;
+  url?: string;
+  comment?: string;
+}
+
 export interface AssetObject {
   id: string;
   objectKey: string;
@@ -439,6 +459,8 @@ export interface AssetObject {
   references: AssetReference[];
   connectedIssueKeys: string[];
   updated: string;
+  history?: AssetHistoryEntry[];
+  attachments?: AssetAttachment[];
 }
 
 export interface AssetSearchResponse {
@@ -971,6 +993,18 @@ export interface JiraDesktopBridge {
       patch: Partial<AssetObject>,
       workspaceId?: string
     ) => Promise<{ ok: boolean; error?: string }>;
+    deleteAssetObject: (
+      objectId: string,
+      workspaceId?: string
+    ) => Promise<{ ok: boolean; error?: string }>;
+    getAssetHistory: (
+      objectId: string,
+      workspaceId?: string
+    ) => Promise<{ ok: boolean; entries: AssetHistoryEntry[]; error?: string }>;
+    getAssetAttachments: (
+      objectId: string,
+      workspaceId?: string
+    ) => Promise<{ ok: boolean; attachments: AssetAttachment[]; error?: string }>;
   };
 }
 

@@ -13,8 +13,10 @@ import {
 import type {
   AdfDocument,
   ApprovalItem,
+  AssetAttachment,
   AssetAttributeKind,
   AssetAttributeValue,
+  AssetHistoryEntry,
   AssetObject,
   AssetObjectType,
   AssetReference,
@@ -3326,6 +3328,87 @@ export class JiraCloudClient {
         body: JSON.stringify({ objectTypeId, attributes }),
       });
     }
+  }
+
+  async deleteAssetObject(workspaceId: string, objectId: string): Promise<void> {
+    await this.requestAssets<void>(workspaceId, `/object/${encodeURIComponent(objectId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async getAssetHistory(workspaceId: string, objectId: string): Promise<AssetHistoryEntry[]> {
+    const raw = await this.requestAssets<any>(
+      workspaceId,
+      `/object/${encodeURIComponent(objectId)}/history`
+    );
+    const items: any[] = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw?.values)
+      ? raw.values
+      : Array.isArray(raw?.objectHistory)
+      ? raw.objectHistory
+      : [];
+
+    const mapped: AssetHistoryEntry[] = items.map((entry: any, idx: number) => ({
+      id: String(entry?.id ?? `ah-${idx}`),
+      actorName: String(
+        entry?.actor?.displayName ??
+          entry?.actor?.name ??
+          entry?.actor?.emailAddress ??
+          entry?.actorName ??
+          'System'
+      ),
+      affectedAttribute: String(
+        entry?.affectedAttribute ?? entry?.attributeName ?? entry?.type ?? 'Object'
+      ),
+      oldValue:
+        entry?.oldValue !== undefined && entry?.oldValue !== null
+          ? String(entry.oldValue)
+          : undefined,
+      newValue:
+        entry?.newValue !== undefined && entry?.newValue !== null
+          ? String(entry.newValue)
+          : undefined,
+      created: String(entry?.created ?? new Date().toISOString()),
+    }));
+
+    return mapped.sort((a, b) => Date.parse(b.created) - Date.parse(a.created));
+  }
+
+  async getAssetAttachments(workspaceId: string, objectId: string): Promise<AssetAttachment[]> {
+    const raw = await this.requestAssets<any>(
+      workspaceId,
+      `/attachments/object/${encodeURIComponent(objectId)}`
+    );
+    const items: any[] = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw?.values)
+      ? raw.values
+      : Array.isArray(raw?.attachments)
+      ? raw.attachments
+      : [];
+
+    return items.map((att: any, idx: number) => ({
+      id: String(att?.id ?? `att-${idx}`),
+      filename: String(att?.filename ?? att?.name ?? 'attachment'),
+      mimeType: att?.mimeType ? String(att.mimeType) : undefined,
+      size:
+        typeof att?.filesize === 'number'
+          ? att.filesize
+          : typeof att?.fileSize === 'number'
+          ? att.fileSize
+          : typeof att?.size === 'number'
+          ? att.size
+          : undefined,
+      authorName: att?.author?.displayName
+        ? String(att.author.displayName)
+        : att?.author?.name
+        ? String(att.author.name)
+        : undefined,
+      created: att?.created ? String(att.created) : undefined,
+      url: att?.url ? String(att.url) : att?.content ? String(att.content) : undefined,
+      comment: att?.comment ? String(att.comment) : undefined,
+    }));
   }
 
   async getServiceDeskQueues(

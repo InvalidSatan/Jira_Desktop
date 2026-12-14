@@ -7,19 +7,25 @@ import {
   Edit3,
   ExternalLink,
   GitBranch,
+  History,
   Link2,
   Loader2,
   Lock,
   Maximize2,
   Minimize2,
+  Paperclip,
   Pin,
   RefreshCw,
   Search,
   Ticket,
+  Trash2,
   X,
 } from 'lucide-react';
 import { dataService } from '../../../services/dataService';
+import { formatFileSize } from '../../../shared/attachmentUtils';
 import type {
+  AssetAttachment,
+  AssetHistoryEntry,
   AssetObject,
   AssetReferenceOption,
   AssetStatus,
@@ -41,6 +47,8 @@ import {
   StatusBadge,
   UserAvatar,
 } from '../../common/Badges';
+import { ConfirmDialog } from '../../common/ConfirmDialog';
+import { UserPicker } from '../../common/UserPicker';
 
 interface Props {
   asset: AssetObject;
@@ -51,7 +59,7 @@ interface Props {
   onCloseTab?: () => void;
 }
 
-type CardTab = 'attributes' | 'references' | 'tickets';
+type CardTab = 'attributes' | 'references' | 'tickets' | 'history' | 'attachments';
 
 export const AssetDetailCard: React.FC<Props> = ({
   asset,
@@ -65,14 +73,18 @@ export const AssetDetailCard: React.FC<Props> = ({
     workspaceMode,
     connection,
     assetObjects,
+    inspectedAssetById,
     assetTypeAttributes,
     assetDetailLoading,
     issues,
     users,
+    serviceDesks,
+    projects,
     loadAssetDetails,
     loadAssetReferenceOptions,
     saveAssetAttributeValue,
     updateAssetObject,
+    deleteAssetObject,
     openIssue,
     openAssetTab,
     openCreateIssueModal,
@@ -84,6 +96,21 @@ export const AssetDetailCard: React.FC<Props> = ({
   const [showEmpty, setShowEmpty] = useState(true);
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedSerial, setCopiedSerial] = useState(false);
+
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingAsset, setDeletingAsset] = useState(false);
+
+  const [historyEntries, setHistoryEntries] = useState<AssetHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const historyFetchedForRef = useRef<string | null>(null);
+  const historySeqRef = useRef(0);
+
+  const [attachments, setAttachments] = useState<AssetAttachment[]>([]);
+  const [attachmentsLoading, setAttachmentsLoading] = useState(false);
+  const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
+  const attachmentsFetchedForRef = useRef<string | null>(null);
+  const attachmentsSeqRef = useRef(0);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(asset.label);
@@ -103,8 +130,65 @@ export const AssetDetailCard: React.FC<Props> = ({
   const refFetchSeqRef = useRef(0);
   const didServerRefSearchRef = useRef(false);
 
+  const searchAllUsers = useCallback(
+    async (query: string) => {
+      if (workspaceMode !== 'live') return [];
+      const res = await dataService.searchUsersLive(query);
+      return res.ok ? res.users : [];
+    },
+    [workspaceMode]
+  );
+
+  const fetchLiveHistory = useCallback(
+    async (objectId: string) => {
+      if (workspaceMode !== 'live') return;
+      const seq = ++historySeqRef.current;
+      setHistoryLoading(true);
+      setHistoryError(null);
+      const res = await dataService.getAssetHistoryLive(
+        objectId,
+        connection?.assetsWorkspaceId
+      );
+      if (seq !== historySeqRef.current) return;
+      setHistoryLoading(false);
+      historyFetchedForRef.current = objectId;
+      if (!res.ok) {
+        setHistoryError(res.error ?? 'Failed to load object history.');
+        return;
+      }
+      setHistoryEntries(res.entries);
+    },
+    [workspaceMode, connection?.assetsWorkspaceId]
+  );
+
+  const fetchLiveAttachments = useCallback(
+    async (objectId: string) => {
+      if (workspaceMode !== 'live') return;
+      const seq = ++attachmentsSeqRef.current;
+      setAttachmentsLoading(true);
+      setAttachmentsError(null);
+      const res = await dataService.getAssetAttachmentsLive(
+        objectId,
+        connection?.assetsWorkspaceId
+      );
+      if (seq !== attachmentsSeqRef.current) return;
+      setAttachmentsLoading(false);
+      attachmentsFetchedForRef.current = objectId;
+      if (!res.ok) {
+        setAttachmentsError(res.error ?? 'Failed to load attachments.');
+        return;
+      }
+      setAttachments(res.attachments);
+    },
+    [workspaceMode, connection?.assetsWorkspaceId]
+  );
+
   useEffect(() => {
     refFetchSeqRef.current += 1;
+    historySeqRef.current += 1;
+    attachmentsSeqRef.current += 1;
+    historyFetchedForRef.current = null;
+    attachmentsFetchedForRef.current = null;
     didServerRefSearchRef.current = false;
     setTitleDraft(asset.label);
     setEditingTitle(false);
@@ -118,8 +202,25 @@ export const AssetDetailCard: React.FC<Props> = ({
     setRefOptionsIsLast(true);
     setRefOptionsLoading(false);
     setRefOptionsError(null);
+    setHistoryEntries([]);
+    setHistoryLoading(false);
+    setHistoryError(null);
+    setAttachments([]);
+    setAttachmentsLoading(false);
+    setAttachmentsError(null);
+    setConfirmDeleteOpen(false);
     void loadAssetDetails(asset.id);
   }, [asset.id, loadAssetDetails]);
+
+  useEffect(() => {
+    if (workspaceMode !== 'live') return;
+    if (tab === 'history' && historyFetchedForRef.current !== asset.id) {
+      void fetchLiveHistory(asset.id);
+    }
+    if (tab === 'attachments' && attachmentsFetchedForRef.current !== asset.id) {
+      void fetchLiveAttachments(asset.id);
+    }
+  }, [tab, asset.id, workspaceMode, fetchLiveHistory, fetchLiveAttachments]);
 
   const typeDefs = assetTypeAttributes[asset.objectTypeId] ?? [];
 
@@ -389,7 +490,7 @@ export const AssetDetailCard: React.FC<Props> = ({
                 className={`h-3.5 w-3.5 ${assetDetailLoading ? 'animate-spin text-accent' : ''}`}
               />
             </button>
-            {openInJiraWebUrl && (
+              {openInJiraWebUrl && (
               <button
                 type="button"
                 onClick={() => void dataService.openExternal(openInJiraWebUrl)}
@@ -399,6 +500,15 @@ export const AssetDetailCard: React.FC<Props> = ({
                 <ExternalLink className="h-3.5 w-3.5" />
               </button>
             )}
+            <button
+              type="button"
+              disabled={deletingAsset}
+              onClick={() => setConfirmDeleteOpen(true)}
+              title="Delete asset object"
+              className="rounded-md border border-subtle bg-elevated p-1.5 text-txt-muted hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
             {embeddedInTab ? (
               <>
                 {onOpenInCmdb && (
@@ -562,7 +672,7 @@ export const AssetDetailCard: React.FC<Props> = ({
         )}
 
         {/* Card Section Tabs */}
-        <div className="grid grid-cols-3 gap-1 rounded-xl border border-subtle bg-canvas p-0.5 text-[11px]">
+        <div className="grid grid-cols-5 gap-0.5 rounded-xl border border-subtle bg-canvas p-0.5 text-[10.5px]">
           <button
             type="button"
             onClick={() => setTab('attributes')}
@@ -572,8 +682,8 @@ export const AssetDetailCard: React.FC<Props> = ({
                 : 'text-txt-secondary hover:text-txt-primary'
             }`}
           >
-            <Database className="h-3 w-3" />
-            Attributes ({populatedCount}/{mergedRows.length})
+            <Database className="h-3 w-3 shrink-0" />
+            <span className="truncate">Attrs ({populatedCount}/{mergedRows.length})</span>
           </button>
           <button
             type="button"
@@ -584,8 +694,8 @@ export const AssetDetailCard: React.FC<Props> = ({
                 : 'text-txt-secondary hover:text-txt-primary'
             }`}
           >
-            <GitBranch className="h-3 w-3" />
-            Refs ({asset.references.length})
+            <GitBranch className="h-3 w-3 shrink-0" />
+            <span className="truncate">Refs ({asset.references.length})</span>
           </button>
           <button
             type="button"
@@ -596,8 +706,34 @@ export const AssetDetailCard: React.FC<Props> = ({
                 : 'text-txt-secondary hover:text-txt-primary'
             }`}
           >
-            <Ticket className="h-3 w-3" />
-            Issues ({connectedIssues.length || asset.connectedIssueKeys.length})
+            <Ticket className="h-3 w-3 shrink-0" />
+            <span className="truncate">
+              Issues ({connectedIssues.length || asset.connectedIssueKeys.length})
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('history')}
+            className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-medium transition-colors ${
+              tab === 'history'
+                ? 'bg-accent text-white'
+                : 'text-txt-secondary hover:text-txt-primary'
+            }`}
+          >
+            <History className="h-3 w-3 shrink-0" />
+            <span className="truncate">History</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('attachments')}
+            className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-medium transition-colors ${
+              tab === 'attachments'
+                ? 'bg-accent text-white'
+                : 'text-txt-secondary hover:text-txt-primary'
+            }`}
+          >
+            <Paperclip className="h-3 w-3 shrink-0" />
+            <span className="truncate">Files</span>
           </button>
         </div>
       </div>
@@ -735,27 +871,21 @@ export const AssetDetailCard: React.FC<Props> = ({
                               ))}
                             </select>
                           ) : row.def.kind === 'user' ? (
-                            <select
-                              autoFocus
-                              value={editUserAccountId}
-                              onChange={(e) => {
-                                setEditUserAccountId(e.target.value);
-                                const u = users.find((x) => x.accountId === e.target.value);
+                            <UserPicker
+                              selectedAccountId={editUserAccountId || undefined}
+                              users={users}
+                              allowUnassigned
+                              unassignedLabel="Unassigned"
+                              onSearchRemote={workspaceMode === 'live' ? searchAllUsers : undefined}
+                              onSelect={(u) => {
+                                setEditUserAccountId(u?.accountId ?? '');
                                 void commitInlineEdit(
                                   row.def,
                                   u ? u.displayName : '',
                                   u ? u.accountId : ''
                                 );
                               }}
-                              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none"
-                            >
-                              <option value="">Unassigned</option>
-                              {users.map((u) => (
-                                <option key={u.accountId} value={u.accountId}>
-                                  {u.displayName}
-                                </option>
-                              ))}
-                            </select>
+                            />
                           ) : row.def.kind === 'reference' ? (
                             <div className="space-y-1.5">
                               {row.def.multiValue && editRefSelection.length > 0 && (
@@ -1039,57 +1169,67 @@ export const AssetDetailCard: React.FC<Props> = ({
                         </div>
                       ) : (
                         <div className="group flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            disabled={!row.def.editable}
-                            onClick={() => beginInlineEdit(row)}
-                            className={`flex-1 min-w-0 text-left rounded-md px-1.5 py-1 -mx-1.5 transition-colors ${
-                              row.def.editable
-                                ? 'hover:bg-hover cursor-pointer'
-                                : 'cursor-default'
-                            }`}
-                          >
-                            {row.isEmpty ? (
-                              <span className="text-xs italic text-txt-muted group-hover:text-accent">
-                                {row.def.editable ? 'Add value...' : '—'}
-                              </span>
-                            ) : row.def.kind === 'status' ? (
-                              <AssetStatusBadge
-                                status={
-                                  row.value === 'Degraded' ||
-                                  row.value === 'Maintenance' ||
-                                  row.value === 'Retired'
-                                    ? row.value
-                                    : 'Operational'
-                                }
-                              />
-                            ) : row.def.kind === 'reference' &&
-                              ((row.refObjects && row.refObjects.length > 0) ||
-                                row.refObjectId) ? (
-                              row.refObjects && row.refObjects.length > 1 ? (
-                                <span className="flex flex-wrap gap-1">
-                                  {row.refObjects.map((refObj) => (
-                                    <span
-                                      key={refObj.id}
-                                      className="inline-flex items-center gap-1 rounded bg-accent-subtle/60 px-1.5 py-0.5 text-[11px] font-medium text-accent"
-                                    >
-                                      <Link2 className="h-2.5 w-2.5 shrink-0" />
-                                      <span>{refObj.label}</span>
-                                    </span>
-                                  ))}
-                                </span>
+                          {row.def.kind === 'reference' &&
+                          !row.isEmpty &&
+                          ((row.refObjects && row.refObjects.length > 0) || row.refObjectId) ? (
+                            <div className="flex flex-1 min-w-0 flex-wrap gap-1 py-0.5">
+                              {row.refObjects && row.refObjects.length > 0 ? (
+                                row.refObjects.map((refObj) => (
+                                  <button
+                                    key={refObj.id}
+                                    type="button"
+                                    onClick={() => onSelectAsset(refObj.id)}
+                                    title={`Inspect ${refObj.label}`}
+                                    className="inline-flex items-center gap-1 rounded bg-accent-subtle/60 px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-accent/20 transition-colors"
+                                  >
+                                    <Link2 className="h-2.5 w-2.5 shrink-0" />
+                                    <span className="truncate max-w-[180px]">{refObj.label}</span>
+                                  </button>
+                                ))
                               ) : (
-                                <span className="inline-flex items-center gap-1 text-xs font-medium text-accent">
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectAsset(row.refObjectId!)}
+                                  title={`Inspect ${row.value}`}
+                                  className="inline-flex items-center gap-1 rounded bg-accent-subtle/60 px-1.5 py-0.5 text-xs font-medium text-accent hover:bg-accent/20 transition-colors"
+                                >
                                   <Link2 className="h-3 w-3 shrink-0" />
-                                  <span>{row.value}</span>
+                                  <span className="truncate">{row.value}</span>
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!row.def.editable}
+                              onClick={() => beginInlineEdit(row)}
+                              className={`flex-1 min-w-0 text-left rounded-md px-1.5 py-1 -mx-1.5 transition-colors ${
+                                row.def.editable
+                                  ? 'hover:bg-hover cursor-pointer'
+                                  : 'cursor-default'
+                              }`}
+                            >
+                              {row.isEmpty ? (
+                                <span className="text-xs italic text-txt-muted group-hover:text-accent">
+                                  {row.def.editable ? 'Add value...' : '—'}
                                 </span>
-                              )
-                            ) : (
-                              <span className="block break-words text-xs font-medium text-txt-primary">
-                                {row.value}
-                              </span>
-                            )}
-                          </button>
+                              ) : row.def.kind === 'status' ? (
+                                <AssetStatusBadge
+                                  status={
+                                    row.value === 'Degraded' ||
+                                    row.value === 'Maintenance' ||
+                                    row.value === 'Retired'
+                                      ? row.value
+                                      : 'Operational'
+                                  }
+                                />
+                              ) : (
+                                <span className="block break-words text-xs font-medium text-txt-primary">
+                                  {row.value}
+                                </span>
+                              )}
+                            </button>
+                          )}
 
                           {row.def.kind === 'url' && !row.isEmpty && (
                             <button
@@ -1130,14 +1270,17 @@ export const AssetDetailCard: React.FC<Props> = ({
               </p>
             ) : (
               asset.references.map((ref, idx) => {
-                const target = assetObjects.find((o) => o.id === ref.targetObjectId);
+                const target =
+                  assetObjects.find((o) => o.id === ref.targetObjectId) ??
+                  inspectedAssetById[ref.targetObjectId];
                 const displayKey = target?.objectKey ?? ref.targetKey ?? `#${ref.targetObjectId}`;
                 const displayLabel = target?.label ?? ref.targetLabel ?? ref.targetObjectId;
-                return target ? (
+                return (
                   <button
                     key={`${ref.targetObjectId}-${idx}`}
                     type="button"
-                    onClick={() => onSelectAsset(target.id)}
+                    onClick={() => onSelectAsset(ref.targetObjectId)}
+                    title={target ? `Open ${displayKey}` : `Load and inspect ${displayKey}`}
                     className="flex w-full items-center justify-between rounded-xl border border-subtle bg-surface px-3 py-2.5 text-left hover:border-accent/40 transition-colors"
                   >
                     <div className="min-w-0 pr-2">
@@ -1151,26 +1294,15 @@ export const AssetDetailCard: React.FC<Props> = ({
                         {displayLabel}
                       </div>
                     </div>
-                    <ArrowRight className="h-3.5 w-3.5 text-txt-muted shrink-0" />
-                  </button>
-                ) : (
-                  <div
-                    key={`${ref.targetObjectId}-${idx}`}
-                    className="flex w-full items-center justify-between rounded-xl border border-subtle bg-surface px-3 py-2.5 text-left"
-                  >
-                    <div className="min-w-0 pr-2">
-                      <div className="text-[10px] uppercase tracking-wider text-txt-muted">
-                        {ref.direction === 'outbound'
-                          ? `→ ${ref.label}`
-                          : `← ${ref.label} (Impacted)`}
-                      </div>
-                      <div className="truncate text-xs font-medium text-txt-primary mt-0.5">
-                        <span className="font-mono text-accent mr-1.5">{displayKey}</span>
-                        {displayLabel}
-                      </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!target && workspaceMode === 'live' && (
+                        <span className="rounded border border-subtle bg-canvas px-1.5 py-0.5 text-[10px] text-txt-muted">
+                          Fetch
+                        </span>
+                      )}
+                      <ArrowRight className="h-3.5 w-3.5 text-txt-muted" />
                     </div>
-                    <Link2 className="h-3.5 w-3.5 text-txt-muted shrink-0" />
-                  </div>
+                  </button>
                 );
               })
             )}
@@ -1185,13 +1317,18 @@ export const AssetDetailCard: React.FC<Props> = ({
               </span>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const defaultIncidentProject =
+                    serviceDesks[0]?.projectKey ??
+                    projects.find((p) => p.projectTypeKey === 'service_desk')?.key ??
+                    projects[0]?.key ??
+                    'ITSD';
                   openCreateIssueModal({
-                    projectKey: 'ITSD',
+                    projectKey: defaultIncidentProject,
                     issueType: 'Incident',
                     linkedAssetIds: [asset.id],
-                  })
-                }
+                  });
+                }}
                 className="rounded-lg bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-accent-hover"
               >
                 + Log Incident
@@ -1239,7 +1376,175 @@ export const AssetDetailCard: React.FC<Props> = ({
             )}
           </div>
         )}
+
+        {tab === 'history' && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-txt-secondary">Attribute Audit Trail</span>
+              {workspaceMode === 'live' && (
+                <button
+                  type="button"
+                  disabled={historyLoading}
+                  onClick={() => void fetchLiveHistory(asset.id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-subtle bg-surface px-2 py-1 text-[11px] text-txt-secondary hover:text-txt-primary disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${historyLoading ? 'animate-spin text-accent' : ''}`} />
+                  Refresh
+                </button>
+              )}
+            </div>
+
+            {workspaceMode === 'live' && historyLoading && historyEntries.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-txt-muted">
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                Loading asset history...
+              </div>
+            ) : workspaceMode === 'live' && historyError ? (
+              <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+                <span className="truncate">{historyError}</span>
+                <button
+                  type="button"
+                  onClick={() => void fetchLiveHistory(asset.id)}
+                  className="shrink-0 rounded border border-rose-500/40 px-2 py-0.5 text-[11px] font-medium hover:bg-rose-500/15"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (workspaceMode === 'live' ? historyEntries : asset.history ?? []).length === 0 ? (
+              <p className="py-8 text-center text-xs text-txt-muted">
+                {workspaceMode === 'live'
+                  ? 'No recorded history events returned for this asset.'
+                  : 'Edit any attribute inline to record audit history changes here.'}
+              </p>
+            ) : (
+              <div className="divide-y divide-subtle rounded-xl border border-subtle bg-surface overflow-hidden">
+                {(workspaceMode === 'live' ? historyEntries : asset.history ?? []).map((entry) => (
+                  <div key={entry.id} className="px-3 py-2.5 space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-txt-primary">{entry.actorName}</span>
+                      <span className="text-[10px] text-txt-muted">
+                        {formatRelativeTime(entry.created)}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-txt-secondary">
+                      <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] border border-subtle mr-1.5">
+                        {entry.affectedAttribute}
+                      </span>
+                      {entry.oldValue && (
+                        <>
+                          <span className="line-through text-txt-muted">{entry.oldValue}</span>
+                          <span className="mx-1 text-txt-muted">→</span>
+                        </>
+                      )}
+                      <span className="font-medium text-txt-primary">
+                        {entry.newValue || '(cleared)'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'attachments' && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-txt-secondary">Asset Attachments</span>
+              {workspaceMode === 'live' && (
+                <button
+                  type="button"
+                  disabled={attachmentsLoading}
+                  onClick={() => void fetchLiveAttachments(asset.id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-subtle bg-surface px-2 py-1 text-[11px] text-txt-secondary hover:text-txt-primary disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${attachmentsLoading ? 'animate-spin text-accent' : ''}`}
+                  />
+                  Refresh
+                </button>
+              )}
+            </div>
+
+            {workspaceMode === 'live' && attachmentsLoading && attachments.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-txt-muted">
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                Loading asset attachments...
+              </div>
+            ) : workspaceMode === 'live' && attachmentsError ? (
+              <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+                <span className="truncate">{attachmentsError}</span>
+                <button
+                  type="button"
+                  onClick={() => void fetchLiveAttachments(asset.id)}
+                  className="shrink-0 rounded border border-rose-500/40 px-2 py-0.5 text-[11px] font-medium hover:bg-rose-500/15"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (workspaceMode === 'live' ? attachments : asset.attachments ?? []).length === 0 ? (
+              <p className="py-8 text-center text-xs text-txt-muted">
+                No attachments stored on this asset object.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {(workspaceMode === 'live' ? attachments : asset.attachments ?? []).map((att) => (
+                  <div
+                    key={att.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-subtle bg-surface px-3 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-txt-primary">{att.filename}</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-txt-muted">
+                        {att.size !== undefined && <span>{formatFileSize(att.size)}</span>}
+                        {att.authorName && <span>{att.authorName}</span>}
+                        {att.created && <span>{formatRelativeTime(att.created)}</span>}
+                      </div>
+                      {att.comment && (
+                        <p className="mt-1 text-[11px] text-txt-secondary truncate">{att.comment}</p>
+                      )}
+                    </div>
+                    {att.url && (
+                      <button
+                        type="button"
+                        onClick={() => void dataService.openExternal(att.url!)}
+                        title="Open attachment"
+                        className="inline-flex items-center gap-1 rounded-md border border-subtle bg-elevated px-2 py-1 text-[11px] font-medium text-accent hover:border-accent/40 shrink-0"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        Open
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        tone="danger"
+        title={`Delete ${asset.objectKey}?`}
+        description={
+          workspaceMode === 'live'
+            ? `"${asset.label}" will be permanently deleted from Jira Cloud Assets CMDB.`
+            : `"${asset.label}" will be permanently deleted from the CMDB workspace.`
+        }
+        confirmLabel="Delete Asset"
+        onCancel={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => {
+          setConfirmDeleteOpen(false);
+          setDeletingAsset(true);
+          void deleteAssetObject(asset.id).then((ok) => {
+            setDeletingAsset(false);
+            if (ok && embeddedInTab && onCloseTab) {
+              onCloseTab();
+            }
+          });
+        }}
+      />
     </aside>
   );
 };

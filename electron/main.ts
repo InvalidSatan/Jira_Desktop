@@ -1310,6 +1310,57 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    'jira:deleteAssetObject',
+    async (_event, objectId: string, workspaceId?: string) => {
+      try {
+        const { client, connection } = getLiveClient();
+        const wsId = workspaceId || connection.assetsWorkspaceId;
+        if (!wsId) return { ok: false, error: 'No Assets Workspace ID configured.' };
+        await client.deleteAssetObject(wsId, objectId);
+        return { ok: true };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Delete asset failed.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:getAssetHistory',
+    async (_event, objectId: string, workspaceId?: string) => {
+      try {
+        const { client, connection } = getLiveClient();
+        const wsId = workspaceId || connection.assetsWorkspaceId;
+        if (!wsId) return { ok: false, entries: [], error: 'No Assets Workspace ID configured.' };
+        const entries = await client.getAssetHistory(wsId, objectId);
+        return { ok: true, entries };
+      } catch (err: any) {
+        return { ok: false, entries: [], error: err?.message ?? 'Failed to fetch asset history.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:getAssetAttachments',
+    async (_event, objectId: string, workspaceId?: string) => {
+      try {
+        const { client, connection } = getLiveClient();
+        const wsId = workspaceId || connection.assetsWorkspaceId;
+        if (!wsId) {
+          return { ok: false, attachments: [], error: 'No Assets Workspace ID configured.' };
+        }
+        const attachments = await client.getAssetAttachments(wsId, objectId);
+        return { ok: true, attachments };
+      } catch (err: any) {
+        return {
+          ok: false,
+          attachments: [],
+          error: err?.message ?? 'Failed to fetch asset attachments.',
+        };
+      }
+    }
+  );
+
+  ipcMain.handle(
     'jira:pollUpdates',
     async (_event, req: LiveWatchPollRequest) => {
       try {

@@ -5,6 +5,8 @@ import type {
   AdfDocument,
   AppConfigSnapshot,
   AppPreferences,
+  AssetAttachment,
+  AssetHistoryEntry,
   AssetObject,
   AssetReferenceSearchRequest,
   AssetReferenceSearchResponse,
@@ -858,6 +860,33 @@ export const dataService = {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
     return bridge.jira.updateAssetObject(objectId, patch, workspaceId);
+  },
+
+  async deleteAssetObjectLive(
+    objectId: string,
+    workspaceId?: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.deleteAssetObject(objectId, workspaceId);
+  },
+
+  async getAssetHistoryLive(
+    objectId: string,
+    workspaceId?: string
+  ): Promise<{ ok: boolean; entries: AssetHistoryEntry[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, entries: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.getAssetHistory(objectId, workspaceId);
+  },
+
+  async getAssetAttachmentsLive(
+    objectId: string,
+    workspaceId?: string
+  ): Promise<{ ok: boolean; attachments: AssetAttachment[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, attachments: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.getAssetAttachments(objectId, workspaceId);
   },
 
   async openExternal(url: string): Promise<void> {
