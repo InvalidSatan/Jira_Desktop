@@ -1298,19 +1298,8 @@ export class JiraCloudClient {
     };
   }
 
-  async searchIssuesPage(
-    jql: string,
-    maxResults = 100,
-    currentAccountId?: string,
-    initialPageToken?: string
-  ): Promise<{ issues: Issue[]; nextPageToken?: string; isLast: boolean }> {
-    const df = await this.ensureDiscoveredFields();
-    const collected: Issue[] = [];
-    let nextPageToken: string | undefined = initialPageToken;
-    let isLast = true;
-    let guard = 0;
-    const boundedJql = ensureBoundedJql(jql);
-    const dynamicFields = Array.from(
+  private getDefaultIssueFields(df: DiscoveredJiraFields): string[] {
+    return Array.from(
       new Set([
         'summary',
         'description',
@@ -1344,6 +1333,21 @@ export class JiraCloudClient {
         ...df.assetFieldIds,
       ])
     );
+  }
+
+  async searchIssuesPage(
+    jql: string,
+    maxResults = 100,
+    currentAccountId?: string,
+    initialPageToken?: string
+  ): Promise<{ issues: Issue[]; nextPageToken?: string; isLast: boolean }> {
+    const df = await this.ensureDiscoveredFields();
+    const collected: Issue[] = [];
+    let nextPageToken: string | undefined = initialPageToken;
+    let isLast = true;
+    let guard = 0;
+    const boundedJql = ensureBoundedJql(jql);
+    const dynamicFields = this.getDefaultIssueFields(df);
 
     do {
       const body: Record<string, unknown> = {
@@ -2239,6 +2243,122 @@ export class JiraCloudClient {
       endDate: updated.endDate ? String(updated.endDate) : undefined,
       boardId: String(updated.originBoardId ?? existing.originBoardId ?? ''),
     };
+  }
+
+  async getBoardIssues(
+    boardId: string,
+    activeSprintId?: string,
+    maxResults = 200
+  ): Promise<Issue[]> {
+    const df = await this.ensureDiscoveredFields();
+    if (!this.cachedAccountId) {
+      try {
+        const meRaw = await this.requestSite<any>('/rest/api/3/myself');
+        const me = mapUser(meRaw);
+        if (me?.accountId) {
+          this.cachedAccountId = me.accountId;
+        }
+      } catch {
+        // optional fallback
+      }
+    }
+
+    const fieldsParam = encodeURIComponent(this.getDefaultIssueFields(df).join(','));
+    const safeBoard = encodeURIComponent(boardId);
+    const safeSprint = activeSprintId ? encodeURIComponent(activeSprintId) : null;
+
+    const fetchPages = async (useSprintEndpoint: boolean): Promise<Issue[]> => {
+      const collected: Issue[] = [];
+      const seenKeys = new Set<string>();
+      let startAt = 0;
+      let guard = 0;
+      let isLast = false;
+
+      do {
+        const limit = Math.min(50, Math.max(1, maxResults - collected.length));
+        const basePath =
+          useSprintEndpoint && safeSprint
+            ? `/rest/agile/1.0/board/${safeBoard}/sprint/${safeSprint}/issue`
+            : `/rest/agile/1.0/board/${safeBoard}/issue`;
+        const resp = await this.requestSite<{
+          issues?: any[];
+          total?: number;
+          isLast?: boolean;
+        }>(`${basePath}?startAt=${startAt}&maxResults=${limit}&fields=${fieldsParam}`);
+
+        const rawIssues = Array.isArray(resp.issues) ? resp.issues : [];
+        for (const item of rawIssues) {
+          const normalized = this.normalizeIssue(item, this.cachedAccountId);
+          if (!seenKeys.has(normalized.key)) {
+            seenKeys.add(normalized.key);
+            collected.push(normalized);
+          }
+        }
+
+        const total = typeof resp.total === 'number' ? resp.total : undefined;
+        isLast =
+          Boolean(resp.isLast) ||
+          rawIssues.length < limit ||
+          (total !== undefined && startAt + rawIssues.length >= total) ||
+          rawIssues.length === 0;
+        startAt += rawIssues.length;
+        guard += 1;
+      } while (!isLast && collected.length < maxResults && guard < 4);
+
+      return collected;
+    };
+
+    if (safeSprint) {
+      try {
+        return await fetchPages(true);
+      } catch (err: any) {
+        const status = err?.status;
+        const msg = String(err?.message ?? '');
+        if (status === 400 || status === 404 || /HTTP 40[04]/i.test(msg)) {
+          return fetchPages(false);
+        }
+        throw err;
+      }
+    }
+
+    return fetchPages(false);
+  }
+
+  async createSavedFilter(input: {
+    name: string;
+    jql: string;
+    description?: string;
+    favourite?: boolean;
+  }): Promise<SavedFilter> {
+    const created = await this.requestSite<any>('/rest/api/3/filter', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: input.name,
+        jql: input.jql,
+        ...(input.description ? { description: input.description } : {}),
+        favourite: input.favourite ?? true,
+      }),
+    });
+    return {
+      id: String(created.id),
+      name: String(created.name ?? input.name),
+      jql: String(created.jql ?? input.jql),
+      favorite: created.favourite !== undefined ? Boolean(created.favourite) : (input.favourite ?? true),
+      description: created.description ? String(created.description) : input.description,
+    };
+  }
+
+  async setFilterFavourite(filterId: string, favourite: boolean): Promise<void> {
+    const encodedId = encodeURIComponent(filterId);
+    await this.requestSite(`/rest/api/3/filter/${encodedId}/favourite`, {
+      method: favourite ? 'PUT' : 'DELETE',
+    });
+  }
+
+  async deleteSavedFilter(filterId: string): Promise<void> {
+    await this.requestSite(`/rest/api/3/filter/${encodeURIComponent(filterId)}`, {
+      method: 'DELETE',
+    });
   }
 
   async createSubtask(

@@ -628,6 +628,42 @@ export const dataService = {
     return bridge.jira.updateSprint(sprintId, patch);
   },
 
+  async getBoardIssuesLive(
+    boardId: string,
+    activeSprintId?: string,
+    maxResults = 200
+  ): Promise<{ ok: boolean; issues: Issue[]; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, issues: [], error: 'Not in Electron runtime.' };
+    return bridge.jira.getBoardIssues(boardId, activeSprintId, maxResults);
+  },
+
+  async createFilterLive(input: {
+    name: string;
+    jql: string;
+    description?: string;
+    favourite?: boolean;
+  }): Promise<{ ok: boolean; filter?: SavedFilter; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.createFilter(input);
+  },
+
+  async setFilterFavouriteLive(
+    filterId: string,
+    favourite: boolean
+  ): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.setFilterFavourite(filterId, favourite);
+  },
+
+  async deleteFilterLive(filterId: string): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge) return { ok: false, error: 'Not in Electron runtime.' };
+    return bridge.jira.deleteFilter(filterId);
+  },
+
   async createSubtaskLive(
     parentKey: string,
     projectKey: string,

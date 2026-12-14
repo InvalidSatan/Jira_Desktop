@@ -133,7 +133,13 @@ interface AppState {
     { issueKeys: string[]; total: number; isLastPage: boolean; loadedAt: string }
   >;
   queueIssuesLoading: boolean;
+  queueIssuesLoadingMore: boolean;
   queuesRefreshing: boolean;
+  boardIssueKeysByBoardId: Record<
+    string,
+    { issueKeys: string[]; activeSprintId?: string; loadedAt: string }
+  >;
+  boardIssuesLoading: boolean;
   assetSchemas: AssetSchema[];
   assetObjectTypes: AssetObjectType[];
   assetObjects: AssetObject[];
@@ -264,13 +270,24 @@ interface AppState {
     patch: { status?: IssueStatus; priority?: PriorityName; assignee?: UserRef | undefined }
   ) => Promise<void>;
   answerApproval: (issueKey: string, approvalId: string, decision: 'approve' | 'decline') => Promise<void>;
-  loadLiveQueueIssues: (serviceDeskId: string, queueId: string) => Promise<void>;
+  loadLiveQueueIssues: (serviceDeskId: string, queueId: string, append?: boolean) => Promise<void>;
   refreshLiveQueues: (serviceDeskId?: string) => Promise<void>;
+  loadLiveBoardIssues: (boardId: string, activeSprintId?: string) => Promise<void>;
 
   // Agile sprint actions
+  createSprint: (input: {
+    boardId: string;
+    name: string;
+    goal?: string;
+    startDate?: string;
+    endDate?: string;
+  }) => Promise<Sprint | null>;
   moveIssueToSprint: (issueKey: string, sprintId: string | undefined) => Promise<void>;
-  startSprint: (sprintId: string) => Promise<void>;
-  completeSprint: (sprintId: string) => Promise<void>;
+  startSprint: (
+    sprintId: string,
+    options?: { name?: string; goal?: string; startDate?: string; endDate?: string }
+  ) => Promise<void>;
+  completeSprint: (sprintId: string, moveIncompleteToSprintId?: string | null) => Promise<void>;
 
   // Assets CMDB actions
   createAssetObject: (input: CreateAssetInput) => Promise<AssetObject | null>;
@@ -307,7 +324,16 @@ interface AppState {
   toggleAssetSearchFavorite: (id: string) => void;
   deleteAssetSearch: (id: string) => void;
   loadEpicChildrenLive: (epicKey: string) => Promise<void>;
-  runLiveJqlSearch: (jql: string) => Promise<{ ok: boolean; issues: Issue[]; error?: string }>;
+  runLiveJqlSearch: (
+    jql: string,
+    nextPageToken?: string
+  ) => Promise<{
+    ok: boolean;
+    issues: Issue[];
+    nextPageToken?: string;
+    isLast?: boolean;
+    error?: string;
+  }>;
 
   // Dashboard Importer actions
   setActiveDashboardId: (dashboardId: string) => void;
@@ -321,9 +347,9 @@ interface AppState {
   removeImportedDashboard: (dashboardId: string) => void;
 
   // Filters
-  saveFilter: (name: string, jql: string, description?: string) => void;
-  toggleFilterFavorite: (filterId: string) => void;
-  deleteFilter: (filterId: string) => void;
+  saveFilter: (name: string, jql: string, description?: string) => Promise<void>;
+  toggleFilterFavorite: (filterId: string) => Promise<void>;
+  deleteFilter: (filterId: string) => Promise<void>;
 
   // Timer
   startTimer: (issueKey: string) => void;
@@ -537,6 +563,7 @@ const initialDemo = createDemoDataset();
 let issueLoadSeq = 0;
 let issueFullSeq = 0;
 let queueLoadSeq = 0;
+let boardLoadSeq = 0;
 let assetScopeSeq = 0;
 let assetDetailSeq = 0;
 
@@ -562,7 +589,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   queues: initialDemo.queues,
   queueIssuesByQueueId: {},
   queueIssuesLoading: false,
+  queueIssuesLoadingMore: false,
   queuesRefreshing: false,
+  boardIssueKeysByBoardId: {},
+  boardIssuesLoading: false,
   assetSchemas: initialDemo.assetSchemas,
   assetObjectTypes: initialDemo.assetObjectTypes,
   assetObjects: initialDemo.assetObjects,
@@ -628,7 +658,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       queues: isLiveStart ? [] : recomputeQueueCounts(demo.queues, demo.issues),
       queueIssuesByQueueId: {},
       queueIssuesLoading: false,
+      queueIssuesLoadingMore: false,
       queuesRefreshing: false,
+      boardIssueKeysByBoardId: {},
+      boardIssuesLoading: false,
       assetSchemas: isLiveStart ? [] : demo.assetSchemas,
       assetObjectTypes: isLiveStart ? [] : demo.assetObjectTypes,
       assetObjects: isLiveStart ? [] : demo.assetObjects,
@@ -1603,9 +1636,24 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().pushToast({ type: 'error', title: 'Create issue failed', description: res.error });
         return null;
       }
-      set((s) => ({
-        issues: [res.issue!, ...s.issues],
-      }));
+      set((s) => {
+        const nextBoardsMap = { ...s.boardIssueKeysByBoardId };
+        for (const [bId, entry] of Object.entries(nextBoardsMap)) {
+          const boardObj = s.boards.find((b) => b.id === bId);
+          const sprintMatch = input.sprintId && entry.activeSprintId === input.sprintId;
+          const projectMatch = !entry.activeSprintId && boardObj?.projectKey === res.issue!.projectKey;
+          if ((sprintMatch || projectMatch) && !entry.issueKeys.includes(res.issue!.key)) {
+            nextBoardsMap[bId] = {
+              ...entry,
+              issueKeys: [res.issue!.key, ...entry.issueKeys],
+            };
+          }
+        }
+        return {
+          issues: [res.issue!, ...s.issues],
+          boardIssueKeysByBoardId: nextBoardsMap,
+        };
+      });
       void get().refreshLiveQueues();
       get().pushToast({ type: 'success', title: `Created ${res.issue.key}` });
       return res.issue;
@@ -2556,14 +2604,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  loadLiveQueueIssues: async (serviceDeskId, queueId) => {
+  loadLiveQueueIssues: async (serviceDeskId, queueId, append = false) => {
     if (get().workspaceMode !== 'live' || !serviceDeskId || !queueId) return;
     const seq = ++queueLoadSeq;
-    set({ queueIssuesLoading: true });
-    const res = await dataService.getQueueIssuesLive(serviceDeskId, queueId, 100);
+    const existing = get().queueIssuesByQueueId[queueId];
+    const start = append ? existing?.issueKeys.length ?? 0 : 0;
+
+    if (append) {
+      set({ queueIssuesLoadingMore: true });
+    } else {
+      set({ queueIssuesLoading: true, queueIssuesLoadingMore: false });
+    }
+
+    const res = await dataService.getQueueIssuesLive(
+      serviceDeskId,
+      queueId,
+      append ? 50 : 100,
+      start
+    );
     if (seq !== queueLoadSeq || get().workspaceMode !== 'live') return;
     if (!res.ok) {
-      set({ queueIssuesLoading: false });
+      set({ queueIssuesLoading: false, queueIssuesLoadingMore: false });
       get().pushToast({
         type: 'warning',
         title: 'Queue load warning',
@@ -2572,23 +2633,63 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
-    const issueKeys = res.issues.map((i) => i.key);
+    const fetchedKeys = res.issues.map((i) => i.key);
+    const loadedAt = new Date().toISOString();
+    set((s) => {
+      const prevKeys = append ? s.queueIssuesByQueueId[queueId]?.issueKeys ?? [] : [];
+      const seen = new Set(prevKeys);
+      const mergedKeys = append
+        ? [...prevKeys, ...fetchedKeys.filter((k) => !seen.has(k))]
+        : fetchedKeys;
+      const total = Math.max(res.total, mergedKeys.length);
+      const isLastPage = res.isLastPage || (append && res.issues.length === 0);
+
+      return {
+        queueIssuesLoading: false,
+        queueIssuesLoadingMore: false,
+        issues: mergeIssuesByKey(s.issues, res.issues),
+        queueIssuesByQueueId: {
+          ...s.queueIssuesByQueueId,
+          [queueId]: {
+            issueKeys: mergedKeys,
+            total,
+            isLastPage,
+            loadedAt,
+          },
+        },
+        queues: s.queues.map((q) => (q.id === queueId ? { ...q, issueCount: total } : q)),
+      };
+    });
+  },
+
+  loadLiveBoardIssues: async (boardId, activeSprintId) => {
+    if (get().workspaceMode !== 'live' || !boardId) return;
+    const seq = ++boardLoadSeq;
+    set({ boardIssuesLoading: true });
+    const res = await dataService.getBoardIssuesLive(boardId, activeSprintId, 200);
+    if (seq !== boardLoadSeq || get().workspaceMode !== 'live') return;
+    if (!res.ok) {
+      set({ boardIssuesLoading: false });
+      get().pushToast({
+        type: 'warning',
+        title: 'Board load warning',
+        description: res.error || 'Could not load board issues from Jira Cloud.',
+      });
+      return;
+    }
+
     const loadedAt = new Date().toISOString();
     set((s) => ({
-      queueIssuesLoading: false,
+      boardIssuesLoading: false,
       issues: mergeIssuesByKey(s.issues, res.issues),
-      queueIssuesByQueueId: {
-        ...s.queueIssuesByQueueId,
-        [queueId]: {
-          issueKeys,
-          total: res.total,
-          isLastPage: res.isLastPage,
+      boardIssueKeysByBoardId: {
+        ...s.boardIssueKeysByBoardId,
+        [boardId]: {
+          issueKeys: res.issues.map((i) => i.key),
+          activeSprintId,
           loadedAt,
         },
       },
-      queues: s.queues.map((q) =>
-        q.id === queueId ? { ...q, issueCount: res.total } : q
-      ),
     }));
   },
 
@@ -2609,6 +2710,46 @@ export const useAppStore = create<AppState>((set, get) => ({
           ]
         : res.queues,
     }));
+  },
+
+  createSprint: async (input) => {
+    const trimmedName = input.name.trim();
+    if (!trimmedName || !input.boardId) return null;
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.createSprintLive({
+        boardId: input.boardId,
+        name: trimmedName,
+        goal: input.goal?.trim() || undefined,
+        startDate: input.startDate || undefined,
+        endDate: input.endDate || undefined,
+      });
+      if (!res.ok || !res.sprint) {
+        get().pushToast({ type: 'error', title: 'Create sprint failed', description: res.error });
+        return null;
+      }
+      set((s) => ({
+        sprints: [...s.sprints, res.sprint!],
+      }));
+      get().pushToast({ type: 'success', title: `Created "${res.sprint.name}"` });
+      return res.sprint;
+    }
+
+    const newSprint: Sprint = {
+      id: `spr-${Date.now()}`,
+      name: trimmedName,
+      state: 'future',
+      goal: input.goal?.trim() || undefined,
+      startDate: input.startDate || undefined,
+      endDate: input.endDate || undefined,
+      boardId: input.boardId,
+    };
+    set((s) => ({
+      sprints: [...s.sprints, newSprint],
+    }));
+    persistIfDemo(get());
+    get().pushToast({ type: 'success', title: `Created "${newSprint.name}"` });
+    return newSprint;
   },
 
   moveIssueToSprint: async (issueKey, sprintId) => {
@@ -2646,10 +2787,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  startSprint: async (sprintId) => {
+  startSprint: async (sprintId, options) => {
     let updatedSprint: Sprint | undefined;
+    const cleanPatch = {
+      ...(options?.name?.trim() ? { name: options.name.trim() } : {}),
+      ...(options?.goal !== undefined ? { goal: options.goal.trim() || undefined } : {}),
+      ...(options?.startDate ? { startDate: options.startDate } : {}),
+      ...(options?.endDate ? { endDate: options.endDate } : {}),
+    };
+
     if (get().workspaceMode === 'live') {
-      const res = await dataService.updateSprintLive(sprintId, { state: 'active' });
+      const res = await dataService.updateSprintLive(sprintId, {
+        state: 'active',
+        ...cleanPatch,
+      });
       if (!res.ok) {
         get().pushToast({ type: 'error', title: 'Start sprint failed', description: res.error });
         return;
@@ -2659,20 +2810,24 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set((s) => ({
       sprints: s.sprints.map((sp) =>
-        sp.id === sprintId ? updatedSprint ?? { ...sp, state: 'active' } : sp
+        sp.id === sprintId ? updatedSprint ?? { ...sp, ...cleanPatch, state: 'active' } : sp
       ),
     }));
     persistIfDemo(get());
     get().pushToast({ type: 'success', title: 'Sprint started' });
   },
 
-  completeSprint: async (sprintId) => {
+  completeSprint: async (sprintId, moveIncompleteToSprintId) => {
     const state = get();
     const targetSprint = state.sprints.find((sp) => sp.id === sprintId);
     const nextFuture =
-      state.sprints.find(
-        (sp) => sp.state === 'future' && (!targetSprint || sp.boardId === targetSprint.boardId)
-      ) ?? state.sprints.find((sp) => sp.state === 'future');
+      moveIncompleteToSprintId === null
+        ? undefined
+        : typeof moveIncompleteToSprintId === 'string' && moveIncompleteToSprintId.length > 0
+        ? state.sprints.find((sp) => sp.id === moveIncompleteToSprintId && sp.id !== sprintId)
+        : state.sprints.find(
+            (sp) => sp.state === 'future' && (!targetSprint || sp.boardId === targetSprint.boardId)
+          ) ?? state.sprints.find((sp) => sp.state === 'future');
 
     const incompleteKeys = state.issues
       .filter((i) => i.sprintId === sprintId && i.status.category !== 'done')
@@ -2717,9 +2872,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().pushToast({
       type: 'success',
       title: 'Sprint completed',
-      description: nextFuture
-        ? `Incomplete issues moved to ${nextFuture.name}.`
-        : 'Incomplete issues returned to Backlog.',
+      description:
+        incompleteKeys.length === 0
+          ? 'All sprint issues were completed.'
+          : nextFuture
+          ? `Incomplete issues moved to ${nextFuture.name}.`
+          : 'Incomplete issues returned to Backlog.',
     });
   },
 
@@ -3438,18 +3596,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  runLiveJqlSearch: async (jql) => {
+  runLiveJqlSearch: async (jql, nextPageToken) => {
     if (get().workspaceMode !== 'live') {
-      return { ok: false, issues: [], error: 'Not in live mode.' };
+      return { ok: false, issues: [], isLast: true, error: 'Not in live mode.' };
     }
-    set({ isSyncing: true });
-    const res = await dataService.searchIssuesLive(jql, 100);
+    if (!nextPageToken) {
+      set({ isSyncing: true });
+    }
+    const res = await dataService.searchIssuesLive(jql, 100, nextPageToken);
     if (res.ok && res.issues.length > 0) {
       set((s) => ({
         isSyncing: false,
         issues: mergeIssuesByKey(s.issues, res.issues),
       }));
-    } else {
+    } else if (!nextPageToken) {
       set({ isSyncing: false });
     }
     if (!res.ok) {
@@ -3531,9 +3691,42 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().pushToast({ type: 'info', title: 'Removed imported dashboard' });
   },
 
-  saveFilter: (name, jql, description) => {
+  saveFilter: async (name, jql, description) => {
     const trimmed = name.trim();
     if (!trimmed) return;
+
+    if (get().workspaceMode === 'live') {
+      const res = await dataService.createFilterLive({
+        name: trimmed,
+        jql,
+        description,
+        favourite: true,
+      });
+      if (res.ok && res.filter) {
+        set((s) => ({ savedFilters: [...s.savedFilters, res.filter!] }));
+        get().pushToast({ type: 'success', title: `Saved filter "${trimmed}" to Jira Cloud` });
+        return;
+      }
+
+      const fallbackFilter: SavedFilter = {
+        id: `flt-${Date.now()}`,
+        name: trimmed,
+        jql,
+        favorite: true,
+        description,
+        isBuiltIn: false,
+      };
+      const next = [...get().savedFilters, fallbackFilter];
+      set({ savedFilters: next });
+      void dataService.saveFilters(next.filter((f) => f.id.startsWith('flt-')));
+      get().pushToast({
+        type: 'warning',
+        title: `Saved "${trimmed}" locally`,
+        description: res.error || 'Jira Cloud filter creation failed; saved in local workspace.',
+      });
+      return;
+    }
+
     const filter: SavedFilter = {
       id: `flt-${Date.now()}`,
       name: trimmed,
@@ -3545,24 +3738,56 @@ export const useAppStore = create<AppState>((set, get) => ({
     const next = [...get().savedFilters, filter];
     set({ savedFilters: next });
     persistIfDemo(get());
-    if (get().workspaceMode === 'live') {
-      void dataService.saveFilters(next.filter((f) => f.id.startsWith('flt-')));
-    }
     get().pushToast({ type: 'success', title: `Saved filter "${trimmed}"` });
   },
 
-  toggleFilterFavorite: (filterId) => {
+  toggleFilterFavorite: async (filterId) => {
+    const target = get().savedFilters.find((f) => f.id === filterId);
+    if (!target) return;
+    const nextFav = !target.favorite;
     const next = get().savedFilters.map((f) =>
-      f.id === filterId ? { ...f, favorite: !f.favorite } : f
+      f.id === filterId ? { ...f, favorite: nextFav } : f
     );
     set({ savedFilters: next });
     persistIfDemo(get());
+
     if (get().workspaceMode === 'live') {
-      void dataService.saveFilters(next.filter((f) => f.id.startsWith('flt-')));
+      if (!filterId.startsWith('flt-') && !target.isBuiltIn) {
+        const res = await dataService.setFilterFavouriteLive(filterId, nextFav);
+        if (!res.ok) {
+          set((s) => ({
+            savedFilters: s.savedFilters.map((f) =>
+              f.id === filterId ? { ...f, favorite: !nextFav } : f
+            ),
+          }));
+          get().pushToast({
+            type: 'warning',
+            title: 'Could not update Jira filter star',
+            description: res.error,
+          });
+        }
+      } else {
+        void dataService.saveFilters(next.filter((f) => f.id.startsWith('flt-')));
+      }
     }
   },
 
-  deleteFilter: (filterId) => {
+  deleteFilter: async (filterId) => {
+    const target = get().savedFilters.find((f) => f.id === filterId);
+    if (!target) return;
+
+    if (get().workspaceMode === 'live' && !filterId.startsWith('flt-') && !target.isBuiltIn) {
+      const res = await dataService.deleteFilterLive(filterId);
+      if (!res.ok) {
+        get().pushToast({
+          type: 'error',
+          title: `Failed to delete "${target.name}"`,
+          description: res.error,
+        });
+        return;
+      }
+    }
+
     const next = get().savedFilters.filter((f) => f.id !== filterId);
     set({ savedFilters: next });
     persistIfDemo(get());
@@ -3699,7 +3924,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         queues: recomputeQueueCounts(demo.queues, demo.issues),
         queueIssuesByQueueId: {},
         queueIssuesLoading: false,
+        queueIssuesLoadingMore: false,
         queuesRefreshing: false,
+        boardIssueKeysByBoardId: {},
+        boardIssuesLoading: false,
         assetSchemas: demo.assetSchemas,
         assetObjectTypes: demo.assetObjectTypes,
         assetObjects: demo.assetObjects,
@@ -3748,7 +3976,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       queues: [],
       queueIssuesByQueueId: {},
       queueIssuesLoading: false,
+      queueIssuesLoadingMore: false,
       queuesRefreshing: false,
+      boardIssueKeysByBoardId: {},
+      boardIssuesLoading: false,
       assetSchemas: [],
       assetObjectTypes: [],
       assetObjects: [],
@@ -3825,6 +4056,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       serviceDesks: [],
       queues: [],
       queueIssuesByQueueId: {},
+      queueIssuesLoading: false,
+      queueIssuesLoadingMore: false,
+      queuesRefreshing: false,
+      boardIssueKeysByBoardId: {},
+      boardIssuesLoading: false,
       assetSchemas: [],
       assetObjectTypes: [],
       assetObjects: [],
@@ -3889,12 +4125,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       const queueKeys = new Set(
         Object.values(s.queueIssuesByQueueId).flatMap((entry) => entry.issueKeys)
       );
+      const boardKeys = new Set(
+        Object.values(s.boardIssueKeysByBoardId).flatMap((entry) => entry.issueKeys)
+      );
 
       const retainedPrev = s.issues.filter(
         (i) =>
           incomingKeys.has(i.key) ||
           openTabIssueKeys.has(i.key) ||
-          queueKeys.has(i.key)
+          queueKeys.has(i.key) ||
+          boardKeys.has(i.key)
       );
       const mergedIssues = mergeIssuesByKey(retainedPrev, res.issues);
 
@@ -3954,7 +4194,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         serviceDesks: res.serviceDesks,
         queues: res.queues,
         queueIssuesLoading: false,
+        queueIssuesLoadingMore: false,
         queuesRefreshing: false,
+        boardIssuesLoading: false,
         assetSchemas: res.assetSchemas,
         assetObjectTypes: res.assetObjectTypes,
         assetObjects: nextAssetObjects,
@@ -3995,7 +4237,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       queues: recomputeQueueCounts(demo.queues, demo.issues),
       queueIssuesByQueueId: {},
       queueIssuesLoading: false,
+      queueIssuesLoadingMore: false,
       queuesRefreshing: false,
+      boardIssueKeysByBoardId: {},
+      boardIssuesLoading: false,
       assetSchemas: demo.assetSchemas,
       assetObjectTypes: demo.assetObjectTypes,
       assetObjects: demo.assetObjects,
@@ -4034,7 +4279,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       queues: recomputeQueueCounts(fresh.queues, fresh.issues),
       queueIssuesByQueueId: {},
       queueIssuesLoading: false,
+      queueIssuesLoadingMore: false,
       queuesRefreshing: false,
+      boardIssueKeysByBoardId: {},
+      boardIssuesLoading: false,
       assetSchemas: fresh.assetSchemas,
       assetObjectTypes: fresh.assetObjectTypes,
       assetObjects: fresh.assetObjects,

@@ -891,6 +891,22 @@ export interface JiraDesktopBridge {
         endDate?: string;
       }
     ) => Promise<{ ok: boolean; sprint?: Sprint; error?: string }>;
+    getBoardIssues: (
+      boardId: string,
+      activeSprintId?: string,
+      maxResults?: number
+    ) => Promise<{ ok: boolean; issues: Issue[]; error?: string }>;
+    createFilter: (input: {
+      name: string;
+      jql: string;
+      description?: string;
+      favourite?: boolean;
+    }) => Promise<{ ok: boolean; filter?: SavedFilter; error?: string }>;
+    setFilterFavourite: (
+      filterId: string,
+      favourite: boolean
+    ) => Promise<{ ok: boolean; error?: string }>;
+    deleteFilter: (filterId: string) => Promise<{ ok: boolean; error?: string }>;
     createSubtask: (
       parentKey: string,
       projectKey: string,

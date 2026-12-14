@@ -106,6 +106,14 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:createSprint', input),
     updateSprint: (sprintId, patch) =>
       ipcRenderer.invoke('jira:updateSprint', sprintId, patch),
+    getBoardIssues: (boardId, activeSprintId, maxResults) =>
+      ipcRenderer.invoke('jira:getBoardIssues', boardId, activeSprintId, maxResults),
+    createFilter: (input) =>
+      ipcRenderer.invoke('jira:createFilter', input),
+    setFilterFavourite: (filterId, favourite) =>
+      ipcRenderer.invoke('jira:setFilterFavourite', filterId, favourite),
+    deleteFilter: (filterId) =>
+      ipcRenderer.invoke('jira:deleteFilter', filterId),
     createSubtask: (parentKey, projectKey, summary) =>
       ipcRenderer.invoke('jira:createSubtask', parentKey, projectKey, summary),
     updateIssueAssets: (issueKey, fieldKey, assetIds, workspaceId) =>

@@ -915,4 +915,105 @@ describe('JiraCloudClient Phase 3 ticket operations & createmeta', () => {
     expect(fields[0]?.required).toBe(true);
     expect(fields[0]?.kind).toBe('select');
   });
+
+  it('loads paginated board issues with sprint fallback and supports saved filter CRUD', async () => {
+    const makeRawIssue = (key: string, summary: string) => ({
+      id: key,
+      key,
+      fields: {
+        summary,
+        project: { key: key.split('-')[0] },
+        status: { id: '3', name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+        priority: { name: 'High' },
+        issuetype: { name: 'Story' },
+        reporter: { accountId: 'acc-1', displayName: 'Alex' },
+        labels: [],
+        created: '2026-12-01T10:00:00.000Z',
+        updated: '2026-12-10T10:00:00.000Z',
+      },
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ accountId: 'acc-me', displayName: 'Me' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ errorMessages: ['Sprint missing on board'] }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            issues: [makeRawIssue('PLAT-10', 'Board issue 1'), makeRawIssue('OPS-4', 'Cross-project issue')],
+            total: 2,
+            isLast: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: '10444',
+            name: 'Urgent SRE',
+            jql: 'priority >= High',
+            favourite: true,
+            description: 'Critical queue',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+    });
+
+    const boardIssues = await client.getBoardIssues('7', '88');
+    expect(boardIssues.map((i) => i.key)).toEqual(['PLAT-10', 'OPS-4']);
+    expect(String(fetchMock.mock.calls[2][0])).toContain('/rest/agile/1.0/board/7/sprint/88/issue');
+    expect(String(fetchMock.mock.calls[3][0])).toContain('/rest/agile/1.0/board/7/issue');
+
+    const createdFilter = await client.createSavedFilter({
+      name: 'Urgent SRE',
+      jql: 'priority >= High',
+      description: 'Critical queue',
+    });
+    expect(createdFilter).toEqual({
+      id: '10444',
+      name: 'Urgent SRE',
+      jql: 'priority >= High',
+      favorite: true,
+      description: 'Critical queue',
+    });
+    expect(fetchMock.mock.calls[4][1]?.method).toBe('POST');
+
+    await client.setFilterFavourite('10444', false);
+    expect(fetchMock.mock.calls[5][1]?.method).toBe('DELETE');
+    expect(String(fetchMock.mock.calls[5][0])).toContain('/rest/api/3/filter/10444/favourite');
+
+    await client.setFilterFavourite('10444', true);
+    expect(fetchMock.mock.calls[6][1]?.method).toBe('PUT');
+
+    await client.deleteSavedFilter('10444');
+    expect(fetchMock.mock.calls[7][1]?.method).toBe('DELETE');
+    expect(String(fetchMock.mock.calls[7][0])).toContain('/rest/api/3/filter/10444');
+  });
 });

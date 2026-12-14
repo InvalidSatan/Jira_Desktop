@@ -992,6 +992,58 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    'jira:getBoardIssues',
+    async (_event, boardId: string, activeSprintId?: string, maxResults = 200) => {
+      try {
+        const { client } = getLiveClient();
+        const issues = await client.getBoardIssues(boardId, activeSprintId, maxResults);
+        return { ok: true, issues };
+      } catch (err: any) {
+        return { ok: false, issues: [], error: err?.message ?? 'Failed to fetch board issues.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:createFilter',
+    async (
+      _event,
+      input: { name: string; jql: string; description?: string; favourite?: boolean }
+    ) => {
+      try {
+        const { client } = getLiveClient();
+        const filter = await client.createSavedFilter(input);
+        return { ok: true, filter };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Failed to create Jira saved filter.' };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'jira:setFilterFavourite',
+    async (_event, filterId: string, favourite: boolean) => {
+      try {
+        const { client } = getLiveClient();
+        await client.setFilterFavourite(filterId, favourite);
+        return { ok: true };
+      } catch (err: any) {
+        return { ok: false, error: err?.message ?? 'Failed to update filter favourite status.' };
+      }
+    }
+  );
+
+  ipcMain.handle('jira:deleteFilter', async (_event, filterId: string) => {
+    try {
+      const { client } = getLiveClient();
+      await client.deleteSavedFilter(filterId);
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? 'Failed to delete Jira saved filter.' };
+    }
+  });
+
+  ipcMain.handle(
     'jira:createSubtask',
     async (_event, parentKey: string, projectKey: string, summary: string) => {
       try {
