@@ -218,7 +218,7 @@ describe('macOS build assets and launcher verification', () => {
       path.join(ROOT_DIR, '.github', 'workflows', 'build.yml'),
       'utf8'
     );
-    expect(workflow).toContain('permissions:\n  contents: read');
+    expect(workflow).toMatch(/permissions:\r?\n  contents: read/);
     expect(workflow).toContain('macos-latest');
     expect(workflow).toContain('npm run dist:mac');
     expect(workflow).toContain('lipo -info');
