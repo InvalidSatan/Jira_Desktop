@@ -2400,7 +2400,12 @@ function registerIpcHandlers(): void {
       try {
         const { client } = getLiveClient();
         const res = await client.pollUpdates(req);
-        return { ok: true, issues: res.issues, checkedAt: res.checkedAt };
+        return {
+          ok: true,
+          issues: res.issues,
+          checkedAt: res.checkedAt,
+          evaluatedQueueIds: res.evaluatedQueueIds,
+        };
       } catch (err: any) {
         return {
           ok: false,

@@ -1809,3 +1809,175 @@ describe('JiraCloudClient Assets status type resolution & status preservation', 
     ]);
   });
 });
+
+describe('JiraCloudClient pollUpdates queue & dashboard filtering', () => {
+  it('polls only selected dashboard gadget JQLs in selected-queues-only mode without personal queries or service desk fallback', async () => {
+    const queriedJqls: string[] = [];
+    const serviceDeskCalls: string[] = [];
+
+    const makeRaw = (key: string, summary: string) => ({
+      id: key,
+      key,
+      fields: {
+        summary,
+        status: { id: '1', name: 'Open', statusCategory: { key: 'new' } },
+        priority: { name: 'High' },
+        issuetype: { name: 'Incident' },
+        reporter: { accountId: 'u-marcus', displayName: 'Marcus' },
+        project: { key: key.split('-')[0] },
+        created: '2026-12-15T10:00:00.000Z',
+        updated: '2026-12-15T10:05:00.000Z',
+        labels: [],
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/rest/api/3/field')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/rest/api/3/myself')) {
+        return new Response(JSON.stringify({ accountId: 'acc-alex', displayName: 'Alex' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/servicedeskapi/')) {
+        serviceDeskCalls.push(url);
+        return new Response('Should not be called', { status: 500 });
+      }
+      if (url.endsWith('/rest/api/3/search/jql')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { jql?: string };
+        const jql = String(body.jql ?? '');
+        queriedJqls.push(jql);
+        if (jql.includes('project = BROKEN')) {
+          return new Response('Bad JQL', { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({
+            issues: [makeRaw('ITSD-901', 'Dashboard queue alert')],
+            isLast: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alex@acme.com',
+      apiToken: 'token-123',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const res = await client.pollUpdates({
+      sinceIso: '2026-12-15T10:00:00.000Z',
+      scopeMode: 'selected-queues-only',
+      watchedProjectKeys: [],
+      includePersonal: true,
+      watchedQueues: [
+        {
+          id: 'dash:d1:g1',
+          name: 'Incidents Gadget',
+          jql: 'project = ITSD AND issuetype = Incident ORDER BY priority DESC',
+          sourceKind: 'dashboard-gadget',
+        },
+        {
+          id: 'dash:d1:g2',
+          name: 'Broken Gadget',
+          jql: 'project = BROKEN',
+          sourceKind: 'dashboard-gadget',
+        },
+      ],
+    });
+
+    expect(queriedJqls).toHaveLength(2);
+    expect(queriedJqls.some((j) => j.includes('currentUser()'))).toBe(false);
+    expect(serviceDeskCalls).toHaveLength(0);
+    expect(res.evaluatedQueueIds).toEqual(['dash:d1:g1']);
+    expect(res.issues).toHaveLength(1);
+    expect(res.issues[0]?.queueIds).toEqual(['dash:d1:g1']);
+  });
+
+  it('polls both personal and watched dashboard queues in selected-queues mode and deduplicates queueIds', async () => {
+    const queriedJqls: string[] = [];
+
+    const sharedRaw = {
+      id: 'ITSD-902',
+      key: 'ITSD-902',
+      fields: {
+        summary: 'Shared item',
+        status: { id: '1', name: 'Open', statusCategory: { key: 'new' } },
+        priority: { name: 'High' },
+        issuetype: { name: 'Incident' },
+        assignee: { accountId: 'acc-alex', displayName: 'Alex' },
+        reporter: { accountId: 'u-marcus', displayName: 'Marcus' },
+        project: { key: 'ITSD' },
+        created: '2026-12-15T10:00:00.000Z',
+        updated: '2026-12-15T10:05:00.000Z',
+        labels: [],
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/rest/api/3/field')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/rest/api/3/myself')) {
+        return new Response(JSON.stringify({ accountId: 'acc-alex', displayName: 'Alex' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/rest/api/3/search/jql')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { jql?: string };
+        queriedJqls.push(String(body.jql ?? ''));
+        return new Response(
+          JSON.stringify({
+            issues: [sharedRaw],
+            isLast: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alex@acme.com',
+      apiToken: 'token-123',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const res = await client.pollUpdates({
+      sinceIso: '2026-12-15T10:00:00.000Z',
+      scopeMode: 'selected-queues',
+      watchedProjectKeys: [],
+      includePersonal: true,
+      watchedQueues: [
+        {
+          id: 'dash:d1:g1',
+          name: 'Incidents Gadget',
+          jql: 'project = ITSD',
+          sourceKind: 'dashboard-gadget',
+        },
+      ],
+    });
+
+    expect(queriedJqls).toHaveLength(2);
+    expect(queriedJqls.some((j) => j.includes('currentUser()'))).toBe(true);
+    expect(queriedJqls.some((j) => j.includes('(project = ITSD)'))).toBe(true);
+    expect(res.evaluatedQueueIds).toEqual(['dash:d1:g1']);
+    expect(res.issues).toHaveLength(1);
+    expect(res.issues[0]?.queueIds).toEqual(['dash:d1:g1']);
+  });
+});

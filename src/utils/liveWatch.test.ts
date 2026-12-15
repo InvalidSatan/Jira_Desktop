@@ -1,12 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import type { Issue, IssueComment, ServiceQueue, UserRef } from '../shared/types';
+import type {
+  ImportedDashboard,
+  Issue,
+  IssueComment,
+  ServiceQueue,
+  UserRef,
+} from '../shared/types';
 import {
   buildDeltaPollJql,
+  buildLiveWatchBaselineIssues,
   buildPersonalDeltaJql,
   buildQueueDeltaJql,
   DEFAULT_LIVE_WATCH,
   detectLiveWatchAlerts,
+  formatLiveWatchScopeLabel,
+  getWatchableDashboardQueues,
+  isLocallyEvaluableJql,
+  issueMatchesNotificationSource,
+  makeDashboardGadgetWatchId,
   normalizeLiveWatch,
+  parseDashboardGadgetWatchId,
   stripOrderBy,
 } from './liveWatch';
 
@@ -73,6 +86,8 @@ describe('JQL helpers for Live Watch', () => {
     expect(stripOrderBy('summary ~ "Order by priority"')).toBe(
       'summary ~ "Order by priority"'
     );
+    expect(stripOrderBy('ORDER BY updated DESC')).toBe('');
+    expect(stripOrderBy('(project = ITSD)ORDER BY created DESC')).toBe('(project = ITSD)');
   });
 
   it('builds personal, queue, and general delta poll JQL queries accurately', () => {
@@ -113,6 +128,52 @@ describe('normalizeLiveWatch', () => {
     expect(normalizeLiveWatch({ intervalSeconds: 3, muted: true }).intervalSeconds).toBe(
       DEFAULT_LIVE_WATCH.intervalSeconds
     );
+    expect(
+      normalizeLiveWatch({
+        scopeMode: 'selected-queues-only',
+        watchedDashboardGadgetIds: ['dash:d1:g1', 'dash:d1:g1', ''],
+        watchedQueueIds: ['q-1', 'q-1'],
+        watchedProjectKeys: ['ITSD', 'ITSD'],
+      })
+    ).toEqual({
+      ...DEFAULT_LIVE_WATCH,
+      scopeMode: 'selected-queues-only',
+      watchedDashboardGadgetIds: ['dash:d1:g1'],
+      watchedQueueIds: ['q-1'],
+      watchedProjectKeys: ['ITSD'],
+    });
+    expect(
+      normalizeLiveWatch({ watchedDashboardGadgetIds: ['dash:d1:g1'] }).scopeMode
+    ).toBe('selected-queues');
+  });
+
+  it('round-trips dashboard gadget watch IDs and rejects malformed values', () => {
+    const watchId = makeDashboardGadgetWatchId('dash:100', 'gadget/1');
+    expect(parseDashboardGadgetWatchId(watchId)).toEqual({
+      dashboardId: 'dash:100',
+      gadgetId: 'gadget/1',
+    });
+    expect(parseDashboardGadgetWatchId('q-incidents')).toBeNull();
+    expect(parseDashboardGadgetWatchId('dash::g1')).toBeNull();
+    expect(parseDashboardGadgetWatchId('dash:d1:')).toBeNull();
+    expect(parseDashboardGadgetWatchId('dash:%E0%A4%A:g1')).toBeNull();
+  });
+
+  it('validates whether JQL can be safely evaluated locally', () => {
+    expect(
+      isLocallyEvaluableJql(
+        'project IN ("ITSD", "PLAT") AND statusCategory != Done AND assignee = currentUser() ORDER BY updated DESC'
+      )
+    ).toBe(true);
+    expect(isLocallyEvaluableJql('summary ~ "customfield_10200 = membersOf(sre)"')).toBe(true);
+    expect(isLocallyEvaluableJql('updated >= startOfDay("-2d")')).toBe(true);
+
+    expect(isLocallyEvaluableJql('cf[10200] = "Tier 1"')).toBe(false);
+    expect(isLocallyEvaluableJql('customfield_10200 != "Tier 1"')).toBe(false);
+    expect(isLocallyEvaluableJql('"Request Type" = "VPN Access"')).toBe(false);
+    expect(isLocallyEvaluableJql('assignee in membersOf("sre-oncall")')).toBe(false);
+    expect(isLocallyEvaluableJql('status WAS "In Progress"')).toBe(false);
+    expect(isLocallyEvaluableJql('assignee CHANGED')).toBe(false);
   });
 });
 
@@ -364,5 +425,321 @@ describe('detectLiveWatchAlerts', () => {
       'SEC-10:assigned-to-me',
       'PLAT-22:new-comment',
     ]);
+  });
+
+  it('filters strictly to selected imported dashboard queues in selected-queues-only mode (nothing else)', () => {
+    const dashId = 'dash-ops';
+    const watchIncidents = makeDashboardGadgetWatchId(dashId, 'g-inc');
+    const watchAllOps = makeDashboardGadgetWatchId(dashId, 'g-other');
+
+    const importedDashboards: ImportedDashboard[] = [
+      {
+        id: dashId,
+        name: 'Ops Command Dashboard',
+        importedAt: minsAgo(30),
+        gadgets: [
+          {
+            id: 'g-inc',
+            title: 'Sev-1 Incidents',
+            kind: 'filter-results',
+            position: { column: 0, row: 0 },
+            resolvedJql: 'project = ITSD AND issuetype = Incident ORDER BY updated DESC',
+            issues: [],
+            totalCount: 0,
+          },
+          {
+            id: 'g-other',
+            title: 'Unwatched Backlog',
+            kind: 'filter-results',
+            position: { column: 1, row: 0 },
+            resolvedJql: 'project = PLAT ORDER BY updated DESC',
+            issues: [],
+            totalCount: 0,
+          },
+        ],
+      },
+    ];
+
+    const matchingDashIncident = makeIssue({
+      key: 'ITSD-401',
+      projectKey: 'ITSD',
+      issueType: 'Incident',
+      priority: 'High',
+      reporter: marcus,
+    });
+    const otherDashTicket = makeIssue({
+      key: 'PLAT-401',
+      projectKey: 'PLAT',
+      issueType: 'Bug',
+      priority: 'Highest',
+      reporter: marcus,
+    });
+    const outsideAssignedToMe = makeIssue({
+      key: 'HR-101',
+      projectKey: 'HR',
+      assignee: alex,
+      reporter: priya,
+    });
+    const outsideMentionBefore = makeIssue({
+      key: 'FIN-12',
+      projectKey: 'FIN',
+      assignee: priya,
+    });
+    const outsideMentionAfter = makeIssue({
+      key: 'FIN-12',
+      projectKey: 'FIN',
+      assignee: priya,
+      comments: [
+        {
+          id: 'c-out',
+          author: marcus,
+          bodyText: '@Alex ping outside queue',
+          created: minsAgo(0.2),
+        },
+      ],
+    });
+    const insideMentionBefore = makeIssue({
+      key: 'ITSD-402',
+      projectKey: 'ITSD',
+      issueType: 'Incident',
+      assignee: alex,
+    });
+    const insideMentionAfter = makeIssue({
+      key: 'ITSD-402',
+      projectKey: 'ITSD',
+      issueType: 'Incident',
+      assignee: alex,
+      comments: [
+        {
+          id: 'c-in',
+          author: marcus,
+          bodyText: '@Alex check Sev-1 incident',
+          created: minsAgo(0.1),
+        },
+      ],
+    });
+
+    const alerts = detectLiveWatchAlerts(
+      [outsideMentionBefore, insideMentionBefore],
+      [
+        matchingDashIncident,
+        otherDashTicket,
+        outsideAssignedToMe,
+        outsideMentionAfter,
+        insideMentionAfter,
+      ],
+      alex,
+      {
+        ...DEFAULT_LIVE_WATCH,
+        scopeMode: 'selected-queues-only',
+        watchedDashboardGadgetIds: [watchIncidents],
+      },
+      sampleQueues,
+      { importedDashboards }
+    );
+
+    expect(watchAllOps).toBe('dash:dash-ops:g-other');
+    expect(alerts.map((a) => `${a.issueKey}:${a.kind}`)).toEqual([
+      'ITSD-402:mention',
+      'ITSD-401:new-ticket',
+    ]);
+    expect(alerts[1]?.badge).toBe('Dashboard · Sev-1 Incidents');
+    expect(alerts[1]?.title).toBe('New in Sev-1 Incidents · ITSD-401');
+  });
+
+  it('respects serverEvaluatedQueueIds for custom-field dashboard gadgets and prevents baseline false alerts', () => {
+    const dashId = 'dash-cf';
+    const watchCf = makeDashboardGadgetWatchId(dashId, 'g-cf');
+    const existingInDash = makeIssue({
+      key: 'ITSD-500',
+      projectKey: 'ITSD',
+      priority: 'High',
+      reporter: marcus,
+    });
+    const unrelatedOther = makeIssue({
+      key: 'PLAT-501',
+      projectKey: 'PLAT',
+      priority: 'High',
+      reporter: marcus,
+    });
+    const newlyEnteredCf = makeIssue({
+      key: 'ITSD-502',
+      projectKey: 'ITSD',
+      priority: 'High',
+      reporter: marcus,
+      queueIds: [watchCf],
+      updated: minsAgo(0.3),
+    });
+    const existingPrevUnmarked = makeIssue({
+      key: 'ITSD-502',
+      projectKey: 'ITSD',
+      priority: 'High',
+      reporter: marcus,
+      updated: minsAgo(10),
+    });
+
+    const importedDashboards: ImportedDashboard[] = [
+      {
+        id: dashId,
+        name: 'Custom Field Dashboard',
+        importedAt: minsAgo(10),
+        gadgets: [
+          {
+            id: 'g-cf',
+            title: 'Tier-1 Queue',
+            kind: 'filter-results',
+            position: { column: 0, row: 0 },
+            resolvedJql: 'customfield_10200 != "Tier 3"',
+            issues: [existingInDash],
+            totalCount: 1,
+          },
+        ],
+      },
+    ];
+
+    // Baseline seeding adds existingInDash (even if not in stateIssues) so an update on it doesn't fire New/Entered
+    const baseline = buildLiveWatchBaselineIssues(
+      [existingPrevUnmarked],
+      importedDashboards,
+      [watchCf]
+    );
+
+    const alerts = detectLiveWatchAlerts(
+      baseline,
+      [
+        { ...existingInDash, summary: 'Updated existing item', updated: minsAgo(0.5) },
+        unrelatedOther,
+        newlyEnteredCf,
+      ],
+      alex,
+      {
+        ...DEFAULT_LIVE_WATCH,
+        scopeMode: 'selected-queues-only',
+        watchedDashboardGadgetIds: [watchCf],
+      },
+      sampleQueues,
+      {
+        importedDashboards,
+        serverEvaluatedQueueIds: [watchCf],
+      }
+    );
+
+    expect(alerts.map((a) => `${a.issueKey}:${a.title}`)).toEqual([
+      'ITSD-502:Entered Tier-1 Queue · ITSD-502',
+    ]);
+    expect(alerts[0]?.badge).toBe('Dashboard · Tier-1 Queue');
+  });
+
+  it('matches notification sources across watched, queue, and dashboard gadget filters and formats scope labels', () => {
+    const importedDashboards: ImportedDashboard[] = [
+      {
+        id: 'd1',
+        name: 'SRE Ops',
+        importedAt: minsAgo(5),
+        gadgets: [
+          {
+            id: 'g1',
+            title: 'VIP Custom Queue',
+            kind: 'filter-results',
+            position: { column: 0, row: 0 },
+            resolvedJql: 'customfield_10200 = "VIP"',
+            issues: [makeIssue({ key: 'ITSD-701', projectKey: 'ITSD' })],
+            totalCount: 1,
+          },
+          {
+            id: 'g2',
+            title: 'No JQL Text',
+            kind: 'text',
+            position: { column: 1, row: 0 },
+            issues: [],
+            totalCount: 0,
+          },
+        ],
+      },
+    ];
+    const dashQueues = getWatchableDashboardQueues(importedDashboards);
+    expect(dashQueues).toHaveLength(1);
+
+    const settings = {
+      ...DEFAULT_LIVE_WATCH,
+      scopeMode: 'selected-queues-only' as const,
+      watchedDashboardGadgetIds: [dashQueues[0]!.watchId],
+      watchedQueueIds: ['q-incidents'],
+    };
+
+    const vipIssue = makeIssue({ key: 'ITSD-701', projectKey: 'ITSD', issueType: 'Service Request' });
+    const incidentIssue = makeIssue({ key: 'ITSD-702', projectKey: 'ITSD', issueType: 'Incident' });
+    const platIssue = makeIssue({ key: 'PLAT-703', projectKey: 'PLAT' });
+
+    expect(
+      issueMatchesNotificationSource(vipIssue, 'all', settings, sampleQueues, dashQueues, alex.accountId)
+    ).toBe(true);
+    expect(
+      issueMatchesNotificationSource(vipIssue, 'watched', settings, sampleQueues, dashQueues, alex.accountId)
+    ).toBe(true);
+    expect(
+      issueMatchesNotificationSource(
+        vipIssue,
+        dashQueues[0]!.watchId,
+        settings,
+        sampleQueues,
+        dashQueues,
+        alex.accountId
+      )
+    ).toBe(true);
+    expect(
+      issueMatchesNotificationSource(
+        incidentIssue,
+        'queue:q-incidents',
+        settings,
+        sampleQueues,
+        dashQueues,
+        alex.accountId
+      )
+    ).toBe(true);
+    expect(
+      issueMatchesNotificationSource(
+        platIssue,
+        'watched',
+        settings,
+        sampleQueues,
+        dashQueues,
+        alex.accountId
+      )
+    ).toBe(false);
+
+    expect(formatLiveWatchScopeLabel(DEFAULT_LIVE_WATCH, sampleQueues, importedDashboards)).toBe(
+      'My Work Only'
+    );
+    expect(
+      formatLiveWatchScopeLabel(
+        { ...DEFAULT_LIVE_WATCH, scopeMode: 'all-projects' },
+        sampleQueues,
+        importedDashboards
+      )
+    ).toBe('All Projects');
+    expect(
+      formatLiveWatchScopeLabel(
+        {
+          ...DEFAULT_LIVE_WATCH,
+          scopeMode: 'selected-queues-only',
+          watchedDashboardGadgetIds: [dashQueues[0]!.watchId],
+        },
+        sampleQueues,
+        importedDashboards
+      )
+    ).toBe('1 dashboard queue only');
+    expect(
+      formatLiveWatchScopeLabel(
+        {
+          ...DEFAULT_LIVE_WATCH,
+          scopeMode: 'selected-queues',
+          watchedDashboardGadgetIds: [dashQueues[0]!.watchId],
+          watchedQueueIds: ['q-incidents'],
+        },
+        sampleQueues,
+        importedDashboards
+      )
+    ).toBe('1D + 1Q + My Work');
   });
 });

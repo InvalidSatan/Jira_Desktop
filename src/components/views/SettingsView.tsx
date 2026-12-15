@@ -4,6 +4,7 @@ import {
   Check,
   Edit3,
   Keyboard,
+  LayoutDashboard,
   Lock,
   MessageSquare,
   Monitor,
@@ -21,7 +22,7 @@ import {
   DEFAULT_CANNED_RESPONSES,
   resolveCannedResponses,
 } from '../../shared/cannedResponses';
-import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
+import { isSelectedScopeMode, normalizeLiveWatch } from '../../shared/liveWatchConfig';
 import type {
   AccentPalette,
   CannedResponse,
@@ -31,6 +32,7 @@ import type {
   ThemeMode,
 } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import { getWatchableDashboardQueues } from '../../utils/liveWatch';
 import { getOsLabels } from '../../utils/platform';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
@@ -55,17 +57,21 @@ export const SettingsView: React.FC = () => {
     projects,
     queues,
     serviceDesks,
+    importedDashboards,
     workspaceMode,
     updatePreferences,
     updateLiveWatch,
     toggleWatchQueue,
+    toggleWatchDashboardGadget,
     triggerTestNotification,
     simulateIncomingTicket,
     resetDemoData,
     setShortcutsModalOpen,
+    setActiveView,
   } = useAppStore();
 
   const [queueFilter, setQueueFilter] = useState('');
+  const [dashQueueFilter, setDashQueueFilter] = useState('');
   const [editingTplId, setEditingTplId] = useState<string | null>(null);
   const [tplTitle, setTplTitle] = useState('');
   const [tplCategory, setTplCategory] = useState('Support');
@@ -145,9 +151,30 @@ export const SettingsView: React.FC = () => {
       : [...liveWatch.watchedProjectKeys, projectKey];
     updateLiveWatch({
       watchedProjectKeys: next,
-      ...(exists ? {} : { scopeMode: 'selected-queues' }),
+      ...(exists
+        ? {}
+        : {
+            scopeMode:
+              liveWatch.scopeMode === 'selected-queues-only'
+                ? 'selected-queues-only'
+                : 'selected-queues',
+          }),
     });
   };
+
+  const selectedScopeActive = isSelectedScopeMode(liveWatch.scopeMode);
+  const watchableDashboardQueues = getWatchableDashboardQueues(importedDashboards);
+  const filteredDashQueues = dashQueueFilter.trim()
+    ? watchableDashboardQueues.filter(
+        (dq) =>
+          dq.name.toLowerCase().includes(dashQueueFilter.trim().toLowerCase()) ||
+          dq.dashboardName.toLowerCase().includes(dashQueueFilter.trim().toLowerCase())
+      )
+    : watchableDashboardQueues;
+  const totalSelectedSources =
+    liveWatch.watchedDashboardGadgetIds.length +
+    liveWatch.watchedQueueIds.length +
+    liveWatch.watchedProjectKeys.length;
 
   const filteredQueues = queueFilter.trim()
     ? queues.filter((q) => q.name.toLowerCase().includes(queueFilter.trim().toLowerCase()))
@@ -373,23 +400,28 @@ export const SettingsView: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {(
                 [
                   [
                     'my-work-only',
                     'My Work Only',
-                    'Assigned tickets, @mentions & comments on your tickets (quietest)',
+                    'Assigned tickets, @mentions & comments on your tickets (no queue alerts)',
+                  ],
+                  [
+                    'selected-queues-only',
+                    'Selected Queues Only',
+                    'Strictly ONLY alerts from the specific dashboard & service queues checked below — nothing else',
                   ],
                   [
                     'selected-queues',
-                    'Selected Queues & Projects',
-                    'Only the specific queues & projects checked below + My Work',
+                    'Selected Queues + My Work',
+                    'Checked dashboard queues, JSM queues & projects plus your My Work alerts',
                   ],
                   [
                     'all-projects',
                     'All Projects & Queues',
-                    'Alert for new tickets across every project & queue',
+                    'Alert for new tickets across every project & queue + My Work',
                   ],
                 ] as Array<[LiveWatchScopeMode, string, string]>
               ).map(([mode, title, desc]) => {
@@ -411,6 +443,60 @@ export const SettingsView: React.FC = () => {
                 );
               })}
             </div>
+
+            {selectedScopeActive && (
+              <div
+                className={`rounded-xl border px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                  liveWatch.scopeMode === 'selected-queues-only' && totalSelectedSources === 0
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : 'border-subtle bg-canvas/60 text-txt-secondary'
+                }`}
+              >
+                <span>
+                  {liveWatch.scopeMode === 'selected-queues-only' && totalSelectedSources === 0 ? (
+                    'No queues or projects selected — no live alerts will fire until you pick one below.'
+                  ) : (
+                    <>
+                      Active filter:{' '}
+                      <strong className="font-semibold text-txt-primary">
+                        {liveWatch.watchedDashboardGadgetIds.length} dashboard queue
+                        {liveWatch.watchedDashboardGadgetIds.length === 1 ? '' : 's'}
+                      </strong>
+                      ,{' '}
+                      <strong className="font-semibold text-txt-primary">
+                        {liveWatch.watchedQueueIds.length} service queue
+                        {liveWatch.watchedQueueIds.length === 1 ? '' : 's'}
+                      </strong>
+                      ,{' '}
+                      <strong className="font-semibold text-txt-primary">
+                        {liveWatch.watchedProjectKeys.length} project
+                        {liveWatch.watchedProjectKeys.length === 1 ? '' : 's'}
+                      </strong>{' '}
+                      (
+                      {liveWatch.scopeMode === 'selected-queues-only'
+                        ? 'strict — nothing else'
+                        : '+ My Work'}
+                      )
+                    </>
+                  )}
+                </span>
+                {totalSelectedSources > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateLiveWatch({
+                        watchedDashboardGadgetIds: [],
+                        watchedQueueIds: [],
+                        watchedProjectKeys: [],
+                      })
+                    }
+                    className="text-[11px] font-medium text-txt-secondary hover:text-txt-primary hover:underline"
+                  >
+                    Clear all
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-subtle pt-4">
@@ -473,7 +559,12 @@ export const SettingsView: React.FC = () => {
                   }
                   className="rounded border-subtle accent-[var(--accent)]"
                 />
-                Tickets newly assigned to me
+                <span>
+                  Tickets newly assigned to me
+                  {liveWatch.scopeMode === 'selected-queues-only' && (
+                    <span className="ml-1 text-[10px] text-txt-muted">(selected queues only)</span>
+                  )}
+                </span>
               </label>
               <label className="flex items-center gap-2 text-xs text-txt-primary cursor-pointer select-none">
                 <input
@@ -484,9 +575,117 @@ export const SettingsView: React.FC = () => {
                   }
                   className="rounded border-subtle accent-[var(--accent)]"
                 />
-                New comments & @mentions on my tickets
+                <span>
+                  New comments & @mentions on my tickets
+                  {liveWatch.scopeMode === 'selected-queues-only' && (
+                    <span className="ml-1 text-[10px] text-txt-muted">(selected queues only)</span>
+                  )}
+                </span>
               </label>
             </div>
+          </div>
+
+          {/* Watched Imported Dashboard Queues */}
+          <div className="border-t border-subtle pt-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
+                  Watched Imported Dashboard Queues ({liveWatch.watchedDashboardGadgetIds.length}{' '}
+                  selected)
+                </div>
+                <div className="text-[11px] text-txt-muted">
+                  Pick specific JQL-backed queues/gadgets from your imported dashboards (switches to
+                  Selected Queues Only if not already in a selected-queues scope)
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {watchableDashboardQueues.length > 8 && (
+                  <div className="relative">
+                    <Search className="absolute left-2 top-1.5 h-3 w-3 text-txt-muted" />
+                    <input
+                      value={dashQueueFilter}
+                      onChange={(e) => setDashQueueFilter(e.target.value)}
+                      placeholder="Filter dashboard queues..."
+                      className="w-40 rounded-lg border border-subtle bg-canvas pl-6 pr-2 py-1 text-[11px] text-txt-primary focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                )}
+                {liveWatch.watchedDashboardGadgetIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => updateLiveWatch({ watchedDashboardGadgetIds: [] })}
+                    className="text-[11px] text-txt-secondary hover:text-txt-primary hover:underline"
+                  >
+                    Clear dashboard queues
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {watchableDashboardQueues.length === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-subtle bg-canvas/40 px-3.5 py-2.5 text-xs text-txt-muted">
+                <span>
+                  No imported dashboards with JQL queues yet. Import a Jira dashboard to watch
+                  specific gadgets here.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveView('dashboard')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-subtle bg-surface px-2.5 py-1 text-[11px] font-medium text-accent hover:border-accent/50"
+                >
+                  <LayoutDashboard className="h-3 w-3" />
+                  Import Dashboard →
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {importedDashboards.map((dash) => {
+                  const dashQs = filteredDashQueues.filter((dq) => dq.dashboardId === dash.id);
+                  if (dashQs.length === 0) return null;
+                  return (
+                    <div key={dash.id} className="space-y-1.5">
+                      <div className="text-[10px] font-semibold text-txt-muted">
+                        {dash.name}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {dashQs.map((dq) => {
+                          const watched =
+                            selectedScopeActive &&
+                            liveWatch.watchedDashboardGadgetIds.includes(dq.watchId);
+                          return (
+                            <button
+                              key={dq.watchId}
+                              type="button"
+                              onClick={() =>
+                                toggleWatchDashboardGadget(dq.dashboardId, dq.gadgetId)
+                              }
+                              title={dq.filterName ? `${dq.filterName} — ${dq.jql}` : dq.jql}
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                                watched
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-subtle bg-canvas text-txt-secondary hover:text-txt-primary'
+                              }`}
+                            >
+                              <Bell
+                                className={`h-3 w-3 ${
+                                  watched
+                                    ? 'fill-current text-emerald-600 dark:text-emerald-400'
+                                    : 'text-txt-muted'
+                                }`}
+                              />
+                              <span>{dq.name}</span>
+                              <span className="rounded bg-elevated px-1 py-0.5 font-mono text-[10px] text-txt-muted">
+                                {dq.issueCount}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Watched Service Queues */}
@@ -498,7 +697,8 @@ export const SettingsView: React.FC = () => {
                     Watched Service Queues ({liveWatch.watchedQueueIds.length} selected)
                   </div>
                   <div className="text-[11px] text-txt-muted">
-                    Pick specific JSM queues to monitor (clicking a queue switches scope to Selected Queues & Projects)
+                    Pick specific JSM queues to monitor (clicking a queue switches to Selected
+                    Queues Only if not already in a selected-queues scope)
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -544,8 +744,7 @@ export const SettingsView: React.FC = () => {
                       <div className="flex flex-wrap gap-1.5">
                         {deskQs.map((q) => {
                           const watched =
-                            liveWatch.scopeMode === 'selected-queues' &&
-                            liveWatch.watchedQueueIds.includes(q.id);
+                            selectedScopeActive && liveWatch.watchedQueueIds.includes(q.id);
                           return (
                             <button
                               key={q.id}
@@ -553,13 +752,15 @@ export const SettingsView: React.FC = () => {
                               onClick={() => toggleWatchQueue(q.id)}
                               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
                                 watched
-                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                                   : 'border-subtle bg-canvas text-txt-secondary hover:text-txt-primary'
                               }`}
                             >
                               <Bell
                                 className={`h-3 w-3 ${
-                                  watched ? 'fill-current text-emerald-400' : 'text-txt-muted'
+                                  watched
+                                    ? 'fill-current text-emerald-600 dark:text-emerald-400'
+                                    : 'text-txt-muted'
                                 }`}
                               />
                               <span>{q.name}</span>
@@ -580,7 +781,7 @@ export const SettingsView: React.FC = () => {
           {/* Watched Whole Projects */}
           <div className="border-t border-subtle pt-4 space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-txt-muted">
-              Watched Whole Projects (for Selected Queues & Projects scope)
+              Watched Whole Projects (for Selected Queues scopes)
             </div>
             <div className="flex flex-wrap gap-1.5">
               <button
@@ -596,8 +797,7 @@ export const SettingsView: React.FC = () => {
               </button>
               {projects.map((proj) => {
                 const selected =
-                  liveWatch.scopeMode === 'selected-queues' &&
-                  liveWatch.watchedProjectKeys.includes(proj.key);
+                  selectedScopeActive && liveWatch.watchedProjectKeys.includes(proj.key);
                 return (
                   <button
                     key={proj.key}

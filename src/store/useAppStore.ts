@@ -42,6 +42,7 @@ import type {
   JiraAuthType,
   JiraConnectionConfig,
   JiraDashboardSummary,
+  LiveWatchPollQueueTarget,
   LiveWatchSettings,
   NavView,
   PriorityName,
@@ -80,9 +81,14 @@ import {
 import { clearAttachmentPreviewCache } from '../utils/attachmentPreviewCache';
 import { buildJiraFieldUpdatePayload } from '../shared/issueFieldUtils';
 import {
+  buildLiveWatchBaselineIssues,
   DEFAULT_LIVE_WATCH,
   detectLiveWatchAlerts,
+  getWatchableDashboardQueues,
+  isSelectedScopeMode,
+  makeDashboardGadgetWatchId,
   normalizeLiveWatch,
+  parseDashboardGadgetWatchId,
   type LiveWatchAlert,
 } from '../utils/liveWatch';
 
@@ -218,6 +224,7 @@ interface AppState {
   updatePreferences: (patch: Partial<AppPreferences>) => void;
   updateLiveWatch: (patch: Partial<LiveWatchSettings>) => void;
   toggleWatchQueue: (queueId: string) => void;
+  toggleWatchDashboardGadget: (dashboardId: string, gadgetId: string) => void;
   dispatchLiveWatchAlerts: (alerts: LiveWatchAlert[]) => void;
   pollLiveUpdates: () => Promise<void>;
   triggerTestNotification: () => void;
@@ -1183,23 +1190,82 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextIds = exists
       ? lw.watchedQueueIds.filter((id) => id !== queueId)
       : [...lw.watchedQueueIds, queueId];
+    const nextScope = isSelectedScopeMode(lw.scopeMode)
+      ? lw.scopeMode
+      : 'selected-queues-only';
 
     get().updateLiveWatch({
       watchedQueueIds: nextIds,
-      ...(exists ? {} : { scopeMode: 'selected-queues', enabled: true }),
+      ...(exists ? {} : { scopeMode: nextScope, enabled: true }),
     });
 
     if (queue) {
+      const remainingCount =
+        nextIds.length + lw.watchedDashboardGadgetIds.length + lw.watchedProjectKeys.length;
       get().pushToast({
         type: exists ? 'info' : 'success',
         title: exists ? `Stopped watching "${queue.name}"` : `Watching queue "${queue.name}"`,
         description: exists
-          ? nextIds.length === 0 && lw.watchedProjectKeys.length === 0
-            ? 'No queues or projects selected — only My Work alerts will fire unless you add one.'
+          ? remainingCount === 0
+            ? lw.scopeMode === 'selected-queues-only'
+              ? 'No queues or projects selected — no live alerts will fire until you select one.'
+              : 'No queues or projects selected — only My Work alerts will fire unless you add one.'
             : undefined
-          : 'Live alerts scoped to Selected Queues & Projects.',
+          : nextScope === 'selected-queues-only'
+          ? 'Alerts filtered strictly to selected queues only.'
+          : 'Alerts scoped to Selected Queues + My Work.',
       });
     }
+  },
+
+  toggleWatchDashboardGadget: (dashboardId, gadgetId) => {
+    const lw = normalizeLiveWatch(get().preferences.liveWatch);
+    const watchId = makeDashboardGadgetWatchId(dashboardId, gadgetId);
+    const dashboard = get().importedDashboards.find((d) => d.id === dashboardId);
+    const gadget = dashboard?.gadgets.find((g) => g.id === gadgetId);
+    const exists = lw.watchedDashboardGadgetIds.includes(watchId);
+
+    if (!exists && !gadget?.resolvedJql?.trim()) {
+      get().pushToast({
+        type: 'info',
+        title: 'No JQL query on this gadget',
+        description: 'This gadget has no JQL filter to watch for live alerts.',
+      });
+      return;
+    }
+
+    const nextIds = exists
+      ? lw.watchedDashboardGadgetIds.filter((id) => id !== watchId)
+      : [...lw.watchedDashboardGadgetIds, watchId];
+    const nextScope = isSelectedScopeMode(lw.scopeMode)
+      ? lw.scopeMode
+      : 'selected-queues-only';
+
+    get().updateLiveWatch({
+      watchedDashboardGadgetIds: nextIds,
+      ...(exists ? {} : { scopeMode: nextScope, enabled: true }),
+    });
+
+    const label = gadget?.title || gadget?.filterName || 'Dashboard Queue';
+    const remainingCount =
+      nextIds.length + lw.watchedQueueIds.length + lw.watchedProjectKeys.length;
+    get().pushToast({
+      type: exists ? 'info' : 'success',
+      title: exists ? `Stopped watching "${label}"` : `Watching "${label}"`,
+      description: exists
+        ? remainingCount === 0
+          ? lw.scopeMode === 'selected-queues-only'
+            ? 'No queues or projects selected — no live alerts will fire until you select one.'
+            : 'No queues or projects selected — only My Work alerts will fire unless you add one.'
+          : dashboard
+          ? `From ${dashboard.name}`
+          : undefined
+        : `${dashboard ? `${dashboard.name} · ` : ''}${
+            nextScope === 'selected-queues-only'
+              ? 'Alerts filtered strictly to selected queues only.'
+              : 'Alerts scoped to Selected Queues + My Work.'
+          }`,
+    });
   },
 
   dispatchLiveWatchAlerts: (alerts) => {
@@ -1261,14 +1327,41 @@ export const useAppStore = create<AppState>((set, get) => ({
       state.lastSyncedAt ||
       new Date(Date.now() - lw.intervalSeconds * 1000).toISOString();
 
-    const watchedQueues = state.queues
+    const watchedServiceQueues: LiveWatchPollQueueTarget[] = state.queues
       .filter((q) => lw.watchedQueueIds.includes(q.id))
       .map((q) => ({
         id: q.id,
         serviceDeskId: q.serviceDeskId,
         name: q.name,
         jql: q.jql,
+        sourceKind: 'service-queue',
       }));
+
+    const watchedDashboardTargets: LiveWatchPollQueueTarget[] = getWatchableDashboardQueues(
+      state.importedDashboards
+    )
+      .filter((dq) => lw.watchedDashboardGadgetIds.includes(dq.watchId))
+      .map((dq) => ({
+        id: dq.watchId,
+        name: dq.name,
+        jql: dq.jql,
+        sourceKind: 'dashboard-gadget',
+      }));
+
+    const watchedQueues = [...watchedDashboardTargets, ...watchedServiceQueues];
+
+    if (
+      lw.scopeMode === 'selected-queues-only' &&
+      watchedQueues.length === 0 &&
+      lw.watchedProjectKeys.length === 0
+    ) {
+      set({ liveWatchLastCheckedAt: new Date().toISOString() });
+      return;
+    }
+
+    const includePersonal =
+      lw.scopeMode !== 'selected-queues-only' &&
+      (lw.notifyAssignedToMe || lw.notifyCommentsAndMentions);
 
     set({ isPollingUpdates: true });
     const res = await dataService.pollUpdatesLive({
@@ -1276,7 +1369,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       scopeMode: lw.scopeMode,
       watchedProjectKeys: lw.watchedProjectKeys,
       watchedQueues,
-      includePersonal: lw.notifyAssignedToMe || lw.notifyCommentsAndMentions,
+      includePersonal,
     });
     if (!res.ok) {
       set({ isPollingUpdates: false });
@@ -1284,25 +1377,72 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const currentState = get();
-    const alerts = detectLiveWatchAlerts(
+    const baselineIssues = buildLiveWatchBaselineIssues(
       currentState.issues,
+      currentState.importedDashboards,
+      lw.watchedDashboardGadgetIds
+    );
+    const alerts = detectLiveWatchAlerts(
+      baselineIssues,
       res.issues,
       currentState.currentUser,
       lw,
-      currentState.queues
+      currentState.queues,
+      {
+        importedDashboards: currentState.importedDashboards,
+        serverEvaluatedQueueIds: res.evaluatedQueueIds,
+      }
     );
 
     if (res.issues.length > 0) {
       set((s) => {
         const mergedIssues = mergeIssuesByKey(s.issues, res.issues);
+        let nextDashboards = s.importedDashboards;
+        let dashboardsChanged = false;
+        const watchedDashIds = new Set(lw.watchedDashboardGadgetIds);
+
+        if (watchedDashIds.size > 0 && s.importedDashboards.length > 0) {
+          nextDashboards = s.importedDashboards.map((dash) => {
+            let dashChanged = false;
+            const nextGadgets = dash.gadgets.map((g) => {
+              const watchId = makeDashboardGadgetWatchId(dash.id, g.id);
+              if (!watchedDashIds.has(watchId)) return g;
+              const matching = res.issues.filter((iss) => iss.queueIds?.includes(watchId));
+              if (matching.length === 0) return g;
+              dashChanged = true;
+              const matchingMap = new Map(matching.map((m) => [m.key, m]));
+              const existingKeys = new Set(g.issues.map((i) => i.key));
+              const updatedExisting = g.issues.map((item) => matchingMap.get(item.key) ?? item);
+              const brandNew = matching.filter((m) => !existingKeys.has(m.key));
+              return {
+                ...g,
+                issues: [...brandNew, ...updatedExisting],
+                totalCount: g.totalCount + brandNew.length,
+              };
+            });
+            if (!dashChanged) return dash;
+            dashboardsChanged = true;
+            return { ...dash, gadgets: nextGadgets };
+          });
+          if (dashboardsChanged) {
+            void dataService.saveImportedDashboards(nextDashboards);
+          }
+        }
+
         return {
           issues: mergedIssues,
           queues: recomputeQueueCounts(s.queues, mergedIssues),
+          ...(dashboardsChanged ? { importedDashboards: nextDashboards } : {}),
           liveWatchLastCheckedAt: res.checkedAt,
           isPollingUpdates: false,
         };
       });
-      if (get().workspaceMode === 'live') {
+      if (
+        get().workspaceMode === 'live' &&
+        (watchedServiceQueues.length > 0 ||
+          lw.scopeMode === 'all-projects' ||
+          lw.watchedProjectKeys.length > 0)
+      ) {
         void get().refreshLiveQueues();
       }
     } else {
@@ -1350,17 +1490,35 @@ export const useAppStore = create<AppState>((set, get) => ({
   simulateIncomingTicket: (targetQueueId) => {
     const s = get();
     const lw = normalizeLiveWatch(s.preferences.liveWatch);
+    const allDashQueues = getWatchableDashboardQueues(s.importedDashboards);
+    const parsedDashTarget = targetQueueId ? parseDashboardGadgetWatchId(targetQueueId) : null;
+    const targetDashQueue = parsedDashTarget
+      ? allDashQueues.find((dq) => dq.watchId === targetQueueId)
+      : !targetQueueId && lw.watchedDashboardGadgetIds.length > 0 && lw.watchedQueueIds.length === 0
+      ? allDashQueues.find((dq) => lw.watchedDashboardGadgetIds.includes(dq.watchId))
+      : undefined;
+
     const chosenQueueId =
-      targetQueueId ||
+      (!targetDashQueue && targetQueueId) ||
       lw.watchedQueueIds.find((id) => id !== 'q-all') ||
       lw.watchedQueueIds[0] ||
       'q-unassigned';
-    const targetQueue = s.queues.find((q) => q.id === chosenQueueId);
+    const targetQueue = targetDashQueue
+      ? undefined
+      : s.queues.find((q) => q.id === chosenQueueId);
     const desk = targetQueue
       ? s.serviceDesks.find((d) => d.id === targetQueue.serviceDeskId)
       : undefined;
 
+    const dashProjectMatch = targetDashQueue
+      ? /\bproject\s*(?:=|IN)\s*\(?["']?([A-Z][A-Z0-9_]+)["']?/i.exec(targetDashQueue.jql)
+      : null;
+    const dashMatchedProject = dashProjectMatch
+      ? s.projects.find((p) => p.key.toUpperCase() === dashProjectMatch[1].toUpperCase())
+      : undefined;
+
     const preferredProject =
+      dashMatchedProject ??
       (desk ? s.projects.find((p) => p.key === desk.projectKey) : undefined) ??
       (lw.watchedProjectKeys.length > 0
         ? s.projects.find((p) => lw.watchedProjectKeys.includes(p.key))
@@ -1385,13 +1543,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     const isApprovalQueue = targetQueue?.id === 'q-approvals';
     const isSlaQueue = targetQueue?.id === 'q-sla-risk';
     const isIncidentQueue =
-      targetQueue?.id === 'q-incidents' || preferredProject?.projectTypeKey === 'service_desk';
+      targetQueue?.id === 'q-incidents' ||
+      Boolean(targetDashQueue && /issuetype\s*(?:=|IN)[^)]*Incident/i.test(targetDashQueue.jql)) ||
+      preferredProject?.projectTypeKey === 'service_desk';
+    const assignToCurrentUser = Boolean(
+      targetDashQueue && /assignee\s*=\s*currentUser\(\)/i.test(targetDashQueue.jql)
+    );
 
     const newIssue: Issue = {
       id: `iss-sim-${Date.now()}`,
       key,
       projectKey,
-      summary: isApprovalQueue
+      summary: targetDashQueue
+        ? `Incoming live ticket for ${targetDashQueue.name}: elevated checkout gateway 502 rate on edge-us-east`
+        : isApprovalQueue
         ? `Emergency firewall change awaiting approval for edge-us-east`
         : `Incoming live ticket: elevated checkout gateway 502 rate on edge-us-east`,
       descriptionText:
@@ -1411,8 +1576,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? 'Incident'
         : 'Bug',
       reporter,
-      assignee:
-        targetQueue?.id === 'q-unassigned' || isSlaQueue ? undefined : undefined,
+      assignee: assignToCurrentUser ? s.currentUser : undefined,
       labels: ['live-watch', 'triage'],
       created: nowIso,
       updated: nowIso,
@@ -1424,15 +1588,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       history: [],
       serviceDeskId:
         desk?.id ?? (preferredProject?.projectTypeKey === 'service_desk' ? 'sd-1' : undefined),
-      queueIds:
-        preferredProject?.projectTypeKey === 'service_desk' || targetQueue
-          ? Array.from(
-              new Set([
-                'q-all',
-                ...(targetQueue ? [targetQueue.id] : []),
-              ])
-            )
-          : undefined,
+      queueIds: targetDashQueue
+        ? [targetDashQueue.watchId]
+        : preferredProject?.projectTypeKey === 'service_desk' || targetQueue
+        ? Array.from(
+            new Set([
+              'q-all',
+              ...(targetQueue ? [targetQueue.id] : []),
+            ])
+          )
+        : undefined,
       requestType:
         preferredProject?.projectTypeKey === 'service_desk'
           ? 'Report a System Problem'
@@ -1471,7 +1636,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       [newIssue],
       s.currentUser,
       lw,
-      s.queues
+      s.queues,
+      { importedDashboards: s.importedDashboards }
     );
     const updatedIssues = [newIssue, ...s.issues];
     set({
@@ -4037,6 +4203,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     });
 
+    const validGadgetIds = new Set(
+      imported.gadgets.filter((g) => Boolean(g.resolvedJql?.trim())).map((g) => g.id)
+    );
+    const currentLw = normalizeLiveWatch(get().preferences.liveWatch);
+    const prunedDashWatchIds = currentLw.watchedDashboardGadgetIds.filter((watchId) => {
+      const parsed = parseDashboardGadgetWatchId(watchId);
+      if (!parsed || parsed.dashboardId !== imported!.id) return true;
+      return validGadgetIds.has(parsed.gadgetId);
+    });
+    if (prunedDashWatchIds.length !== currentLw.watchedDashboardGadgetIds.length) {
+      get().updateLiveWatch({ watchedDashboardGadgetIds: prunedDashWatchIds });
+    }
+
     get().pushToast({
       type: 'success',
       title: `Imported "${imported.name}"`,
@@ -4069,6 +4248,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           s.activeDashboardId === dashboardId ? 'overview' : s.activeDashboardId,
       };
     });
+    const currentLw = normalizeLiveWatch(get().preferences.liveWatch);
+    const prunedDashWatchIds = currentLw.watchedDashboardGadgetIds.filter((watchId) => {
+      const parsed = parseDashboardGadgetWatchId(watchId);
+      return !parsed || parsed.dashboardId !== dashboardId;
+    });
+    if (prunedDashWatchIds.length !== currentLw.watchedDashboardGadgetIds.length) {
+      get().updateLiveWatch({ watchedDashboardGadgetIds: prunedDashWatchIds });
+    }
     get().pushToast({ type: 'info', title: 'Removed imported dashboard' });
   },
 

@@ -5063,7 +5063,7 @@ export class JiraCloudClient {
 
   async pollUpdates(
     req: LiveWatchPollRequest
-  ): Promise<{ issues: Issue[]; checkedAt: string }> {
+  ): Promise<{ issues: Issue[]; checkedAt: string; evaluatedQueueIds: string[] }> {
     await this.ensureDiscoveredFields();
     if (!this.cachedAccountId) {
       try {
@@ -5082,22 +5082,23 @@ export class JiraCloudClient {
     if (req.scopeMode === 'all-projects') {
       const jql = buildDeltaPollJql(req.sinceIso, []);
       const issues = await this.searchIssues(jql, 40, this.cachedAccountId);
-      return { issues, checkedAt };
+      return { issues, checkedAt, evaluatedQueueIds: [] };
     }
 
     if (req.scopeMode === 'my-work-only') {
       if (!req.includePersonal) {
-        return { issues: [], checkedAt };
+        return { issues: [], checkedAt, evaluatedQueueIds: [] };
       }
       const jql = buildPersonalDeltaJql(req.sinceIso);
       const issues = await this.searchIssues(jql, 30, this.cachedAccountId);
-      return { issues, checkedAt };
+      return { issues, checkedAt, evaluatedQueueIds: [] };
     }
 
-    // Selected Queues & Projects mode
+    // Selected Queues Only / Selected Queues + My Work
     const tasks: Array<Promise<Issue[]>> = [];
+    const shouldIncludePersonal = req.scopeMode !== 'selected-queues-only' && req.includePersonal;
 
-    if (req.includePersonal) {
+    if (shouldIncludePersonal) {
       tasks.push(
         this.searchIssues(
           buildPersonalDeltaJql(req.sinceIso),
@@ -5119,22 +5120,29 @@ export class JiraCloudClient {
 
     const sinceMs = Date.parse(req.sinceIso);
     const cutoffMs = Number.isNaN(sinceMs) ? Date.now() - 5 * 60_000 : sinceMs - 60_000;
+    const evaluatedQueueIds: string[] = [];
 
-    for (const q of req.watchedQueues.slice(0, 10)) {
+    const watchedTargets = req.watchedQueues.slice(0, 20);
+    if (watchedTargets.length > 0) {
       tasks.push(
-        (async () => {
+        pMapLimit(watchedTargets, 5, async (q): Promise<Issue[]> => {
           try {
             const jql = buildQueueDeltaJql(q.jql, req.sinceIso);
             const qIssues = await this.searchIssues(jql, 25, this.cachedAccountId);
+            evaluatedQueueIds.push(q.id);
             return qIssues.map((iss) => ({
               ...iss,
               queueIds: Array.from(new Set([...(iss.queueIds ?? []), q.id])),
             }));
           } catch {
+            if (!q.serviceDeskId || q.sourceKind === 'dashboard-gadget') {
+              return [] as Issue[];
+            }
             try {
               const qResp = await this.requestSite<{ values?: any[] }>(
                 `/rest/servicedeskapi/servicedesk/${q.serviceDeskId}/queue/${q.id}/issue?limit=25`
               );
+              evaluatedQueueIds.push(q.id);
               return (qResp.values ?? [])
                 .map((item) => this.normalizeIssue(item, this.cachedAccountId))
                 .filter((iss) => (Date.parse(iss.updated) || 0) >= cutoffMs)
@@ -5146,18 +5154,19 @@ export class JiraCloudClient {
               return [] as Issue[];
             }
           }
-        })()
+        }).then((groups) => groups.flat())
       );
     }
 
     if (tasks.length === 0) {
-      return { issues: [], checkedAt };
+      return { issues: [], checkedAt, evaluatedQueueIds: [] };
     }
 
     const batches = await Promise.all(tasks);
     return {
       issues: mergeDeduplicatedIssues(batches),
       checkedAt,
+      evaluatedQueueIds,
     };
   }
 }

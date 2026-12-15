@@ -11,8 +11,13 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertCircle, ExternalLink, Inbox, SearchCode } from 'lucide-react';
+import { AlertCircle, Bell, ExternalLink, Inbox, SearchCode } from 'lucide-react';
 import type { ImportedDashboardGadget, Issue } from '../../../shared/types';
+import {
+  isSelectedScopeMode,
+  makeDashboardGadgetWatchId,
+  normalizeLiveWatch,
+} from '../../../shared/liveWatchConfig';
 import { dataService } from '../../../services/dataService';
 import { useAppStore } from '../../../store/useAppStore';
 import { IssueTypeIcon, PriorityBadge, StatusBadge, UserAvatar } from '../../common/Badges';
@@ -70,9 +75,17 @@ const EmptyGadgetState: React.FC<{ message?: string }> = ({
 
 export const DashboardGadgetCard: React.FC<{
   gadget: ImportedDashboardGadget;
+  dashboardId: string;
   dashboardViewUrl?: string;
-}> = ({ gadget, dashboardViewUrl }) => {
-  const { openIssue, openExplorerWithJql } = useAppStore();
+}> = ({ gadget, dashboardId, dashboardViewUrl }) => {
+  const { openIssue, openExplorerWithJql, preferences, toggleWatchDashboardGadget } = useAppStore();
+  const hasWatchableJql = Boolean(gadget.resolvedJql?.trim());
+  const liveWatch = normalizeLiveWatch(preferences.liveWatch);
+  const watchId = makeDashboardGadgetWatchId(dashboardId, gadget.id);
+  const isWatched =
+    hasWatchableJql &&
+    isSelectedScopeMode(liveWatch.scopeMode) &&
+    liveWatch.watchedDashboardGadgetIds.includes(watchId);
   const isIssueListGadget =
     gadget.kind === 'filter-results' ||
     gadget.kind === 'assigned-to-me' ||
@@ -199,6 +212,26 @@ export const DashboardGadgetCard: React.FC<{
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {hasWatchableJql && (
+            <button
+              type="button"
+              onClick={() => toggleWatchDashboardGadget(dashboardId, gadget.id)}
+              title={
+                isWatched
+                  ? `Stop watching "${gadget.title}" for live alerts`
+                  : `Watch "${gadget.title}" for live alerts`
+              }
+              aria-label={isWatched ? `Stop watching ${gadget.title}` : `Watch ${gadget.title}`}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                isWatched
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                  : 'border-subtle bg-canvas text-txt-secondary hover:border-strong hover:text-txt-primary'
+              }`}
+            >
+              <Bell className={`h-3 w-3 ${isWatched ? 'fill-current' : ''}`} />
+              <span>{isWatched ? 'Watching' : 'Watch'}</span>
+            </button>
+          )}
           {gadget.resolvedJql && (
             <button
               type="button"

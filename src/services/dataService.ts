@@ -380,13 +380,20 @@ export const dataService = {
 
   async pollUpdatesLive(
     req: LiveWatchPollRequest
-  ): Promise<{ ok: boolean; issues: Issue[]; checkedAt: string; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    issues: Issue[];
+    checkedAt: string;
+    evaluatedQueueIds?: string[];
+    error?: string;
+  }> {
     const bridge = getElectronBridge();
     if (!bridge) {
       return {
         ok: false,
         issues: [],
         checkedAt: new Date().toISOString(),
+        evaluatedQueueIds: [],
         error: 'Not in Electron runtime.',
       };
     }

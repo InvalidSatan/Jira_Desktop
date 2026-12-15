@@ -16,6 +16,7 @@ import {
 import {
   Activity,
   AlertTriangle,
+  Bell,
   CheckCircle2,
   Clock,
   Database,
@@ -28,6 +29,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import { dataService } from '../../services/dataService';
+import {
+  isSelectedScopeMode,
+  normalizeLiveWatch,
+  parseDashboardGadgetWatchId,
+} from '../../shared/liveWatchConfig';
 import { useAppStore } from '../../store/useAppStore';
 import { classifyAssetStatusTone } from '../../utils/assetUtils';
 import {
@@ -57,9 +63,11 @@ export const DashboardView: React.FC = () => {
     users,
     importedDashboards,
     activeDashboardId,
+    preferences,
     setActiveDashboardId,
     refreshImportedDashboard,
     removeImportedDashboard,
+    updateLiveWatch,
     setActiveView,
     openIssue,
   } = useAppStore();
@@ -73,6 +81,22 @@ export const DashboardView: React.FC = () => {
   } | null>(null);
 
   const selectedImported = importedDashboards.find((d) => d.id === activeDashboardId) ?? null;
+  const liveWatch = normalizeLiveWatch(preferences.liveWatch);
+
+  const watchedDashCountById = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!isSelectedScopeMode(liveWatch.scopeMode)) return map;
+    for (const watchId of liveWatch.watchedDashboardGadgetIds) {
+      const parsed = parseDashboardGadgetWatchId(watchId);
+      if (!parsed) continue;
+      map.set(parsed.dashboardId, (map.get(parsed.dashboardId) ?? 0) + 1);
+    }
+    return map;
+  }, [liveWatch.scopeMode, liveWatch.watchedDashboardGadgetIds]);
+
+  const selectedDashWatchedCount = selectedImported
+    ? watchedDashCountById.get(selectedImported.id) ?? 0
+    : 0;
 
   const openIssues = useMemo(
     () => issues.filter((i) => i.status.category !== 'done'),
@@ -156,6 +180,7 @@ export const DashboardView: React.FC = () => {
 
           {importedDashboards.map((dash) => {
             const active = selectedImported?.id === dash.id;
+            const watchedCount = watchedDashCountById.get(dash.id) ?? 0;
             return (
               <button
                 key={dash.id}
@@ -167,6 +192,12 @@ export const DashboardView: React.FC = () => {
                     : 'text-txt-secondary hover:bg-hover hover:text-txt-primary'
                 }`}
               >
+                {watchedCount > 0 && (
+                  <Bell
+                    aria-label={`${watchedCount} watched queue${watchedCount === 1 ? '' : 's'}`}
+                    className="h-3 w-3 fill-current text-emerald-500 dark:text-emerald-400 shrink-0"
+                  />
+                )}
                 <span>{dash.name}</span>
                 <span className="rounded-full bg-canvas px-1.5 py-0.2 font-mono text-[10px] text-txt-muted">
                   {dash.gadgets.length}
@@ -244,6 +275,61 @@ export const DashboardView: React.FC = () => {
             </div>
           </div>
 
+          {(selectedDashWatchedCount > 0 ||
+            (isSelectedScopeMode(liveWatch.scopeMode) &&
+              liveWatch.watchedDashboardGadgetIds.length > 0)) && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-200">
+                <Bell className="h-3.5 w-3.5 fill-current text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>
+                  Notifications:{' '}
+                  <strong className="font-semibold">
+                    {selectedDashWatchedCount} queue{selectedDashWatchedCount === 1 ? '' : 's'}
+                  </strong>{' '}
+                  watched on this dashboard
+                  {liveWatch.watchedDashboardGadgetIds.length > selectedDashWatchedCount
+                    ? ` (${liveWatch.watchedDashboardGadgetIds.length} total dashboard queues)`
+                    : ''}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg border border-subtle bg-canvas p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => updateLiveWatch({ scopeMode: 'selected-queues-only' })}
+                    className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                      liveWatch.scopeMode === 'selected-queues-only'
+                        ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                        : 'text-txt-secondary hover:text-txt-primary'
+                    }`}
+                  >
+                    Only Selected
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateLiveWatch({ scopeMode: 'selected-queues' })}
+                    className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                      liveWatch.scopeMode === 'selected-queues'
+                        ? 'bg-accent-subtle text-accent'
+                        : 'text-txt-secondary hover:text-txt-primary'
+                    }`}
+                  >
+                    + My Work
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveView('settings')}
+                  className="text-[11px] font-medium text-accent hover:underline"
+                >
+                  Live Watch Settings →
+                </button>
+              </div>
+            </div>
+          )}
+
           {selectedImported.gadgets.length === 0 ? (
             <div className="rounded-2xl border border-subtle bg-surface p-12 text-center text-xs text-txt-muted">
               This Jira dashboard has no readable gadgets.
@@ -254,6 +340,7 @@ export const DashboardView: React.FC = () => {
                 <DashboardGadgetCard
                   key={g.id}
                   gadget={g}
+                  dashboardId={selectedImported.id}
                   dashboardViewUrl={selectedImported.viewUrl}
                 />
               ))}

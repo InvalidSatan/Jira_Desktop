@@ -13,6 +13,7 @@ export const DEFAULT_LIVE_WATCH: LiveWatchSettings = {
   muted: false,
   watchedProjectKeys: [],
   watchedQueueIds: [],
+  watchedDashboardGadgetIds: [],
   minPriority: 'Any',
   notifyNewTickets: true,
   notifyAssignedToMe: true,
@@ -21,9 +22,34 @@ export const DEFAULT_LIVE_WATCH: LiveWatchSettings = {
 
 const VALID_SCOPES = new Set<LiveWatchScopeMode>([
   'my-work-only',
+  'selected-queues-only',
   'selected-queues',
   'all-projects',
 ]);
+
+export function makeDashboardGadgetWatchId(dashboardId: string, gadgetId: string): string {
+  return `dash:${encodeURIComponent(dashboardId)}:${encodeURIComponent(gadgetId)}`;
+}
+
+export function parseDashboardGadgetWatchId(
+  watchId: string
+): { dashboardId: string; gadgetId: string } | null {
+  if (!watchId.startsWith('dash:')) return null;
+  const parts = watchId.split(':');
+  if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+  try {
+    const dashboardId = decodeURIComponent(parts[1]);
+    const gadgetId = decodeURIComponent(parts[2]);
+    if (!dashboardId || !gadgetId) return null;
+    return { dashboardId, gadgetId };
+  } catch {
+    return null;
+  }
+}
+
+export function isSelectedScopeMode(scopeMode: LiveWatchScopeMode): boolean {
+  return scopeMode === 'selected-queues' || scopeMode === 'selected-queues-only';
+}
 
 const VALID_MIN_PRIORITIES = new Set<LiveWatchMinPriority>([
   'Any',
@@ -40,17 +66,25 @@ export function normalizeLiveWatch(raw?: Partial<LiveWatchSettings>): LiveWatchS
       : DEFAULT_LIVE_WATCH.intervalSeconds;
 
   const watchedProjectKeys = Array.isArray(raw?.watchedProjectKeys)
-    ? raw.watchedProjectKeys.map(String).filter(Boolean)
+    ? Array.from(new Set(raw.watchedProjectKeys.map(String).filter(Boolean)))
     : [...DEFAULT_LIVE_WATCH.watchedProjectKeys];
 
   const watchedQueueIds = Array.isArray(raw?.watchedQueueIds)
-    ? raw.watchedQueueIds.map(String).filter(Boolean)
+    ? Array.from(new Set(raw.watchedQueueIds.map(String).filter(Boolean)))
     : [...DEFAULT_LIVE_WATCH.watchedQueueIds];
+
+  const watchedDashboardGadgetIds = Array.isArray(raw?.watchedDashboardGadgetIds)
+    ? Array.from(new Set(raw.watchedDashboardGadgetIds.map(String).filter(Boolean)))
+    : [...DEFAULT_LIVE_WATCH.watchedDashboardGadgetIds];
 
   let scopeMode: LiveWatchScopeMode = DEFAULT_LIVE_WATCH.scopeMode;
   if (raw?.scopeMode && VALID_SCOPES.has(raw.scopeMode)) {
     scopeMode = raw.scopeMode;
-  } else if (watchedQueueIds.length > 0 || watchedProjectKeys.length > 0) {
+  } else if (
+    watchedQueueIds.length > 0 ||
+    watchedDashboardGadgetIds.length > 0 ||
+    watchedProjectKeys.length > 0
+  ) {
     scopeMode = 'selected-queues';
   }
 
@@ -69,6 +103,7 @@ export function normalizeLiveWatch(raw?: Partial<LiveWatchSettings>): LiveWatchS
     muted: raw?.muted ?? DEFAULT_LIVE_WATCH.muted,
     watchedProjectKeys,
     watchedQueueIds,
+    watchedDashboardGadgetIds,
     minPriority,
     notifyNewTickets: raw?.notifyNewTickets ?? DEFAULT_LIVE_WATCH.notifyNewTickets,
     notifyAssignedToMe:
@@ -103,9 +138,12 @@ export function stripOrderBy(jql: string): string {
       continue;
     }
     if (parenDepth === 0) {
-      const slice = trimmed.slice(i);
-      if (/^\s+ORDER\s+BY\b/i.test(slice)) {
-        return trimmed.slice(0, i).trim();
+      const prevChar = i > 0 ? trimmed[i - 1] : '';
+      if (i === 0 || /\s|\)/.test(prevChar)) {
+        const slice = trimmed.slice(i);
+        if (/^ORDER\s+BY\b/i.test(slice)) {
+          return trimmed.slice(0, i).trim();
+        }
       }
     }
   }

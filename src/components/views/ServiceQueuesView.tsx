@@ -19,7 +19,7 @@ import {
 import { STATUS_CATALOG } from '../../data/demoData';
 import { dataService } from '../../services/dataService';
 import type { Issue, IssueStatus, IssueTransitionOption, PriorityName } from '../../shared/types';
-import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
+import { isSelectedScopeMode, normalizeLiveWatch } from '../../shared/liveWatchConfig';
 import { useAppStore } from '../../store/useAppStore';
 import { formatRelativeTime } from '../../utils/formatters';
 import { evaluateJql } from '../../utils/queryEngine';
@@ -112,7 +112,7 @@ export const ServiceQueuesView: React.FC = () => {
 
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
   const isQueueWatched = (queueId: string) =>
-    liveWatch.scopeMode === 'selected-queues' &&
+    isSelectedScopeMode(liveWatch.scopeMode) &&
     liveWatch.watchedQueueIds.includes(queueId);
 
   const [selectedDeskId, setSelectedDeskId] = useState(serviceDesks[0]?.id ?? '');

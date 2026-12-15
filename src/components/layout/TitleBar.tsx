@@ -20,6 +20,11 @@ import { getElectronBridge } from '../../services/dataService';
 import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
 import { useAppStore } from '../../store/useAppStore';
 import { formatClockTimer, formatRelativeTime } from '../../utils/formatters';
+import {
+  formatLiveWatchScopeLabel,
+  getWatchableDashboardQueues,
+  isSelectedScopeMode,
+} from '../../utils/liveWatch';
 import { getModifierLabels, isMacPlatform } from '../../utils/platform';
 
 export const TitleBar: React.FC = () => {
@@ -32,6 +37,8 @@ export const TitleBar: React.FC = () => {
     isPollingUpdates,
     liveWatchLastCheckedAt,
     preferences,
+    queues,
+    importedDashboards,
     activeTimer,
     switchWorkspaceMode,
     switchConnectionProfile,
@@ -59,22 +66,19 @@ export const TitleBar: React.FC = () => {
   const mods = getModifierLabels();
   const liveWatch = normalizeLiveWatch(preferences.liveWatch);
 
-  const scopeLabel =
-    liveWatch.scopeMode === 'my-work-only'
-      ? 'My Work Only'
-      : liveWatch.scopeMode === 'all-projects'
-      ? 'All Projects'
-      : liveWatch.watchedQueueIds.length > 0 && liveWatch.watchedProjectKeys.length > 0
-      ? `${liveWatch.watchedQueueIds.length}Q + ${liveWatch.watchedProjectKeys.length}P`
-      : liveWatch.watchedQueueIds.length > 0
-      ? `${liveWatch.watchedQueueIds.length} queue${
-          liveWatch.watchedQueueIds.length === 1 ? '' : 's'
-        }`
-      : liveWatch.watchedProjectKeys.length > 0
-      ? `${liveWatch.watchedProjectKeys.length} project${
-          liveWatch.watchedProjectKeys.length === 1 ? '' : 's'
-        }`
-      : 'None selected';
+  const scopeLabel = formatLiveWatchScopeLabel(liveWatch, queues, importedDashboards);
+  const selectedScopeActive = isSelectedScopeMode(liveWatch.scopeMode);
+  const watchedSourceNames = selectedScopeActive
+    ? [
+        ...getWatchableDashboardQueues(importedDashboards)
+          .filter((dq) => liveWatch.watchedDashboardGadgetIds.includes(dq.watchId))
+          .map((dq) => dq.name),
+        ...queues
+          .filter((q) => liveWatch.watchedQueueIds.includes(q.id))
+          .map((q) => q.name),
+        ...liveWatch.watchedProjectKeys,
+      ]
+    : [];
 
   useEffect(() => {
     if (!bridge) return;
@@ -386,6 +390,42 @@ export const TitleBar: React.FC = () => {
                     <span className="text-txt-secondary font-medium">{scopeLabel}</span>
                     {liveWatch.minPriority !== 'Any' ? ` · ${liveWatch.minPriority}+` : ''}
                   </div>
+                  {selectedScopeActive && (
+                    <div className="space-y-1 pt-0.5">
+                      {watchedSourceNames.length > 0 && (
+                        <div className="truncate text-[10px] text-emerald-700 dark:text-emerald-300">
+                          {watchedSourceNames.slice(0, 3).join(', ')}
+                          {watchedSourceNames.length > 3
+                            ? ` +${watchedSourceNames.length - 3} more`
+                            : ''}
+                        </div>
+                      )}
+                      <div className="inline-flex rounded-md border border-subtle bg-surface p-0.5 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => updateLiveWatch({ scopeMode: 'selected-queues-only' })}
+                          className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                            liveWatch.scopeMode === 'selected-queues-only'
+                              ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                              : 'text-txt-muted hover:text-txt-primary'
+                          }`}
+                        >
+                          Selected Only
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateLiveWatch({ scopeMode: 'selected-queues' })}
+                          className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                            liveWatch.scopeMode === 'selected-queues'
+                              ? 'bg-accent-subtle text-accent'
+                              : 'text-txt-muted hover:text-txt-primary'
+                          }`}
+                        >
+                          + My Work
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="text-[10px] text-txt-muted">
                     Last check:{' '}
                     {liveWatchLastCheckedAt

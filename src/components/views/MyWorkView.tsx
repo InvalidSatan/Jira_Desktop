@@ -20,10 +20,15 @@ import {
   XCircle,
 } from 'lucide-react';
 import { STATUS_CATALOG } from '../../data/demoData';
-import type { IssueStatus } from '../../shared/types';
+import { normalizeLiveWatch } from '../../shared/liveWatchConfig';
+import type { Issue, IssueStatus } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
 import { classifyAssetStatusTone } from '../../utils/assetUtils';
 import { formatDuration, formatRelativeTime } from '../../utils/formatters';
+import {
+  getWatchableDashboardQueues,
+  issueMatchesNotificationSource,
+} from '../../utils/liveWatch';
 import {
   computeMyWorkActivity,
   type ActivityItemKind,
@@ -216,6 +221,9 @@ export const MyWorkView: React.FC = () => {
     currentUser,
     issues,
     projects,
+    queues,
+    importedDashboards,
+    preferences,
     assetObjects,
     workspaceMode,
     connection,
@@ -238,6 +246,7 @@ export const MyWorkView: React.FC = () => {
   const [issueSort, setIssueSort] = useState<IssueSort>('urgency');
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>('all');
   const [activitySort, setActivitySort] = useState<ActivitySort>('urgency');
+  const [notifSourceFilter, setNotifSourceFilter] = useState<string>('auto');
   const [hideRead, setHideRead] = useState(false);
   const [railMode, setRailMode] = useState<RailMode>('notifications');
   const [railSort, setRailSort] = useState<ActivitySort>('urgency');
@@ -269,12 +278,149 @@ export const MyWorkView: React.FC = () => {
     [issues, currentUser]
   );
 
+  const liveWatch = normalizeLiveWatch(preferences.liveWatch);
+  const watchableDashboardQueues = useMemo(
+    () => getWatchableDashboardQueues(importedDashboards),
+    [importedDashboards]
+  );
+  const hasAnyWatchedSources =
+    liveWatch.watchedDashboardGadgetIds.length > 0 ||
+    liveWatch.watchedQueueIds.length > 0 ||
+    liveWatch.watchedProjectKeys.length > 0;
+
+  const effectiveNotifSource = useMemo(() => {
+    if (notifSourceFilter === 'auto') {
+      return liveWatch.scopeMode === 'selected-queues-only' && hasAnyWatchedSources
+        ? 'watched'
+        : 'all';
+    }
+    if (notifSourceFilter === 'all') return 'all';
+    if (notifSourceFilter === 'watched') {
+      return hasAnyWatchedSources ? 'watched' : 'all';
+    }
+    if (notifSourceFilter.startsWith('queue:')) {
+      const qId = notifSourceFilter.slice('queue:'.length);
+      return queues.some((q) => q.id === qId) ? notifSourceFilter : 'all';
+    }
+    if (notifSourceFilter.startsWith('dash:')) {
+      return watchableDashboardQueues.some((dq) => dq.watchId === notifSourceFilter)
+        ? notifSourceFilter
+        : 'all';
+    }
+    return 'all';
+  }, [
+    notifSourceFilter,
+    liveWatch.scopeMode,
+    hasAnyWatchedSources,
+    queues,
+    watchableDashboardQueues,
+  ]);
+
+  const effectiveSourceLabel = useMemo(() => {
+    if (effectiveNotifSource === 'all') return null;
+    if (effectiveNotifSource === 'watched') return 'Watched Queues Only';
+    if (effectiveNotifSource.startsWith('dash:')) {
+      const dq = watchableDashboardQueues.find((d) => d.watchId === effectiveNotifSource);
+      return dq ? `Dashboard: ${dq.name}` : 'Dashboard Queue';
+    }
+    if (effectiveNotifSource.startsWith('queue:')) {
+      const qId = effectiveNotifSource.slice('queue:'.length);
+      const q = queues.find((item) => item.id === qId);
+      return q ? `Queue: ${q.name}` : 'Service Queue';
+    }
+    return null;
+  }, [effectiveNotifSource, watchableDashboardQueues, queues]);
+
   const issueByKey = useMemo(() => new Map(issues.map((i) => [i.key, i])), [issues]);
+  const notifIssueByKey = useMemo(() => {
+    const map = new Map<string, Issue>();
+    const watchIdsByKey = new Map<string, string[]>();
+    for (const dq of watchableDashboardQueues) {
+      for (const k of dq.issueKeys) {
+        const list = watchIdsByKey.get(k);
+        if (list) list.push(dq.watchId);
+        else watchIdsByKey.set(k, [dq.watchId]);
+      }
+    }
+    for (const iss of issues) {
+      const extra = watchIdsByKey.get(iss.key);
+      if (extra && extra.length > 0) {
+        map.set(iss.key, {
+          ...iss,
+          queueIds: Array.from(new Set([...(iss.queueIds ?? []), ...extra])),
+        });
+      } else {
+        map.set(iss.key, iss);
+      }
+    }
+    return map;
+  }, [issues, watchableDashboardQueues]);
   const readSet = useMemo(() => new Set(readNotifIds), [readNotifIds]);
 
+  const scopedNotifications = useMemo(() => {
+    if (effectiveNotifSource === 'all') return activity.notifications;
+    return activity.notifications.filter((n) => {
+      const iss = notifIssueByKey.get(n.issueKey);
+      if (!iss) return false;
+      return issueMatchesNotificationSource(
+        iss,
+        effectiveNotifSource,
+        liveWatch,
+        queues,
+        watchableDashboardQueues,
+        currentUser.accountId
+      );
+    });
+  }, [
+    activity.notifications,
+    effectiveNotifSource,
+    notifIssueByKey,
+    liveWatch,
+    queues,
+    watchableDashboardQueues,
+    currentUser.accountId,
+  ]);
+
+  const scopedRecentComments = useMemo(() => {
+    if (effectiveNotifSource === 'all') return activity.recentComments;
+    return activity.recentComments.filter((c) => {
+      const iss = notifIssueByKey.get(c.issueKey);
+      if (!iss) return false;
+      return issueMatchesNotificationSource(
+        iss,
+        effectiveNotifSource,
+        liveWatch,
+        queues,
+        watchableDashboardQueues,
+        currentUser.accountId
+      );
+    });
+  }, [
+    activity.recentComments,
+    effectiveNotifSource,
+    notifIssueByKey,
+    liveWatch,
+    queues,
+    watchableDashboardQueues,
+    currentUser.accountId,
+  ]);
+
+  const scopedNeedsReplyCount = useMemo(
+    () => scopedNotifications.filter((n) => n.waitingOnMe).length,
+    [scopedNotifications]
+  );
+  const scopedMentionCount = useMemo(
+    () => scopedNotifications.filter((n) => n.kind === 'mention').length,
+    [scopedNotifications]
+  );
+  const scopedSlaRiskCount = useMemo(
+    () => scopedNotifications.filter((n) => n.kind === 'sla-risk').length,
+    [scopedNotifications]
+  );
+
   const unreadNotifications = useMemo(
-    () => activity.notifications.filter((n) => !readSet.has(n.id)),
-    [activity.notifications, readSet]
+    () => scopedNotifications.filter((n) => !readSet.has(n.id)),
+    [scopedNotifications, readSet]
   );
 
   const markRead = (id: string) => {
@@ -296,7 +442,7 @@ export const MyWorkView: React.FC = () => {
 
   const markAllRead = () => {
     const merged = Array.from(
-      new Set([...readNotifIds, ...activity.notifications.map((n) => n.id)])
+      new Set([...readNotifIds, ...scopedNotifications.map((n) => n.id)])
     );
     setReadNotifIds(merged);
     saveReadNotificationIds(readNotifStorageKey, merged);
@@ -419,14 +565,14 @@ export const MyWorkView: React.FC = () => {
 
     if (activityFilter === 'comments') {
       const base = q
-        ? activity.recentComments.filter(
+        ? scopedRecentComments.filter(
             (c) =>
               c.issueKey.toLowerCase().includes(q) ||
               c.issueSummary.toLowerCase().includes(q) ||
               c.bodyText.toLowerCase().includes(q) ||
               c.author.displayName.toLowerCase().includes(q)
           )
-        : activity.recentComments;
+        : scopedRecentComments;
 
       return [...base].sort((a, b) => {
         if (activitySort === 'urgency' && b.urgencyScore !== a.urgencyScore) {
@@ -436,7 +582,7 @@ export const MyWorkView: React.FC = () => {
       });
     }
 
-    let list = activity.notifications;
+    let list = scopedNotifications;
     if (activityFilter === 'needs-reply') {
       list = list.filter((n) => n.waitingOnMe);
     } else if (activityFilter === 'mention') {
@@ -461,10 +607,10 @@ export const MyWorkView: React.FC = () => {
       }
       return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
     });
-  }, [activity, activityFilter, activitySort, hideRead, readSet, search]);
+  }, [scopedNotifications, scopedRecentComments, activityFilter, activitySort, hideRead, readSet, search]);
 
   const railNotifications = useMemo(() => {
-    const ordered = [...activity.notifications].sort((a, b) => {
+    const ordered = [...scopedNotifications].sort((a, b) => {
       const aRead = readSet.has(a.id) ? 1 : 0;
       const bRead = readSet.has(b.id) ? 1 : 0;
       if (aRead !== bRead) return aRead - bRead;
@@ -474,17 +620,17 @@ export const MyWorkView: React.FC = () => {
       return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
     });
     return ordered.slice(0, 6);
-  }, [activity.notifications, readSet, railSort]);
+  }, [scopedNotifications, readSet, railSort]);
 
   const railComments = useMemo(() => {
-    const ordered = [...activity.recentComments].sort((a, b) => {
+    const ordered = [...scopedRecentComments].sort((a, b) => {
       if (railSort === 'urgency' && b.urgencyScore !== a.urgencyScore) {
         return b.urgencyScore - a.urgencyScore;
       }
       return new Date(b.created).getTime() - new Date(a.created).getTime();
     });
     return ordered.slice(0, 6);
-  }, [activity.recentComments, railSort]);
+  }, [scopedRecentComments, railSort]);
 
   const handleQuickCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -784,8 +930,8 @@ export const MyWorkView: React.FC = () => {
             {unreadNotifications.length}
           </div>
           <div className="mt-1 text-[11px] text-txt-muted truncate">
-            {activity.needsReplyCount} waiting on reply ·{' '}
-            {activity.mentionCount + activity.slaRiskCount} mentions/alerts
+            {scopedNeedsReplyCount} waiting on reply ·{' '}
+            {scopedMentionCount + scopedSlaRiskCount} mentions/alerts
           </div>
         </button>
 
@@ -888,10 +1034,10 @@ export const MyWorkView: React.FC = () => {
                 <div className="flex flex-wrap items-center gap-1">
                   {(
                     [
-                      ['all', `All Alerts (${activity.notifications.length})`],
-                      ['needs-reply', `Needs Reply (${activity.needsReplyCount})`],
-                      ['mention', `@Mentions (${activity.mentionCount})`],
-                      ['comments', `All Comments (${activity.recentComments.length})`],
+                      ['all', `All Alerts (${scopedNotifications.length})`],
+                      ['needs-reply', `Needs Reply (${scopedNeedsReplyCount})`],
+                      ['mention', `@Mentions (${scopedMentionCount})`],
+                      ['comments', `All Comments (${scopedRecentComments.length})`],
                     ] as Array<[ActivityFilter, string]>
                   ).map(([filterId, label]) => (
                     <button
@@ -909,7 +1055,43 @@ export const MyWorkView: React.FC = () => {
                   ))}
                 </div>
 
-                <div className="flex items-center gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <select
+                    value={effectiveNotifSource}
+                    onChange={(e) => setNotifSourceFilter(e.target.value)}
+                    aria-label="Filter notifications by queue"
+                    className="max-w-[190px] rounded-md border border-subtle bg-elevated px-2 py-1 text-[11px] text-txt-primary focus:border-accent focus:outline-none"
+                  >
+                    <option value="all">All Sources</option>
+                    {hasAnyWatchedSources && (
+                      <option value="watched">
+                        Watched Queues Only (
+                        {liveWatch.watchedDashboardGadgetIds.length +
+                          liveWatch.watchedQueueIds.length +
+                          liveWatch.watchedProjectKeys.length}
+                        )
+                      </option>
+                    )}
+                    {watchableDashboardQueues.length > 0 && (
+                      <optgroup label="Imported Dashboard Queues">
+                        {watchableDashboardQueues.map((dq) => (
+                          <option key={dq.watchId} value={dq.watchId}>
+                            {dq.name} ({dq.dashboardName})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {queues.length > 0 && (
+                      <optgroup label="Service Queues">
+                        {queues.map((q) => (
+                          <option key={q.id} value={`queue:${q.id}`}>
+                            {q.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+
                   <select
                     value={activitySort}
                     onChange={(e) => setActivitySort(e.target.value as ActivitySort)}
@@ -1144,7 +1326,7 @@ export const MyWorkView: React.FC = () => {
                       : 'text-txt-secondary hover:text-txt-primary'
                   }`}
                 >
-                  Comments ({activity.recentComments.length})
+                  Comments ({scopedRecentComments.length})
                 </button>
               </div>
 
@@ -1156,6 +1338,21 @@ export const MyWorkView: React.FC = () => {
                 {railSort === 'urgency' ? 'Urgency' : 'Newest'}
               </button>
             </div>
+
+            {effectiveSourceLabel && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+                <span className="truncate font-medium">Filtered: {effectiveSourceLabel}</span>
+                <button
+                  type="button"
+                  onClick={() => setNotifSourceFilter('all')}
+                  title="Show all notification sources"
+                  aria-label="Clear queue notification filter"
+                  className="rounded p-0.5 hover:bg-emerald-500/20 shrink-0"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
 
             {railMode === 'notifications' ? (
               railNotifications.length === 0 ? (
