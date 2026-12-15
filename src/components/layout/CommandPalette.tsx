@@ -344,7 +344,9 @@ export const CommandPalette: React.FC = () => {
           subtitle: `${a.objectTypeName}${a.serialNumber ? ` · S/N ${a.serialNumber}` : ''}${
             a.criticality ? ` · ${a.criticality}` : ''
           }`,
-          badge: <AssetStatusBadge status={a.status} />,
+          badge: a.status ? (
+            <AssetStatusBadge status={a.status} category={a.statusCategory} />
+          ) : undefined,
           icon: <Database className="h-4 w-4 text-amber-400" />,
           onSelect: () => openAsset(a.id, true),
         };
@@ -398,7 +400,9 @@ export const CommandPalette: React.FC = () => {
           category: 'Remote Jira & Assets',
           title: `${ra.objectKey}  ${ra.label}`,
           subtitle: `${ra.objectTypeName}${ra.serialNumber ? ` · S/N ${ra.serialNumber}` : ''} · Remote CMDB`,
-          badge: <AssetStatusBadge status={ra.status} />,
+          badge: ra.status ? (
+            <AssetStatusBadge status={ra.status} category={ra.statusCategory} />
+          ) : undefined,
           icon: <Database className="h-4 w-4 text-amber-400" />,
           onSelect: () => {
             const curr = useAppStore.getState();

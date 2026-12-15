@@ -2,14 +2,69 @@ import type {
   AssetObject,
   AssetObjectType,
   AssetReferenceOption,
+  AssetStatusOption,
   AssetTypeAttributeDef,
 } from '../shared/types';
+
+export type AssetStatusTone = 'operational' | 'degraded' | 'maintenance' | 'retired' | 'neutral';
+
+export const DEMO_DEFAULT_STATUS_OPTIONS: AssetStatusOption[] = [
+  { id: 'Operational', name: 'Operational', category: 1 },
+  { id: 'Degraded', name: 'Degraded' },
+  { id: 'Maintenance', name: 'Maintenance', category: 2 },
+  { id: 'Retired', name: 'Retired', category: 0 },
+];
+
+/** Classifies an asset status label and optional Jira status category into a UI visual tone. */
+export function classifyAssetStatusTone(
+  status?: string,
+  category?: number
+): AssetStatusTone {
+  const trimmed = status?.trim() ?? '';
+  if (!trimmed) return 'neutral';
+  if (/degrad|broken|fault|down|offline|error|critical|damaged|lost|stolen|outage|failed/i.test(trimmed)) {
+    return 'degraded';
+  }
+  if (category === 0) return 'retired';
+  if (category === 2) return 'maintenance';
+  if (category === 1) return 'operational';
+  if (/maint|repair|pending|ordered|action.?needed|in.?stock|transit|loaned|reserved|review|hold/i.test(trimmed)) {
+    return 'maintenance';
+  }
+  if (/retir|dispos|decomm|archived|obsolete|inactive|written.?off|closed|stopped|expired|scrapped/i.test(trimmed)) {
+    return 'retired';
+  }
+  if (/operational|active|running|in.?use|in.?service|deployed|assigned|online|live|enabled|healthy/i.test(trimmed)) {
+    return 'operational';
+  }
+  return 'neutral';
+}
+
+/** Matches a status option first by raw status ID, then by case-insensitive display name. */
+export function findMatchingStatusOption(
+  options: AssetStatusOption[] | undefined,
+  currentName?: string,
+  currentRawId?: string
+): AssetStatusOption | undefined {
+  if (!options || options.length === 0) return undefined;
+  const rawTrimmed = currentRawId?.trim();
+  if (rawTrimmed) {
+    const byId = options.find((opt) => opt.id === rawTrimmed);
+    if (byId) return byId;
+  }
+  const nameLower = currentName?.trim().toLowerCase();
+  if (nameLower) {
+    return options.find((opt) => opt.name.trim().toLowerCase() === nameLower);
+  }
+  return undefined;
+}
 
 export interface MergedAssetAttributeRow {
   def: AssetTypeAttributeDef;
   value: string;
   rawValue?: string;
   rawValues?: string[];
+  statusCategory?: number;
   refObjectId?: string;
   refObjects?: AssetReferenceOption[];
   isEmpty: boolean;
@@ -76,12 +131,33 @@ export function mergeReferenceOptions(
   return Array.from(byId.values());
 }
 
-export function getDisplaySerial(obj: AssetObject): string | undefined {
-  if (obj.serialNumber && obj.serialNumber.trim()) return obj.serialNumber.trim();
-  const attr = obj.attributes.find(
-    (a) => /serial|service.?tag|s\/n|imei/i.test(a.name) && a.value.trim().length > 0
+export const ASSET_SERIAL_ATTR_REGEX = /serial|service.?tag|svc.?tag|s\/n|\bsn\b|imei/i;
+export const ASSET_COPY_PROMINENT_ATTR_REGEX =
+  /serial|service.?tag|svc.?tag|s\/n|\bsn\b|imei|asset.?tag/i;
+
+export function getDisplaySerialInfo(
+  obj: AssetObject
+): { value: string; label: string } | undefined {
+  const matchedAttr = obj.attributes.find(
+    (a) => ASSET_SERIAL_ATTR_REGEX.test(a.name) && a.value.trim().length > 0
   );
-  return attr?.value.trim() || undefined;
+  if (obj.serialNumber && obj.serialNumber.trim()) {
+    return {
+      value: obj.serialNumber.trim(),
+      label: matchedAttr?.name || 'Serial Number',
+    };
+  }
+  if (matchedAttr) {
+    return {
+      value: matchedAttr.value.trim(),
+      label: matchedAttr.name,
+    };
+  }
+  return undefined;
+}
+
+export function getDisplaySerial(obj: AssetObject): string | undefined {
+  return getDisplaySerialInfo(obj)?.value;
 }
 
 const MONTH_NAME_MAP: Record<string, number> = {
@@ -266,22 +342,29 @@ export function mergeAssetAttributesWithDefs(
         value: attr.value,
         rawValue: attr.rawValue,
         rawValues: attr.rawValues,
+        statusCategory:
+          attr.statusCategory ??
+          (def.kind === 'status'
+            ? findMatchingStatusOption(def.statusOptions, attr.value, attr.rawValue)?.category
+            : undefined),
         refObjectId: attr.refObjectId,
         refObjects: attr.refObjects,
         isEmpty: attr.value.trim().length === 0,
       });
     } else {
+      const isStatusName = def.name.toLowerCase() === 'status';
       const syntheticValue =
         def.name.toLowerCase() === 'name'
           ? asset.label
           : def.name.toLowerCase() === 'key'
           ? asset.objectKey
-          : def.name.toLowerCase() === 'status'
+          : isStatusName
           ? asset.status
           : '';
       rows.push({
         def,
         value: syntheticValue,
+        statusCategory: isStatusName ? asset.statusCategory : undefined,
         isEmpty: syntheticValue.trim().length === 0,
       });
     }
@@ -317,6 +400,7 @@ export function mergeAssetAttributesWithDefs(
       value: attr.value,
       rawValue: attr.rawValue,
       rawValues: attr.rawValues,
+      statusCategory: attr.statusCategory,
       refObjectId: attr.refObjectId,
       refObjects: attr.refObjects,
       isEmpty: attr.value.trim().length === 0,
@@ -371,7 +455,7 @@ export function buildAssetsCsvMatrix(
       obj.objectKey,
       obj.label,
       obj.objectTypeName,
-      obj.status,
+      attrByLower.get('status') || obj.status,
       getDisplaySerial(obj) ?? '',
       obj.owner?.displayName ?? '',
       obj.updated,

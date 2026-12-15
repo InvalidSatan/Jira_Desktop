@@ -26,6 +26,7 @@ import type {
   AssetSchema,
   AssetSearchResponse,
   AssetStatus,
+  AssetStatusOption,
   AssetTypeAttributeDef,
   AttachmentUploadInput,
   Board,
@@ -362,12 +363,13 @@ export function buildAssetCreateAttributesPayload(
   }
 
   if (input.status) {
-    const statusDef = defs.find(
-      (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
-    );
+    const statusDef =
+      defs.find((d) => d.name.toLowerCase() === 'status') ??
+      defs.find((d) => d.kind === 'status');
     if (statusDef) {
+      const statusLower = input.status.trim().toLowerCase();
       const matchedStatus = statusDef.statusOptions?.find(
-        (st) => st.name.toLowerCase() === input.status.toLowerCase()
+        (st) => st.id === input.status || st.name.toLowerCase() === statusLower
       );
       pushValues(statusDef.id, [matchedStatus ? matchedStatus.id : input.status], false);
     }
@@ -492,7 +494,7 @@ function extractErrorMessage(status: number, bodyText: string, endpointLabel?: s
   return `Jira API request failed (HTTP ${status}${ctx}): ${bodyText.slice(0, 200)}`;
 }
 
-const SERIAL_ATTR_REGEX = /serial|service.?tag|s\/n|asset.?tag|imei|barcode/i;
+const SERIAL_ATTR_REGEX = /serial|service.?tag|svc.?tag|s\/n|\bsn\b|asset.?tag|imei|barcode/i;
 
 export function buildSerialAqlCandidates(
   query: string,
@@ -986,13 +988,104 @@ export function buildReferenceAqlCandidates(
   return candidates;
 }
 
+export function extractStatusTypesFromResponse(resp: any): AssetStatusOption[] {
+  const list: any[] = Array.isArray(resp)
+    ? resp
+    : Array.isArray(resp?.values)
+    ? resp.values
+    : Array.isArray(resp?.statusTypes)
+    ? resp.statusTypes
+    : [];
+  const out: AssetStatusOption[] = [];
+  for (const s of list) {
+    if (!s || s.id === undefined || s.id === null) continue;
+    const id = String(s.id).trim();
+    const name = String(s.name ?? s.displayName ?? '').trim();
+    if (!id || !name) continue;
+    const rawCat = s.category;
+    const parsedCat =
+      rawCat !== undefined && rawCat !== null && rawCat !== '' && Number.isFinite(Number(rawCat))
+        ? Number(rawCat)
+        : undefined;
+    const objectSchemaId = normalizeAssetId(s.objectSchemaId);
+    out.push({
+      id,
+      name,
+      ...(parsedCat !== undefined ? { category: parsedCat } : {}),
+      ...(objectSchemaId ? { objectSchemaId } : {}),
+    });
+  }
+  return out;
+}
+
+export function parseAllowedStatusIds(raw: any): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (val: unknown) => {
+    if (val === undefined || val === null) return;
+    if (typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      add(obj.id ?? obj.value ?? obj.name);
+      return;
+    }
+    const str = String(val).trim();
+    if (!str) return;
+    if (str.includes(',')) {
+      for (const part of str.split(',')) {
+        const clean = part.trim();
+        if (clean && !seen.has(clean)) {
+          seen.add(clean);
+          out.push(clean);
+        }
+      }
+      return;
+    }
+    if (!seen.has(str)) {
+      seen.add(str);
+      out.push(str);
+    }
+  };
+
+  if (Array.isArray(raw?.typeValueMulti)) {
+    for (const item of raw.typeValueMulti) add(item);
+  }
+  if (out.length === 0 && raw?.typeValue !== undefined && raw?.typeValue !== null) {
+    add(raw.typeValue);
+  }
+  return out;
+}
+
+export function mergeStatusTypeCatalogs(
+  globalTypes: AssetStatusOption[],
+  schemaTypes: AssetStatusOption[],
+  observedTypes: AssetStatusOption[] = [],
+  schemaId?: string
+): AssetStatusOption[] {
+  const byId = new Map<string, AssetStatusOption>();
+  for (const st of globalTypes) {
+    if (!st.objectSchemaId || (schemaId && st.objectSchemaId === schemaId)) {
+      byId.set(st.id, st);
+    }
+  }
+  for (const st of schemaTypes) {
+    byId.set(st.id, st);
+  }
+  for (const st of observedTypes) {
+    if (!byId.has(st.id)) {
+      byId.set(st.id, st);
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export function mapJiraAttributeDef(
   raw: any,
   objectTypeId: string,
-  statusTypes: Array<{ id: string; name: string }> = []
+  statusTypes: AssetStatusOption[] = []
 ): AssetTypeAttributeDef {
   const name = String(raw.name ?? `Attribute ${raw.id ?? ''}`);
   const rawType = Number(raw.type ?? 0);
+  const rawTypeStr = String(raw.type ?? '').trim().toLowerCase();
   const defaultTypeId = Number(raw.defaultType?.id ?? raw.defaultTypeId ?? 0);
   const defaultTypeName = String(raw.defaultType?.name ?? '').trim().toLowerCase();
   const explicitRefTypeId =
@@ -1001,12 +1094,12 @@ export function mapJiraAttributeDef(
   let kind: AssetAttributeKind = 'text';
   if (
     rawType === 1 ||
-    String(raw.type ?? '').toLowerCase() === 'object' ||
+    rawTypeStr === 'object' ||
     Boolean(explicitRefTypeId)
   ) {
     kind = 'reference';
   } else if (rawType === 2) kind = 'user';
-  else if (rawType === 7) kind = 'status';
+  else if (rawType === 7 || rawTypeStr === 'status') kind = 'status';
   else if (rawType === 0) {
     if (defaultTypeId === 1 || defaultTypeId === 3) kind = 'number';
     else if (defaultTypeId === 2) kind = 'boolean';
@@ -1046,16 +1139,24 @@ export function mapJiraAttributeDef(
       ? raw.options.map(String)
       : undefined;
 
-  let statusOptions: Array<{ id: string; name: string }> | undefined;
+  let statusOptions: AssetStatusOption[] | undefined;
   if (kind === 'status' && statusTypes.length > 0) {
-    const allowedIds = Array.isArray(raw.typeValueMulti)
-      ? raw.typeValueMulti.map(String)
-      : undefined;
-    statusOptions =
-      allowedIds && allowedIds.length > 0
-        ? statusTypes.filter((st) => allowedIds.includes(st.id))
-        : statusTypes;
-    if (statusOptions.length === 0) statusOptions = statusTypes;
+    const allowedIds = parseAllowedStatusIds(raw);
+    if (allowedIds.length > 0) {
+      const byId = new Map(statusTypes.map((st) => [st.id, st]));
+      const resolvedById = allowedIds
+        .map((id) => byId.get(id))
+        .filter((st): st is AssetStatusOption => Boolean(st));
+      if (resolvedById.length > 0) {
+        statusOptions = resolvedById;
+      } else {
+        const allowedLower = allowedIds.map((id) => id.toLowerCase());
+        const byName = statusTypes.filter((st) => allowedLower.includes(st.name.toLowerCase()));
+        statusOptions = byName.length > 0 ? byName : statusTypes;
+      }
+    } else {
+      statusOptions = statusTypes;
+    }
   }
 
   const maxCardinality = Number(raw.maximumCardinality ?? 1);
@@ -1103,7 +1204,12 @@ export class JiraCloudClient {
   private attributeKindById = new Map<string, AssetAttributeKind>();
   private serialAttrNamesBySchema = new Map<string, string[]>();
   private allSerialAttrNames = new Set<string>();
-  private statusTypesCache: Array<{ id: string; name: string }> | null = null;
+  private globalStatusTypesCache: AssetStatusOption[] | null = null;
+  private schemaStatusTypesCache = new Map<string, AssetStatusOption[]>();
+  private statusTypeById = new Map<string, AssetStatusOption>();
+  private missingStatusTypeIds = new Set<string>();
+  private observedStatusTypesBySchema = new Map<string, Map<string, AssetStatusOption>>();
+  private objectTypeSchemaById = new Map<string, string>();
   private objectTypeAttrsCache = new Map<string, AssetTypeAttributeDef[]>();
   private issueLinkTypesCache: IssueLinkTypeOption[] | null = null;
   private createMetaIssueTypesCache = new Map<string, CreateMetaIssueType[]>();
@@ -2852,8 +2958,22 @@ export class JiraCloudClient {
       const schemaSerialNames: string[] = [];
       for (const attr of list) {
         if (attr?.id && attr?.name) {
+          const attrId = String(attr.id);
           const name = String(attr.name);
-          this.attributeNameById.set(String(attr.id), name);
+          this.attributeNameById.set(attrId, name);
+          const rawType = Number(attr.type ?? 0);
+          const rawTypeStr = String(attr.type ?? '').trim().toLowerCase();
+          if (rawType === 7 || rawTypeStr === 'status') {
+            this.attributeKindById.set(attrId, 'status');
+          } else if (rawType === 1 || rawTypeStr === 'object') {
+            this.attributeKindById.set(attrId, 'reference');
+          } else if (rawType === 2) {
+            this.attributeKindById.set(attrId, 'user');
+          }
+          const otId = normalizeAssetId(attr.objectType?.id ?? attr.objectTypeId);
+          if (otId && schemaId) {
+            this.objectTypeSchemaById.set(otId, schemaId);
+          }
           if (SERIAL_ATTR_REGEX.test(name)) {
             if (!schemaSerialNames.includes(name)) schemaSerialNames.push(name);
             this.allSerialAttrNames.add(name);
@@ -3146,7 +3266,55 @@ export class JiraCloudClient {
       .filter((k: string) => k.length > 0);
   }
 
+  private recordStatusTypes(entries: AssetStatusOption[], fallbackSchemaId?: string): void {
+    const cleanFallbackSchema = normalizeAssetId(fallbackSchemaId);
+    for (const entry of entries) {
+      this.statusTypeById.set(entry.id, entry);
+      this.missingStatusTypeIds.delete(entry.id);
+      const targetSchema = entry.objectSchemaId ?? cleanFallbackSchema;
+      if (targetSchema) {
+        let map = this.observedStatusTypesBySchema.get(targetSchema);
+        if (!map) {
+          map = new Map<string, AssetStatusOption>();
+          this.observedStatusTypesBySchema.set(targetSchema, map);
+        }
+        map.set(entry.id, entry);
+      }
+    }
+  }
+
+  private recordObservedStatusesFromRawObject(entry: any, fallbackSchemaId?: string): void {
+    const objectSchemaId =
+      normalizeAssetId(entry?.objectType?.objectSchemaId) ??
+      normalizeAssetId(entry?.objectSchemaId) ??
+      normalizeAssetId(fallbackSchemaId);
+    const attrsRaw: any[] = Array.isArray(entry?.attributes) ? entry.attributes : [];
+    const collected: AssetStatusOption[] = [];
+    for (const attr of attrsRaw) {
+      const vals: any[] = Array.isArray(attr?.objectAttributeValues)
+        ? attr.objectAttributeValues
+        : [];
+      for (const v of vals) {
+        if (v?.status && v.status.id !== undefined && v.status.id !== null) {
+          collected.push(...extractStatusTypesFromResponse([v.status]));
+        }
+      }
+    }
+    if (collected.length > 0) {
+      this.recordStatusTypes(collected, objectSchemaId);
+    }
+  }
+
   private normalizeAssetObject(entry: any, fallbackSchemaId?: string): AssetObject {
+    const objectTypeId = String(entry.objectType?.id ?? entry.objectTypeId ?? '');
+    const resolvedSchemaId = String(
+      entry.objectType?.objectSchemaId ?? entry.objectSchemaId ?? fallbackSchemaId ?? ''
+    );
+    if (objectTypeId && resolvedSchemaId) {
+      this.objectTypeSchemaById.set(objectTypeId, resolvedSchemaId);
+    }
+    this.recordObservedStatusesFromRawObject(entry, resolvedSchemaId || undefined);
+
     const attrsRaw: any[] = entry.attributes ?? [];
     const attributes: AssetAttributeValue[] = attrsRaw.map((a) => {
       const attrId = a.objectTypeAttributeId ? String(a.objectTypeAttributeId) : '';
@@ -3219,10 +3387,11 @@ export class JiraCloudClient {
           ? Number(a.objectTypeAttribute.type)
           : undefined;
       const knownKind = attrId ? this.attributeKindById.get(attrId) : undefined;
+      const hasStatusPayload = attrVals.some((v) => Boolean(v?.status));
       const valType: AssetAttributeValue['type'] =
         refObjects.length > 0 || rawTypeNum === 1 || knownKind === 'reference'
           ? 'reference'
-          : rawTypeNum === 7 || knownKind === 'status' || name.toLowerCase() === 'status'
+          : rawTypeNum === 7 || knownKind === 'status' || hasStatusPayload || name.toLowerCase() === 'status'
           ? 'status'
           : rawTypeNum === 2 || knownKind === 'user'
           ? 'user'
@@ -3234,6 +3403,18 @@ export class JiraCloudClient {
           ? 'url'
           : 'text';
 
+      const statusPayload = attrVals.find((v) => v?.status)?.status;
+      const rawStatusCat = statusPayload?.category;
+      const statusCategory =
+        rawStatusCat !== undefined &&
+        rawStatusCat !== null &&
+        rawStatusCat !== '' &&
+        Number.isFinite(Number(rawStatusCat))
+          ? Number(rawStatusCat)
+          : valType === 'status' && rawValue
+          ? this.statusTypeById.get(rawValue)?.category
+          : undefined;
+
       return {
         attributeId: attrId || undefined,
         name,
@@ -3241,25 +3422,23 @@ export class JiraCloudClient {
         value: val,
         rawValue: rawValue || undefined,
         rawValues: rawValues.length > 0 ? rawValues : undefined,
+        ...(statusCategory !== undefined ? { statusCategory } : {}),
         multiValues: displayList.length > 1 ? displayList : undefined,
         refObjectId: refObjId,
         refObjects: refObjects.length > 0 ? refObjects : undefined,
       };
     });
 
-    const statusAttr = attributes.find((a) => a.name.toLowerCase() === 'status')?.value ?? '';
-    const status: AssetStatus = /degrad|broken|fault|down|offline|error|critical|damaged|lost/i.test(
-      statusAttr
-    )
-      ? 'Degraded'
-      : /maint|repair|service|pending|ordered/i.test(statusAttr)
-      ? 'Maintenance'
-      : /retir|dispos|decomm|archived|obsolete|inactive|written.?off/i.test(statusAttr)
-      ? 'Retired'
-      : 'Operational';
+    const statusAttrObj =
+      attributes.find((a) => a.name.toLowerCase() === 'status') ??
+      attributes.find((a) => a.type === 'status');
+    const status: AssetStatus = statusAttrObj?.value.trim() ?? '';
+    const statusCategory =
+      statusAttrObj?.statusCategory ??
+      (statusAttrObj?.rawValue ? this.statusTypeById.get(statusAttrObj.rawValue)?.category : undefined);
 
     const serialAttr = attributes.find(
-      (a) => /serial|service.?tag|s\/n|imei/i.test(a.name) && a.value.trim().length > 0
+      (a) => /serial|service.?tag|svc.?tag|s\/n|\bsn\b|imei/i.test(a.name) && a.value.trim().length > 0
     );
     const assetTagAttr = attributes.find(
       (a) => /asset.?tag|\btag\b/i.test(a.name) && a.value.trim().length > 0
@@ -3291,12 +3470,11 @@ export class JiraCloudClient {
       id: String(entry.id),
       objectKey: String(entry.objectKey ?? `AST-${entry.id}`),
       label: String(entry.label ?? entry.name ?? entry.objectKey ?? 'Asset'),
-      schemaId: String(
-        entry.objectType?.objectSchemaId ?? entry.objectSchemaId ?? fallbackSchemaId ?? ''
-      ),
-      objectTypeId: String(entry.objectType?.id ?? ''),
+      schemaId: resolvedSchemaId,
+      objectTypeId,
       objectTypeName: String(entry.objectType?.name ?? 'Object'),
       status,
+      ...(statusCategory !== undefined ? { statusCategory } : {}),
       serialNumber: serialAttr?.value.trim() || undefined,
       assetTag: assetTagAttr?.value.trim() || undefined,
       attributes,
@@ -3679,32 +3857,107 @@ export class JiraCloudClient {
     };
   }
 
-  async getWorkspaceStatusTypes(workspaceId: string): Promise<Array<{ id: string; name: string }>> {
-    if (this.statusTypesCache) return this.statusTypesCache;
+  async getWorkspaceStatusTypes(workspaceId: string): Promise<AssetStatusOption[]> {
+    if (this.globalStatusTypesCache) return this.globalStatusTypesCache;
     try {
       const resp = await this.requestAssets<any>(workspaceId, '/config/statustype');
-      const list: any[] = Array.isArray(resp)
-        ? resp
-        : Array.isArray(resp?.values)
-        ? resp.values
-        : [];
-      this.statusTypesCache = list
-        .filter((s) => s?.id && s?.name)
-        .map((s) => ({ id: String(s.id), name: String(s.name) }));
-      return this.statusTypesCache;
+      const parsed = extractStatusTypesFromResponse(resp);
+      this.recordStatusTypes(parsed);
+      this.globalStatusTypesCache = parsed;
+      return parsed;
     } catch {
       return [];
     }
   }
 
+  async getSchemaStatusTypes(
+    workspaceId: string,
+    objectSchemaId: string
+  ): Promise<AssetStatusOption[]> {
+    const cleanSchemaId = normalizeAssetId(objectSchemaId);
+    if (!cleanSchemaId) return [];
+    const cached = this.schemaStatusTypesCache.get(cleanSchemaId);
+    if (cached) return cached;
+    try {
+      const resp = await this.requestAssets<any>(
+        workspaceId,
+        `/config/statustype?objectSchemaId=${encodeURIComponent(cleanSchemaId)}`
+      );
+      const parsed = extractStatusTypesFromResponse(resp);
+      this.recordStatusTypes(parsed, cleanSchemaId);
+      this.schemaStatusTypesCache.set(cleanSchemaId, parsed);
+      return parsed;
+    } catch {
+      return [];
+    }
+  }
+
+  private async getStatusTypesForScope(
+    workspaceId: string,
+    objectSchemaId?: string,
+    allowedIds: string[] = []
+  ): Promise<AssetStatusOption[]> {
+    const cleanSchemaId = normalizeAssetId(objectSchemaId);
+    const [globalTypes, schemaTypes] = await Promise.all([
+      this.getWorkspaceStatusTypes(workspaceId),
+      cleanSchemaId ? this.getSchemaStatusTypes(workspaceId, cleanSchemaId) : Promise.resolve([]),
+    ]);
+
+    const observedTypes = cleanSchemaId
+      ? Array.from(this.observedStatusTypesBySchema.get(cleanSchemaId)?.values() ?? [])
+      : [];
+    const merged = mergeStatusTypeCatalogs(globalTypes, schemaTypes, observedTypes, cleanSchemaId);
+    const mergedById = new Map(merged.map((st) => [st.id, st]));
+
+    const missingIds: string[] = [];
+    for (const id of allowedIds) {
+      if (mergedById.has(id)) continue;
+      const known = this.statusTypeById.get(id);
+      if (known) {
+        mergedById.set(id, known);
+      } else if (!this.missingStatusTypeIds.has(id)) {
+        missingIds.push(id);
+      }
+    }
+
+    if (missingIds.length > 0) {
+      await pMapLimit(missingIds.slice(0, 50), 5, async (id) => {
+        try {
+          const single = await this.requestAssets<any>(
+            workspaceId,
+            `/config/statustype/${encodeURIComponent(id)}`
+          );
+          const parsedList = extractStatusTypesFromResponse(
+            Array.isArray(single) || Array.isArray(single?.values)
+              ? single
+              : single
+              ? [single]
+              : []
+          );
+          const resolved = parsedList[0];
+          if (resolved) {
+            this.recordStatusTypes([resolved], cleanSchemaId);
+            mergedById.set(resolved.id, resolved);
+          } else {
+            this.missingStatusTypeIds.add(id);
+          }
+        } catch {
+          this.missingStatusTypeIds.add(id);
+        }
+      });
+    }
+
+    return Array.from(mergedById.values());
+  }
+
   async getObjectTypeAttributes(
     workspaceId: string,
-    objectTypeId: string
+    objectTypeId: string,
+    schemaId?: string
   ): Promise<AssetTypeAttributeDef[]> {
     const cached = this.objectTypeAttrsCache.get(objectTypeId);
     if (cached) return cached;
 
-    const statusTypes = await this.getWorkspaceStatusTypes(workspaceId);
     const resp = await this.requestAssets<any>(
       workspaceId,
       `/objecttype/${encodeURIComponent(objectTypeId)}/attributes`
@@ -3714,6 +3967,62 @@ export class JiraCloudClient {
       : Array.isArray(resp?.values)
       ? resp.values
       : [];
+
+    let resolvedSchemaId =
+      normalizeAssetId(schemaId) ?? this.objectTypeSchemaById.get(objectTypeId);
+    if (!resolvedSchemaId) {
+      for (const raw of list) {
+        const candidate =
+          normalizeAssetId(raw?.objectType?.objectSchemaId) ??
+          normalizeAssetId(raw?.objectSchemaId);
+        if (candidate) {
+          resolvedSchemaId = candidate;
+          break;
+        }
+      }
+    }
+
+    const hasStatusAttr = list.some(
+      (raw) =>
+        Number(raw?.type ?? 0) === 7 ||
+        String(raw?.type ?? '').trim().toLowerCase() === 'status'
+    );
+
+    if (hasStatusAttr && !resolvedSchemaId) {
+      try {
+        const otMeta = await this.requestAssets<any>(
+          workspaceId,
+          `/objecttype/${encodeURIComponent(objectTypeId)}`
+        );
+        resolvedSchemaId =
+          normalizeAssetId(otMeta?.objectSchemaId) ?? normalizeAssetId(otMeta?.objectSchema?.id);
+      } catch {
+        // Optional objectType metadata lookup
+      }
+    }
+
+    if (resolvedSchemaId) {
+      this.objectTypeSchemaById.set(objectTypeId, resolvedSchemaId);
+    }
+
+    let statusTypes: AssetStatusOption[] = [];
+    if (hasStatusAttr) {
+      const allowedIds: string[] = [];
+      const seenAllowed = new Set<string>();
+      for (const raw of list) {
+        const isStatus =
+          Number(raw?.type ?? 0) === 7 ||
+          String(raw?.type ?? '').trim().toLowerCase() === 'status';
+        if (!isStatus) continue;
+        for (const id of parseAllowedStatusIds(raw)) {
+          if (!seenAllowed.has(id)) {
+            seenAllowed.add(id);
+            allowedIds.push(id);
+          }
+        }
+      }
+      statusTypes = await this.getStatusTypesForScope(workspaceId, resolvedSchemaId, allowedIds);
+    }
 
     const defs = list.map((raw) => {
       const def = mapJiraAttributeDef(raw, objectTypeId, statusTypes);
@@ -3739,13 +4048,21 @@ export class JiraCloudClient {
     ]);
 
     const objectTypeId = String(rawObj.objectType?.id ?? rawObj.objectTypeId ?? '');
+    const schemaId =
+      normalizeAssetId(rawObj.objectType?.objectSchemaId) ??
+      normalizeAssetId(rawObj.objectSchemaId);
+    if (objectTypeId && schemaId) {
+      this.objectTypeSchemaById.set(objectTypeId, schemaId);
+    }
+    this.recordObservedStatusesFromRawObject(rawObj, schemaId);
+
     const attributes = objectTypeId
-      ? await this.getObjectTypeAttributes(workspaceId, objectTypeId).catch(
+      ? await this.getObjectTypeAttributes(workspaceId, objectTypeId, schemaId).catch(
           () => [] as AssetTypeAttributeDef[]
         )
       : [];
 
-    const normalized = this.normalizeAssetObject(rawObj);
+    const normalized = this.normalizeAssetObject(rawObj, schemaId);
     return {
       object: {
         ...normalized,
@@ -3800,7 +4117,11 @@ export class JiraCloudClient {
   }
 
   async createAssetObject(workspaceId: string, input: CreateAssetInput): Promise<AssetObject> {
-    const defs = await this.getObjectTypeAttributes(workspaceId, input.objectTypeId);
+    const defs = await this.getObjectTypeAttributes(
+      workspaceId,
+      input.objectTypeId,
+      input.schemaId
+    );
     let attributes = buildAssetCreateAttributesPayload(input, defs);
     if (attributes.length === 0) {
       attributes = [
@@ -3826,18 +4147,23 @@ export class JiraCloudClient {
     patch: Partial<AssetObject>
   ): Promise<void> {
     let objectTypeId = patch.objectTypeId;
+    let schemaId = normalizeAssetId(patch.schemaId);
     if (!objectTypeId) {
       const existing = await this.requestAssets<any>(
         workspaceId,
         `/object/${encodeURIComponent(objectId)}`
       );
       objectTypeId = String(existing?.objectType?.id ?? existing?.objectTypeId ?? '');
+      schemaId =
+        schemaId ??
+        normalizeAssetId(existing?.objectType?.objectSchemaId) ??
+        normalizeAssetId(existing?.objectSchemaId);
     }
     if (!objectTypeId) {
       throw new Error('Could not resolve asset objectTypeId for update.');
     }
 
-    const defs = await this.getObjectTypeAttributes(workspaceId, objectTypeId);
+    const defs = await this.getObjectTypeAttributes(workspaceId, objectTypeId, schemaId);
     const attributes: Array<{
       objectTypeAttributeId: string;
       objectAttributeValues: Array<{ value: string }>;
@@ -3854,16 +4180,19 @@ export class JiraCloudClient {
     }
 
     if (patch.status !== undefined) {
-      const statusDef = defs.find(
-        (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
-      );
+      const statusDef =
+        defs.find((d) => d.name.toLowerCase() === 'status') ??
+        defs.find((d) => d.kind === 'status');
       if (statusDef) {
+        const statusLower = patch.status.trim().toLowerCase();
         const matchedStatus = statusDef.statusOptions?.find(
-          (st) => st.name.toLowerCase() === patch.status!.toLowerCase()
+          (st) => st.id === patch.status || st.name.toLowerCase() === statusLower
         );
         attributes.push({
           objectTypeAttributeId: statusDef.id,
-          objectAttributeValues: [{ value: matchedStatus ? matchedStatus.id : patch.status }],
+          objectAttributeValues: patch.status.trim()
+            ? [{ value: matchedStatus ? matchedStatus.id : patch.status }]
+            : [],
         });
       }
     }
@@ -4580,8 +4909,12 @@ export class JiraCloudClient {
                     ? otResp.values
                     : [];
                   for (const ot of otList) {
+                    const otId = String(ot.id);
+                    if (otId && sid) {
+                      this.objectTypeSchemaById.set(otId, sid);
+                    }
                     assetObjectTypes.push({
-                      id: String(ot.id),
+                      id: otId,
                       schemaId: sid,
                       parentObjectTypeId: ot.parentObjectTypeId
                         ? String(ot.parentObjectTypeId)

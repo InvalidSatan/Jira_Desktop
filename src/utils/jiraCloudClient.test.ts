@@ -1559,3 +1559,253 @@ describe('JiraCloudClient Data Center PAT & fetchImpl support', () => {
     );
   });
 });
+
+describe('JiraCloudClient Assets status type resolution & status preservation', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('merges global and schema-scoped statuses without leaking unrelated schemas for unrestricted and restricted attributes', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/objecttype/50/attributes')) {
+        return new Response(
+          JSON.stringify([
+            { id: '101', name: 'Name', type: 0, editable: true, label: true, minimumCardinality: 1 },
+            { id: '102', name: 'Status', type: 7, editable: true, typeValueMulti: [] },
+            { id: '103', name: 'Audit Status', type: 7, editable: true, typeValueMulti: ['1', '2', '10', '11'] },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/config/statustype')) {
+        return new Response(
+          JSON.stringify([
+            { id: '1', name: 'Action Needed', category: 2, objectSchemaId: null },
+            { id: '2', name: 'Active', category: 1, objectSchemaId: null },
+            { id: '99', name: 'Other Schema Only', category: 0, objectSchemaId: '77' },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/config/statustype?objectSchemaId=12')) {
+        return new Response(
+          JSON.stringify([
+            { id: '10', name: 'In Stock', category: 2, objectSchemaId: '12' },
+            { id: '11', name: 'Deployed', category: 1, objectSchemaId: '12' },
+            { id: '12', name: 'Retired', category: 0, objectSchemaId: '12' },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const defs = await client.getObjectTypeAttributes('ws-1', '50', '12');
+    const mainStatus = defs.find((d) => d.id === '102')!;
+    const restrictedStatus = defs.find((d) => d.id === '103')!;
+
+    expect(mainStatus.kind).toBe('status');
+    expect(mainStatus.statusOptions?.map((s) => s.name)).toEqual([
+      'Action Needed',
+      'Active',
+      'In Stock',
+      'Deployed',
+      'Retired',
+    ]);
+    expect(mainStatus.statusOptions?.some((s) => s.id === '99')).toBe(false);
+
+    expect(restrictedStatus.statusOptions?.map((s) => s.name)).toEqual([
+      'Action Needed',
+      'Active',
+      'In Stock',
+      'Deployed',
+    ]);
+  });
+
+  it('resolves missing status IDs in typeValueMulti via /config/statustype/{id} fallback and discovers objectSchemaId from /objecttype/{id}', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/objecttype/60/attributes')) {
+        return new Response(
+          JSON.stringify([
+            { id: '201', name: 'Status', type: 7, editable: true, typeValueMulti: ['2', '42'] },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/objecttype/60')) {
+        return new Response(
+          JSON.stringify({ id: '60', name: 'Servers', objectSchemaId: '15' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/config/statustype')) {
+        return new Response(
+          JSON.stringify([{ id: '2', name: 'Active', category: 1, objectSchemaId: null }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/config/statustype?objectSchemaId=15')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/config/statustype/42')) {
+        return new Response(
+          JSON.stringify({ id: '42', name: 'Awaiting Disposal', category: 0, objectSchemaId: '15' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const defs = await client.getObjectTypeAttributes('ws-1', '60');
+    expect(defs[0]?.statusOptions).toEqual([
+      { id: '2', name: 'Active', category: 1 },
+      { id: '42', name: 'Awaiting Disposal', category: 0, objectSchemaId: '15' },
+    ]);
+  });
+
+  it('preserves exact Jira status strings and empty unset status in getAssetObjectFull and searchAssetsAql', async () => {
+    const rawObjects = [
+      {
+        id: '501',
+        objectKey: 'IT-501',
+        label: 'Laptop 1',
+        objectType: { id: '50', name: 'Laptop', objectSchemaId: '12' },
+        attributes: [
+          {
+            objectTypeAttributeId: '102',
+            objectTypeAttribute: { id: '102', name: 'Status', type: 7 },
+            objectAttributeValues: [
+              {
+                displayValue: 'Active',
+                status: { id: '2', name: 'Active', category: 1, objectSchemaId: null },
+              },
+            ],
+          },
+        ],
+        updated: '2026-12-15T10:00:00Z',
+      },
+      {
+        id: '502',
+        objectKey: 'IT-502',
+        label: 'Laptop 2',
+        objectType: { id: '50', name: 'Laptop', objectSchemaId: '12' },
+        attributes: [
+          {
+            objectTypeAttributeId: '102',
+            objectTypeAttribute: { id: '102', name: 'Status', type: 7 },
+            objectAttributeValues: [
+              {
+                displayValue: 'In Stock',
+                status: { id: '10', name: 'In Stock', category: 2, objectSchemaId: '12' },
+              },
+            ],
+          },
+        ],
+        updated: '2026-12-15T10:00:00Z',
+      },
+      {
+        id: '503',
+        objectKey: 'IT-503',
+        label: 'Laptop 3',
+        objectType: { id: '50', name: 'Laptop', objectSchemaId: '12' },
+        attributes: [],
+        updated: '2026-12-15T10:00:00Z',
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/object/aql/totalcount')) {
+        return new Response(JSON.stringify({ totalCount: 3 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/object/aql?')) {
+        return new Response(JSON.stringify({ values: rawObjects, isLast: true, total: 3 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/object/502')) {
+        return new Response(JSON.stringify(rawObjects[1]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/object/502/connectedtickets')) {
+        return new Response(JSON.stringify({ tickets: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/objecttype/50/attributes')) {
+        return new Response(
+          JSON.stringify([{ id: '102', name: 'Status', type: 7, editable: true, typeValueMulti: [] }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/config/statustype')) {
+        return new Response(
+          JSON.stringify([
+            { id: '1', name: 'Action Needed', category: 2, objectSchemaId: null },
+            { id: '2', name: 'Active', category: 1, objectSchemaId: null },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/config/statustype?objectSchemaId=12')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    const client = new JiraCloudClient({
+      siteUrl: 'https://acme.atlassian.net',
+      email: 'alice@acme.com',
+      apiToken: 'token-123',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const searchRes = await client.searchAssetsAql('ws-1', 'objectSchemaId = 12');
+    expect(searchRes.objects.map((o) => [o.status, o.statusCategory])).toEqual([
+      ['Active', 1],
+      ['In Stock', 2],
+      ['', undefined],
+    ]);
+
+    const fullRes = await client.getAssetObjectFull('ws-1', '502');
+    expect(fullRes.object.status).toBe('In Stock');
+    expect(fullRes.object.statusCategory).toBe(2);
+    // Observed status from raw objects is merged with global statuses when schema endpoint returned empty
+    const statusDef = fullRes.attributes.find((d) => d.id === '102')!;
+    expect(statusDef.statusOptions?.map((s) => s.name)).toEqual([
+      'Action Needed',
+      'Active',
+      'In Stock',
+    ]);
+  });
+});

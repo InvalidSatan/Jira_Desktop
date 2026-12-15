@@ -308,8 +308,15 @@ export interface ServiceQueue {
   issueCount: number;
 }
 
-export type AssetStatus = 'Operational' | 'Degraded' | 'Maintenance' | 'Retired';
+export type AssetStatus = 'Operational' | 'Degraded' | 'Maintenance' | 'Retired' | (string & {});
 export type AssetCriticality = 'Tier 0' | 'Tier 1' | 'Tier 2' | 'Tier 3';
+
+export interface AssetStatusOption {
+  id: string;
+  name: string;
+  category?: number;
+  objectSchemaId?: string;
+}
 
 export interface AssetSchema {
   id: string;
@@ -383,7 +390,7 @@ export interface AssetTypeAttributeDef {
   required: boolean;
   multiValue: boolean;
   options?: string[];
-  statusOptions?: Array<{ id: string; name: string }>;
+  statusOptions?: AssetStatusOption[];
   referenceObjectTypeId?: string;
   referenceObjectTypeName?: string;
   referenceSchemaId?: string;
@@ -410,6 +417,7 @@ export interface AssetAttributeValue {
   value: string;
   rawValue?: string;
   rawValues?: string[];
+  statusCategory?: number;
   multiValues?: string[];
   refObjectId?: string;
   refObjects?: AssetReferenceOption[];
@@ -451,6 +459,7 @@ export interface AssetObject {
   objectTypeId: string;
   objectTypeName: string;
   status: AssetStatus;
+  statusCategory?: number;
   criticality?: AssetCriticality;
   serialNumber?: string;
   assetTag?: string;
@@ -748,6 +757,7 @@ export interface CreateAssetInput {
   objectTypeId: string;
   label: string;
   status: AssetStatus;
+  statusCategory?: number;
   criticality?: AssetCriticality;
   ownerAccountId?: string;
   attributes: AssetAttributeValue[];
@@ -1061,7 +1071,8 @@ export interface JiraDesktopBridge {
     ) => Promise<{ ok: boolean; issueKeys: string[]; error?: string }>;
     getObjectTypeAttributes: (
       objectTypeId: string,
-      workspaceId?: string
+      workspaceId?: string,
+      schemaId?: string
     ) => Promise<{ ok: boolean; attributes: AssetTypeAttributeDef[]; error?: string }>;
     getAssetObjectFull: (
       objectId: string,

@@ -10,7 +10,11 @@ import type {
   AssetTypeAttributeDef,
 } from '../../../shared/types';
 import { useAppStore } from '../../../store/useAppStore';
-import { resolveAssetAttributeSubmitPayload } from '../../../utils/assetUtils';
+import {
+  DEMO_DEFAULT_STATUS_OPTIONS,
+  findMatchingStatusOption,
+  resolveAssetAttributeSubmitPayload,
+} from '../../../utils/assetUtils';
 import { UserPicker } from '../../common/UserPicker';
 
 interface Props {
@@ -18,14 +22,6 @@ interface Props {
   defaultSchemaId: string;
   defaultObjectTypeId?: string;
   onClose: () => void;
-}
-
-function mapAssetStatus(raw?: string): AssetStatus {
-  const lower = (raw ?? '').trim().toLowerCase();
-  if (lower.includes('degrad')) return 'Degraded';
-  if (lower.includes('maint')) return 'Maintenance';
-  if (lower.includes('retire') || lower.includes('decomm')) return 'Retired';
-  return 'Operational';
 }
 
 function toAttributeValueType(def: AssetTypeAttributeDef): AssetAttributeValue['type'] {
@@ -161,13 +157,13 @@ export const AssetObjectModal: React.FC<Props> = ({
     }
     let cancelled = false;
     setLoadingDefs(true);
-    void loadObjectTypeAttributes(effectiveTypeId).finally(() => {
+    void loadObjectTypeAttributes(effectiveTypeId, schemaId).finally(() => {
       if (!cancelled) setLoadingDefs(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [open, effectiveTypeId, assetTypeAttributes, loadObjectTypeAttributes]);
+  }, [open, effectiveTypeId, schemaId, assetTypeAttributes, loadObjectTypeAttributes]);
 
   const typeDefs = effectiveTypeId ? assetTypeAttributes[effectiveTypeId] ?? [] : [];
   const nameDef = typeDefs.find((d) => d.name.toLowerCase() === 'name');
@@ -190,18 +186,26 @@ export const AssetObjectModal: React.FC<Props> = ({
       const next = { ...prev };
       for (const d of dynamicDefs) {
         if (next[d.id] !== undefined) continue;
-        if (d.kind === 'status') {
-          const defaultStatus =
-            d.statusOptions?.find((s) => s.name.toLowerCase() === 'operational')?.name ??
-            d.statusOptions?.[0]?.name ??
-            'Operational';
-          next[d.id] = defaultStatus;
-          changed = true;
+        if (d.kind === 'status' && d.required) {
+          const opts =
+            d.statusOptions && d.statusOptions.length > 0
+              ? d.statusOptions
+              : workspaceMode !== 'live'
+              ? DEMO_DEFAULT_STATUS_OPTIONS
+              : [];
+          const preferred =
+            opts.find((s) => s.name.toLowerCase() === 'operational') ??
+            opts.find((s) => s.name.toLowerCase() === 'active') ??
+            opts[0];
+          if (preferred) {
+            next[d.id] = preferred.id;
+            changed = true;
+          }
         }
       }
       return changed ? next : prev;
     });
-  }, [open, dynamicDefs]);
+  }, [open, dynamicDefs, workspaceMode]);
 
   // Fetch reference choices when opening a reference attribute picker
   const activeRefDef = dynamicDefs.find((d) => d.id === openRefAttrId && d.kind === 'reference');
@@ -248,7 +252,7 @@ export const AssetObjectModal: React.FC<Props> = ({
 
       const builtAttrs: AssetAttributeValue[] = [];
       const builtRefs: AssetReference[] = [];
-      let derivedStatus: AssetStatus = 'Operational';
+      let derivedStatus: AssetStatus = '';
       let derivedOwnerAccountId: string | undefined;
 
       for (const def of dynamicDefs) {
@@ -281,16 +285,27 @@ export const AssetObjectModal: React.FC<Props> = ({
         if (!rawDraft.trim()) continue;
 
         if (def.kind === 'status') {
-          const matchedChoice = def.statusOptions?.find(
-            (st) => st.name.toLowerCase() === rawDraft.trim().toLowerCase()
-          );
-          derivedStatus = mapAssetStatus(rawDraft);
+          const opts =
+            def.statusOptions && def.statusOptions.length > 0
+              ? def.statusOptions
+              : workspaceMode !== 'live'
+              ? DEMO_DEFAULT_STATUS_OPTIONS
+              : [];
+          const matchedChoice = findMatchingStatusOption(opts, rawDraft, rawDraft);
+          const statusName = matchedChoice?.name ?? rawDraft.trim();
+          const statusRawId = matchedChoice?.id ?? rawDraft.trim();
+          if (def.name.toLowerCase() === 'status' || !derivedStatus) {
+            derivedStatus = statusName;
+          }
           builtAttrs.push({
             attributeId: def.id,
             name: def.name,
             type: 'status',
-            value: rawDraft.trim(),
-            rawValue: matchedChoice?.id ?? rawDraft.trim(),
+            value: statusName,
+            rawValue: statusRawId,
+            ...(matchedChoice?.category !== undefined
+              ? { statusCategory: matchedChoice.category }
+              : {}),
           });
           continue;
         }
@@ -499,26 +514,32 @@ export const AssetObjectModal: React.FC<Props> = ({
                       </label>
 
                       {def.kind === 'status' ? (
-                        <select
-                          value={val}
-                          onChange={(e) => setDraft(def.id, e.target.value)}
-                          className={`w-full rounded-lg border bg-surface px-2.5 py-2 text-xs text-txt-primary focus:outline-none ${borderCls}`}
-                        >
-                          {!def.required && <option value="">— Select —</option>}
-                          {(def.statusOptions && def.statusOptions.length > 0
-                            ? def.statusOptions
-                            : [
-                                { id: 'Operational', name: 'Operational' },
-                                { id: 'Degraded', name: 'Degraded' },
-                                { id: 'Maintenance', name: 'Maintenance' },
-                                { id: 'Retired', name: 'Retired' },
-                              ]
-                          ).map((st) => (
-                            <option key={st.id} value={st.name}>
-                              {st.name}
-                            </option>
-                          ))}
-                        </select>
+                        (() => {
+                          const opts =
+                            def.statusOptions && def.statusOptions.length > 0
+                              ? def.statusOptions
+                              : workspaceMode !== 'live'
+                              ? DEMO_DEFAULT_STATUS_OPTIONS
+                              : [];
+                          return (
+                            <select
+                              value={val}
+                              onChange={(e) => setDraft(def.id, e.target.value)}
+                              className={`w-full rounded-lg border bg-surface px-2.5 py-2 text-xs text-txt-primary focus:outline-none ${borderCls}`}
+                            >
+                              {(!def.required || !val) && (
+                                <option value="" disabled={def.required}>
+                                  — Select —
+                                </option>
+                              )}
+                              {opts.map((st) => (
+                                <option key={st.id} value={st.id}>
+                                  {st.name}
+                                </option>
+                              ))}
+                            </select>
+                          );
+                        })()
                       ) : def.kind === 'select' && def.options && def.options.length > 0 ? (
                         <select
                           value={val}

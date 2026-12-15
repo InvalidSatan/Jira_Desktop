@@ -81,10 +81,12 @@ import {
   loadAttachmentPreview,
 } from '../../utils/attachmentPreviewCache';
 import {
+  copyTextToClipboard,
   formatDuration,
   formatRelativeTime,
   parseDurationToSeconds,
 } from '../../utils/formatters';
+import { getDisplaySerialInfo } from '../../utils/assetUtils';
 import { getModifierLabels } from '../../utils/platform';
 import { AdfRenderer } from '../common/AdfRenderer';
 import { RichAdfComposer } from '../common/RichAdfComposer';
@@ -720,6 +722,7 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [liveTransitions, setLiveTransitions] = useState<IssueTransitionOption[]>([]);
   const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  const [copiedLinkedSerialId, setCopiedLinkedSerialId] = useState<string | null>(null);
   const [uploadingAttachments, setUploadingAttachments] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [storyPointsDraft, setStoryPointsDraft] = useState<string>('');
@@ -1785,40 +1788,85 @@ export const IssueDetailDrawer: React.FC<IssueDetailDrawerProps> = ({
                 <p className="text-xs text-txt-muted">No CMDB configuration items linked to this issue.</p>
               ) : (
                 <div className={`grid gap-2 ${embedded || wide ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
-                  {linkedAssets.map((asset) => (
-                    <div
-                      key={asset.id}
-                      className="group flex items-center justify-between gap-3 rounded-lg border border-subtle bg-elevated px-3 py-2 hover:border-accent/40 transition-colors"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => openAssetTab(asset.id)}
-                        title="Open asset in a tab alongside this ticket"
-                        className="min-w-0 flex-1 text-left"
+                  {linkedAssets.map((asset) => {
+                    const serialInfo = getDisplaySerialInfo(asset);
+                    const serialCopied = copiedLinkedSerialId === asset.id;
+                    return (
+                      <div
+                        key={asset.id}
+                        className="group flex items-center justify-between gap-3 rounded-lg border border-subtle bg-elevated px-3 py-2 hover:border-accent/40 transition-colors"
                       >
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-[11px] font-semibold text-accent whitespace-nowrap shrink-0">
-                            {asset.objectKey}
-                          </span>
-                          <span className="truncate text-xs font-medium text-txt-primary group-hover:text-accent">
-                            {asset.label}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-txt-muted">{asset.objectTypeName}</div>
-                      </button>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <AssetStatusBadge status={asset.status} />
                         <button
                           type="button"
-                          onClick={() => void unlinkAssetFromIssue(issue.key, asset.id)}
-                          title="Unlink asset"
-                          className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-rose-400"
+                          onClick={() => openAssetTab(asset.id)}
+                          title="Open asset in a tab alongside this ticket"
+                          className="min-w-0 flex-1 text-left"
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[11px] font-semibold text-accent whitespace-nowrap shrink-0">
+                              {asset.objectKey}
+                            </span>
+                            <span className="truncate text-xs font-medium text-txt-primary group-hover:text-accent">
+                              {asset.label}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-txt-muted">{asset.objectTypeName}</div>
                         </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {serialInfo && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void copyTextToClipboard(serialInfo.value).then((ok) => {
+                                  if (ok) {
+                                    setCopiedLinkedSerialId(asset.id);
+                                    setTimeout(() => {
+                                      setCopiedLinkedSerialId((cur) =>
+                                        cur === asset.id ? null : cur
+                                      );
+                                    }, 1400);
+                                    pushToast({
+                                      type: 'success',
+                                      title: `Copied ${serialInfo.label}`,
+                                      description: serialInfo.value,
+                                      durationMs: 2200,
+                                    });
+                                  } else {
+                                    pushToast({
+                                      type: 'warning',
+                                      title: 'Could not copy to clipboard',
+                                    });
+                                  }
+                                });
+                              }}
+                              title={`Copy ${serialInfo.label}: ${serialInfo.value}`}
+                              aria-label={`Copy ${serialInfo.label} ${serialInfo.value}`}
+                              className="inline-flex items-center gap-1 rounded border border-subtle bg-surface px-1.5 py-0.5 font-mono text-[10.5px] text-txt-secondary hover:border-accent/50 hover:text-accent transition-colors"
+                            >
+                              <span className="max-w-[120px] truncate">{serialInfo.value}</span>
+                              {serialCopied ? (
+                                <Check className="h-2.5 w-2.5 text-emerald-400 shrink-0" />
+                              ) : (
+                                <Copy className="h-2.5 w-2.5 opacity-75 shrink-0" />
+                              )}
+                            </button>
+                          )}
+                          {asset.status && (
+                            <AssetStatusBadge status={asset.status} category={asset.statusCategory} />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void unlinkAssetFromIssue(issue.key, asset.id)}
+                            title="Unlink asset"
+                            className="rounded p-1 text-txt-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

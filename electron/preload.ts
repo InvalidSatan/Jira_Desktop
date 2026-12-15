@@ -157,8 +157,8 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:searchAssetReferenceObjects', req),
     getAssetConnectedIssues: (objectId, workspaceId) =>
       ipcRenderer.invoke('jira:getAssetConnectedIssues', objectId, workspaceId),
-    getObjectTypeAttributes: (objectTypeId, workspaceId) =>
-      ipcRenderer.invoke('jira:getObjectTypeAttributes', objectTypeId, workspaceId),
+    getObjectTypeAttributes: (objectTypeId, workspaceId, schemaId) =>
+      ipcRenderer.invoke('jira:getObjectTypeAttributes', objectTypeId, workspaceId, schemaId),
     getAssetObjectFull: (objectId, workspaceId) =>
       ipcRenderer.invoke('jira:getAssetObjectFull', objectId, workspaceId),
     updateAssetAttribute: (input) => ipcRenderer.invoke('jira:updateAssetAttribute', input),

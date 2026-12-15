@@ -33,14 +33,17 @@ import type {
 } from '../../../shared/types';
 import { useAppStore } from '../../../store/useAppStore';
 import {
-  getDisplaySerial,
+  ASSET_COPY_PROMINENT_ATTR_REGEX,
+  DEMO_DEFAULT_STATUS_OPTIONS,
+  findMatchingStatusOption,
+  getDisplaySerialInfo,
   getInitialAssetAttributeDraft,
   mergeAssetAttributesWithDefs,
   mergeReferenceOptions,
   resolveAssetAttributeSubmitPayload,
   type MergedAssetAttributeRow,
 } from '../../../utils/assetUtils';
-import { formatRelativeTime } from '../../../utils/formatters';
+import { copyTextToClipboard, formatRelativeTime } from '../../../utils/formatters';
 import { getModifierLabels } from '../../../utils/platform';
 import {
   AssetStatusBadge,
@@ -90,6 +93,7 @@ export const AssetDetailCard: React.FC<Props> = ({
     openIssue,
     openAssetTab,
     openCreateIssueModal,
+    pushToast,
   } = useAppStore();
 
   const [wide, setWide] = useState(false);
@@ -98,6 +102,7 @@ export const AssetDetailCard: React.FC<Props> = ({
   const [showEmpty, setShowEmpty] = useState(true);
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedSerial, setCopiedSerial] = useState(false);
+  const [copiedAttrId, setCopiedAttrId] = useState<string | null>(null);
 
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deletingAsset, setDeletingAsset] = useState(false);
@@ -197,6 +202,8 @@ export const AssetDetailCard: React.FC<Props> = ({
     setEditingAttrId(null);
     setEditUserAccountId('');
     setAttrFilter('');
+    setCopiedSerial(false);
+    setCopiedAttrId(null);
     setEditRefSelection([]);
     setRefSearchQuery('');
     setRefOptions([]);
@@ -258,20 +265,33 @@ export const AssetDetailCard: React.FC<Props> = ({
     [asset.connectedIssueKeys, asset.id, issues]
   );
 
-  const serial = getDisplaySerial(asset);
+  const serialInfo = getDisplaySerialInfo(asset);
 
-  const statusRow = mergedRows.find(
-    (r) => r.def.kind === 'status' || r.def.name.toLowerCase() === 'status'
-  );
-  const statusChoices =
+  const statusRow =
+    mergedRows.find((r) => r.def.name.toLowerCase() === 'status') ??
+    mergedRows.find((r) => r.def.kind === 'status');
+  const headerStatusChoices =
     statusRow?.def.statusOptions && statusRow.def.statusOptions.length > 0
       ? statusRow.def.statusOptions
-      : [
-          { id: 'Operational', name: 'Operational' },
-          { id: 'Degraded', name: 'Degraded' },
-          { id: 'Maintenance', name: 'Maintenance' },
-          { id: 'Retired', name: 'Retired' },
-        ];
+      : workspaceMode !== 'live'
+      ? DEMO_DEFAULT_STATUS_OPTIONS
+      : [];
+  const showHeaderStatusControl =
+    Boolean(statusRow) ||
+    (typeDefs.length === 0 && Boolean(asset.status)) ||
+    workspaceMode !== 'live';
+  const currentHeaderStatusName = statusRow ? statusRow.value : asset.status;
+  const currentHeaderStatusRawId = statusRow?.rawValue;
+  const matchedHeaderStatus = findMatchingStatusOption(
+    headerStatusChoices,
+    currentHeaderStatusName,
+    currentHeaderStatusRawId
+  );
+  const headerSelectValue = matchedHeaderStatus
+    ? matchedHeaderStatus.id
+    : currentHeaderStatusName
+    ? `__current__:${currentHeaderStatusName}`
+    : '';
 
   const fetchReferenceChoices = useCallback(
     async (def: AssetTypeAttributeDef, query: string) => {
@@ -461,9 +481,18 @@ export const AssetDetailCard: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => {
-                void navigator.clipboard?.writeText(asset.objectKey);
-                setCopiedKey(true);
-                setTimeout(() => setCopiedKey(false), 1400);
+                void copyTextToClipboard(asset.objectKey).then((ok) => {
+                  if (ok) {
+                    setCopiedKey(true);
+                    setTimeout(() => setCopiedKey(false), 1400);
+                    pushToast({
+                      type: 'success',
+                      title: 'Copied Object Key',
+                      description: asset.objectKey,
+                      durationMs: 2000,
+                    });
+                  }
+                });
               }}
               title="Copy Object Key"
               className="inline-flex items-center gap-1 rounded-md border border-accent/35 bg-accent-subtle px-2 py-0.5 font-mono text-xs font-semibold text-accent hover:bg-accent/20"
@@ -605,35 +634,67 @@ export const AssetDetailCard: React.FC<Props> = ({
         {/* Status + Criticality + Owner Row */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <select
-              value={statusRow?.value || asset.status}
-              onChange={(e) => {
-                const chosenName = e.target.value;
-                const matchedChoice = statusChoices.find((c) => c.name === chosenName);
-                if (statusRow) {
-                  void saveAssetAttributeValue(
-                    asset.id,
-                    statusRow.def,
-                    chosenName,
-                    matchedChoice?.id ?? chosenName
-                  );
-                } else {
-                  void updateAssetObject(asset.id, { status: chosenName as AssetStatus });
-                }
-              }}
-              className="rounded-lg border border-subtle bg-canvas px-2 py-1 text-xs font-medium text-txt-primary focus:border-accent focus:outline-none"
-            >
-              {!statusChoices.some((c) => c.name === (statusRow?.value || asset.status)) && (
-                <option value={statusRow?.value || asset.status}>
-                  {statusRow?.value || asset.status}
-                </option>
-              )}
-              {statusChoices.map((opt) => (
-                <option key={opt.id} value={opt.name}>
-                  {opt.name}
-                </option>
+            {showHeaderStatusControl &&
+              (statusRow && !statusRow.def.editable ? (
+                <AssetStatusBadge
+                  status={statusRow.value}
+                  category={statusRow.statusCategory}
+                />
+              ) : (
+                <select
+                  value={headerSelectValue}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.startsWith('__current__:')) return;
+                    if (val === '') {
+                      if (statusRow) {
+                        void saveAssetAttributeValue(asset.id, statusRow.def, '', '');
+                      } else {
+                        void updateAssetObject(asset.id, {
+                          status: '',
+                          objectTypeId: asset.objectTypeId,
+                          schemaId: asset.schemaId,
+                        });
+                      }
+                      return;
+                    }
+                    const chosen = headerStatusChoices.find((c) => c.id === val);
+                    if (!chosen) return;
+                    if (statusRow) {
+                      void saveAssetAttributeValue(
+                        asset.id,
+                        statusRow.def,
+                        chosen.name,
+                        chosen.id
+                      );
+                    } else {
+                      void updateAssetObject(asset.id, {
+                        status: chosen.name as AssetStatus,
+                        statusCategory: chosen.category,
+                        objectTypeId: asset.objectTypeId,
+                        schemaId: asset.schemaId,
+                      });
+                    }
+                  }}
+                  className="rounded-lg border border-subtle bg-canvas px-2 py-1 text-xs font-medium text-txt-primary focus:border-accent focus:outline-none"
+                >
+                  {(!statusRow?.def.required || !currentHeaderStatusName) && (
+                    <option value="" disabled={Boolean(statusRow?.def.required)}>
+                      — No Status —
+                    </option>
+                  )}
+                  {!matchedHeaderStatus && currentHeaderStatusName && (
+                    <option value={`__current__:${currentHeaderStatusName}`}>
+                      {currentHeaderStatusName}
+                    </option>
+                  )}
+                  {headerStatusChoices.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.name}
+                    </option>
+                  ))}
+                </select>
               ))}
-            </select>
             <CriticalityBadge criticality={asset.criticality} />
           </div>
 
@@ -643,29 +704,63 @@ export const AssetDetailCard: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Highlighted Copyable Serial Number */}
-        {serial && (
-          <div className="flex items-center justify-between rounded-lg border border-accent/30 bg-accent-subtle/45 px-2.5 py-1.5">
-            <div className="min-w-0">
-              <div className="text-[10px] uppercase tracking-wider text-txt-muted">
-                Serial Number
-              </div>
-              <div className="truncate font-mono text-xs font-semibold text-txt-primary">
-                {serial}
-              </div>
-            </div>
+        {/* Highlighted Copyable Serial / Service Tag */}
+        {serialInfo && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent-subtle/45 px-2.5 py-1.5">
             <button
               type="button"
               onClick={() => {
-                void navigator.clipboard?.writeText(serial);
-                setCopiedSerial(true);
-                setTimeout(() => setCopiedSerial(false), 1400);
+                void copyTextToClipboard(serialInfo.value).then((ok) => {
+                  if (ok) {
+                    setCopiedSerial(true);
+                    setTimeout(() => setCopiedSerial(false), 1400);
+                    pushToast({
+                      type: 'success',
+                      title: `Copied ${serialInfo.label}`,
+                      description: serialInfo.value,
+                      durationMs: 2200,
+                    });
+                  } else {
+                    pushToast({ type: 'warning', title: 'Could not copy to clipboard' });
+                  }
+                });
               }}
-              title="Copy Serial Number"
-              className="rounded p-1 text-accent hover:bg-hover"
+              title={`Click to copy ${serialInfo.label}`}
+              className="min-w-0 flex-1 text-left group/serial"
+            >
+              <div className="text-[10px] uppercase tracking-wider text-txt-muted">
+                {serialInfo.label}
+              </div>
+              <div className="truncate font-mono text-xs font-semibold text-txt-primary group-hover/serial:text-accent transition-colors">
+                {serialInfo.value}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void copyTextToClipboard(serialInfo.value).then((ok) => {
+                  if (ok) {
+                    setCopiedSerial(true);
+                    setTimeout(() => setCopiedSerial(false), 1400);
+                    pushToast({
+                      type: 'success',
+                      title: `Copied ${serialInfo.label}`,
+                      description: serialInfo.value,
+                      durationMs: 2200,
+                    });
+                  } else {
+                    pushToast({ type: 'warning', title: 'Could not copy to clipboard' });
+                  }
+                });
+              }}
+              title={`Copy ${serialInfo.label}`}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-accent hover:bg-hover shrink-0"
             >
               {copiedSerial ? (
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
+                </>
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}
@@ -856,22 +951,59 @@ export const AssetDetailCard: React.FC<Props> = ({
                               ))}
                             </select>
                           ) : row.def.kind === 'status' ? (
-                            <select
-                              autoFocus
-                              value={editValueDraft}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                const st = statusChoices.find((s) => s.name === val);
-                                void commitInlineEdit(row.def, val, st?.id ?? val);
-                              }}
-                              className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none"
-                            >
-                              {statusChoices.map((st) => (
-                                <option key={st.id} value={st.name}>
-                                  {st.name}
-                                </option>
-                              ))}
-                            </select>
+                            (() => {
+                              const rowChoices =
+                                row.def.statusOptions && row.def.statusOptions.length > 0
+                                  ? row.def.statusOptions
+                                  : workspaceMode !== 'live'
+                                  ? DEMO_DEFAULT_STATUS_OPTIONS
+                                  : [];
+                              const matchedRowChoice = findMatchingStatusOption(
+                                rowChoices,
+                                editValueDraft,
+                                row.rawValue
+                              );
+                              const rowSelectValue = matchedRowChoice
+                                ? matchedRowChoice.id
+                                : editValueDraft
+                                ? `__current__:${editValueDraft}`
+                                : '';
+                              return (
+                                <select
+                                  autoFocus
+                                  value={rowSelectValue}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val.startsWith('__current__:')) return;
+                                    if (val === '') {
+                                      void commitInlineEdit(row.def, '', '');
+                                      return;
+                                    }
+                                    const st = rowChoices.find((s) => s.id === val);
+                                    if (st) {
+                                      void commitInlineEdit(row.def, st.name, st.id);
+                                    }
+                                  }}
+                                  className="w-full rounded-lg border border-accent bg-canvas px-2.5 py-1.5 text-xs text-txt-primary focus:outline-none"
+                                >
+                                  {(!row.def.required || !editValueDraft) && (
+                                    <option value="" disabled={row.def.required}>
+                                      — Select —
+                                    </option>
+                                  )}
+                                  {!matchedRowChoice && editValueDraft && (
+                                    <option value={`__current__:${editValueDraft}`}>
+                                      {editValueDraft}
+                                    </option>
+                                  )}
+                                  {rowChoices.map((st) => (
+                                    <option key={st.id} value={st.id}>
+                                      {st.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              );
+                            })()
                           ) : row.def.kind === 'user' ? (
                             <UserPicker
                               selectedAccountId={editUserAccountId || undefined}
@@ -1217,12 +1349,14 @@ export const AssetDetailCard: React.FC<Props> = ({
                                 </span>
                               ) : row.def.kind === 'status' ? (
                                 <AssetStatusBadge
-                                  status={
-                                    row.value === 'Degraded' ||
-                                    row.value === 'Maintenance' ||
-                                    row.value === 'Retired'
-                                      ? row.value
-                                      : 'Operational'
+                                  status={row.value}
+                                  category={
+                                    row.statusCategory ??
+                                    findMatchingStatusOption(
+                                      row.def.statusOptions,
+                                      row.value,
+                                      row.rawValue
+                                    )?.category
                                   }
                                 />
                               ) : (
@@ -1241,6 +1375,47 @@ export const AssetDetailCard: React.FC<Props> = ({
                               className="rounded p-1 text-txt-muted hover:text-accent shrink-0"
                             >
                               <ExternalLink className="h-3 w-3" />
+                            </button>
+                          )}
+
+                          {!row.isEmpty && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void copyTextToClipboard(row.value).then((ok) => {
+                                  if (ok) {
+                                    setCopiedAttrId(row.def.id);
+                                    setTimeout(() => {
+                                      setCopiedAttrId((cur) => (cur === row.def.id ? null : cur));
+                                    }, 1400);
+                                    pushToast({
+                                      type: 'success',
+                                      title: `Copied ${row.def.name}`,
+                                      description: row.value,
+                                      durationMs: 2000,
+                                    });
+                                  } else {
+                                    pushToast({
+                                      type: 'warning',
+                                      title: 'Could not copy to clipboard',
+                                    });
+                                  }
+                                });
+                              }}
+                              title={`Copy ${row.def.name}`}
+                              aria-label={`Copy ${row.def.name}`}
+                              className={`rounded p-1 hover:bg-hover shrink-0 transition-opacity ${
+                                copiedAttrId === row.def.id ||
+                                ASSET_COPY_PROMINENT_ATTR_REGEX.test(row.def.name)
+                                  ? 'text-accent opacity-100'
+                                  : 'text-txt-muted opacity-0 group-hover:opacity-100 hover:text-accent'
+                              }`}
+                            >
+                              {copiedAttrId === row.def.id ? (
+                                <Check className="h-3 w-3 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
                             </button>
                           )}
 

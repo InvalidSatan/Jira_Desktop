@@ -847,7 +847,13 @@ function getAssetFieldValues(obj: AssetObject, schemas: AssetSchema[], fieldRaw:
     return [obj.objectKey];
   }
   if (f === 'status') {
-    return [obj.status];
+    const vals = [
+      obj.status,
+      ...obj.attributes
+        .filter((a) => a.type === 'status' || a.name.toLowerCase() === 'status')
+        .map((a) => a.value),
+    ].filter((v) => v.trim().length > 0);
+    return Array.from(new Set(vals));
   }
   if (f === 'criticality') {
     return obj.criticality ? [obj.criticality] : [];

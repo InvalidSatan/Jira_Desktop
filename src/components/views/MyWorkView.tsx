@@ -22,6 +22,7 @@ import {
 import { STATUS_CATALOG } from '../../data/demoData';
 import type { IssueStatus } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import { classifyAssetStatusTone } from '../../utils/assetUtils';
 import { formatDuration, formatRelativeTime } from '../../utils/formatters';
 import {
   computeMyWorkActivity,
@@ -31,6 +32,7 @@ import {
   type RecentCommentItem,
 } from '../../utils/myWorkActivity';
 import {
+  AssetStatusBadge,
   IssueTypeIcon,
   PriorityBadge,
   SlaCountdownBadge,
@@ -1408,7 +1410,10 @@ export const MyWorkView: React.FC = () => {
             </div>
             <div className="space-y-2">
               {assetObjects
-                .filter((a) => a.status === 'Degraded' || a.status === 'Maintenance')
+                .filter((a) => {
+                  const tone = classifyAssetStatusTone(a.status, a.statusCategory);
+                  return tone === 'degraded' || tone === 'maintenance';
+                })
                 .map((asset) => (
                   <button
                     key={asset.id}
@@ -1430,14 +1435,7 @@ export const MyWorkView: React.FC = () => {
                         {asset.connectedIssueKeys.length === 1 ? '' : 's'}
                       </div>
                     </div>
-                    <StatusBadge
-                      status={{
-                        id: asset.status,
-                        name: asset.status,
-                        category: asset.status === 'Degraded' ? 'indeterminate' : 'todo',
-                      }}
-                      compact
-                    />
+                    <AssetStatusBadge status={asset.status} category={asset.statusCategory} />
                   </button>
                 ))}
             </div>

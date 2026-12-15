@@ -6,6 +6,7 @@ import type {
   ServiceQueue,
   WorkspaceMode,
 } from '../shared/types';
+import { classifyAssetStatusTone } from './assetUtils';
 
 export function formatCompactCount(count: number): string {
   if (!Number.isFinite(count) || count <= 0) return '0';
@@ -106,7 +107,9 @@ export function computeAssetsSidebarBadge(params: {
   workspaceMode: WorkspaceMode;
 }): { count?: number; degradedCount: number; tone: 'default'; tooltip?: string } {
   const { assetSchemas, assetObjects, assetsTotalCount, workspaceMode } = params;
-  const degradedCount = assetObjects.filter((a) => a.status === 'Degraded').length;
+  const degradedCount = assetObjects.filter(
+    (a) => classifyAssetStatusTone(a.status, a.statusCategory) === 'degraded'
+  ).length;
 
   let total = assetObjects.length;
   if (workspaceMode === 'live') {

@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ASSET_COPY_PROMINENT_ATTR_REGEX,
   buildAssetsCsvMatrix,
+  classifyAssetStatusTone,
   collectDescendantObjectTypeIds,
+  findMatchingStatusOption,
   formatAssetDateInputValue,
   formatAssetDateTimeInputValue,
   getDisplaySerial,
+  getDisplaySerialInfo,
   getInitialAssetAttributeDraft,
   mergeAssetAttributesWithDefs,
   mergeReferenceOptions,
@@ -63,6 +67,61 @@ describe('getDisplaySerial', () => {
       attributes: [{ name: 'Model', value: 'Mac Studio', type: 'text' }],
     });
     expect(getDisplaySerial(asset)).toBeUndefined();
+  });
+
+  it('returns value and matched label via getDisplaySerialInfo across serial, service tag, S/N, SN, and IMEI', () => {
+    const withTopLevelAndAttr = makeSampleAsset({
+      serialNumber: 'DL-SVC-123',
+      attributes: [{ name: 'Service Tag', value: 'DL-SVC-123', type: 'text' }],
+    });
+    expect(getDisplaySerialInfo(withTopLevelAndAttr)).toEqual({
+      value: 'DL-SVC-123',
+      label: 'Service Tag',
+    });
+
+    const withTopLevelOnly = makeSampleAsset({
+      serialNumber: 'TOP-ONLY-1',
+      attributes: [{ name: 'Model', value: 'OptiPlex', type: 'text' }],
+    });
+    expect(getDisplaySerialInfo(withTopLevelOnly)).toEqual({
+      value: 'TOP-ONLY-1',
+      label: 'Serial Number',
+    });
+
+    for (const [label, value] of [
+      ['Service Tag', 'SVC-99'],
+      ['Svc Tag', 'ST-88'],
+      ['S/N', 'SN-77'],
+      ['SN', 'SN-66'],
+      ['IMEI', '354890123456789'],
+    ] as const) {
+      const asset = makeSampleAsset({
+        serialNumber: ' ',
+        attributes: [
+          { name: 'Model', value: 'Device', type: 'text' },
+          { name: label, value: `  ${value}  `, type: 'text' },
+        ],
+      });
+      expect(getDisplaySerialInfo(asset)).toEqual({ value, label });
+    }
+
+    expect(
+      getDisplaySerialInfo(
+        makeSampleAsset({
+          serialNumber: undefined,
+          attributes: [{ name: 'Model', value: 'Mac Studio', type: 'text' }],
+        })
+      )
+    ).toBeUndefined();
+  });
+
+  it('matches prominent copyable identifier attributes and excludes unrelated fields', () => {
+    for (const match of ['Service Tag', 'Serial Number', 'Svc Tag', 'S/N', 'Asset Tag', 'IMEI']) {
+      expect(ASSET_COPY_PROMINENT_ATTR_REGEX.test(match)).toBe(true);
+    }
+    for (const nonMatch of ['Model', 'Hostname', 'Manufacturer', 'Location']) {
+      expect(ASSET_COPY_PROMINENT_ATTR_REGEX.test(nonMatch)).toBe(false);
+    }
   });
 });
 
@@ -687,5 +746,145 @@ describe('resolveAssetAttributeSubmitPayload', () => {
       displayValue: '',
       rawValue: '',
     });
+  });
+});
+
+describe('classifyAssetStatusTone & findMatchingStatusOption', () => {
+  it('classifies demo statuses, Jira numeric categories, degraded keywords, custom labels, and empty strings', () => {
+    expect(classifyAssetStatusTone('Operational')).toBe('operational');
+    expect(classifyAssetStatusTone('Degraded')).toBe('degraded');
+    expect(classifyAssetStatusTone('Maintenance')).toBe('maintenance');
+    expect(classifyAssetStatusTone('Retired')).toBe('retired');
+
+    // Jira category numbers (0=Inactive, 1=Active, 2=Pending)
+    expect(classifyAssetStatusTone('In Service', 1)).toBe('operational');
+    expect(classifyAssetStatusTone('Custom Pending State', 2)).toBe('maintenance');
+    expect(classifyAssetStatusTone('Scrapped', 0)).toBe('retired');
+
+    // Degraded/fault keywords override category=1
+    expect(classifyAssetStatusTone('Hardware Fault', 1)).toBe('degraded');
+    expect(classifyAssetStatusTone('Critical Outage', 2)).toBe('degraded');
+
+    // Custom names without numeric category
+    expect(classifyAssetStatusTone('Active')).toBe('operational');
+    expect(classifyAssetStatusTone('In Stock')).toBe('maintenance');
+    expect(classifyAssetStatusTone('Action Needed')).toBe('maintenance');
+    expect(classifyAssetStatusTone('Decommissioned')).toBe('retired');
+    expect(classifyAssetStatusTone('Custom Unmapped Status')).toBe('neutral');
+
+    // Blank/empty
+    expect(classifyAssetStatusTone('')).toBe('neutral');
+    expect(classifyAssetStatusTone('   ')).toBe('neutral');
+  });
+
+  it('matches status options by raw ID first, then case-insensitive name', () => {
+    const opts = [
+      { id: '1', name: 'Action Needed', category: 2 },
+      { id: '2', name: 'Active', category: 1 },
+      { id: '10', name: 'In Stock', category: 2 },
+    ];
+
+    expect(findMatchingStatusOption(opts, 'Whatever', '10')).toEqual({
+      id: '10',
+      name: 'In Stock',
+      category: 2,
+    });
+    expect(findMatchingStatusOption(opts, '  active ', undefined)).toEqual({
+      id: '2',
+      name: 'Active',
+      category: 1,
+    });
+    expect(findMatchingStatusOption(opts, 'Retired', '999')).toBeUndefined();
+    expect(findMatchingStatusOption(undefined, 'Active', '2')).toBeUndefined();
+  });
+});
+
+describe('assetUtils custom Jira status preservation', () => {
+  it('preserves custom Jira statuses, keeps unset live status empty, and propagates statusCategory', () => {
+    const defs: AssetTypeAttributeDef[] = [
+      {
+        id: 'att-status',
+        objectTypeId: 'ot-laptop',
+        name: 'Status',
+        kind: 'status',
+        editable: true,
+        required: false,
+        multiValue: false,
+        statusOptions: [
+          { id: '1', name: 'Action Needed', category: 2 },
+          { id: '2', name: 'Active', category: 1 },
+          { id: '10', name: 'In Stock', category: 2 },
+        ],
+      },
+    ];
+
+    const assetWithCustom = makeSampleAsset({
+      status: 'In Stock',
+      statusCategory: 2,
+      attributes: [
+        { attributeId: 'att-status', name: 'Status', type: 'status', value: 'In Stock', rawValue: '10' },
+      ],
+    });
+    const rowsCustom = mergeAssetAttributesWithDefs(assetWithCustom, defs);
+    expect(rowsCustom[0].value).toBe('In Stock');
+    expect(rowsCustom[0].isEmpty).toBe(false);
+    expect(rowsCustom[0].statusCategory).toBe(2);
+
+    const unsetAsset = makeSampleAsset({
+      status: '',
+      statusCategory: undefined,
+      attributes: [],
+    });
+    const rowsUnset = mergeAssetAttributesWithDefs(unsetAsset, defs);
+    expect(rowsUnset[0].value).toBe('');
+    expect(rowsUnset[0].isEmpty).toBe(true);
+    expect(rowsUnset[0].statusCategory).toBeUndefined();
+  });
+
+  it('prefers Status attribute value over fallback obj.status in CSV export', () => {
+    const asset = makeSampleAsset({
+      status: 'Active',
+      attributes: [{ name: 'Status', type: 'status', value: 'In Stock' }],
+    });
+    const { rows } = buildAssetsCsvMatrix([asset]);
+    expect(rows[0][3]).toBe('In Stock');
+  });
+
+  it('maps status attributes with typeValueMulti ordering, empty typeValueMulti, comma-separated typeValue, and category', () => {
+    const allStatuses = [
+      { id: '1', name: 'Action Needed', category: 2 },
+      { id: '2', name: 'Active', category: 1 },
+      { id: '10', name: 'In Stock', category: 2, objectSchemaId: '12' },
+      { id: '11', name: 'Deployed', category: 1, objectSchemaId: '12' },
+    ];
+
+    const restricted = mapJiraAttributeDef(
+      { id: '201', name: 'Status', type: 7, typeValueMulti: ['10', '2', '11'] },
+      'ot-hw',
+      allStatuses
+    );
+    expect(restricted.kind).toBe('status');
+    expect(restricted.statusOptions).toEqual([
+      { id: '10', name: 'In Stock', category: 2, objectSchemaId: '12' },
+      { id: '2', name: 'Active', category: 1 },
+      { id: '11', name: 'Deployed', category: 1, objectSchemaId: '12' },
+    ]);
+
+    const unrestricted = mapJiraAttributeDef(
+      { id: '202', name: 'Status', type: 7, typeValueMulti: [] },
+      'ot-hw',
+      allStatuses
+    );
+    expect(unrestricted.statusOptions).toEqual(allStatuses);
+
+    const csvFallback = mapJiraAttributeDef(
+      { id: '203', name: 'Status', type: 7, typeValue: '1,10' },
+      'ot-hw',
+      allStatuses
+    );
+    expect(csvFallback.statusOptions).toEqual([
+      { id: '1', name: 'Action Needed', category: 2 },
+      { id: '10', name: 'In Stock', category: 2, objectSchemaId: '12' },
+    ]);
   });
 });

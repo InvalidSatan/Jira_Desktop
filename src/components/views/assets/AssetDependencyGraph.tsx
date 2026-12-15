@@ -13,6 +13,7 @@ import {
   GRAPH_NODE_W,
   type GraphScopeMode,
 } from '../../../utils/assetGraphLayout';
+import { classifyAssetStatusTone } from '../../../utils/assetUtils';
 
 interface Props {
   objects: AssetObject[];
@@ -372,7 +373,10 @@ export const AssetDependencyGraph: React.FC<Props> = ({
               !connectedIds ||
               (connectedIds.has(edge.from.obj.id) && connectedIds.has(edge.to.obj.id));
             const touchesDegraded =
-              edge.from.obj.status === 'Degraded' || edge.to.obj.status === 'Degraded';
+              classifyAssetStatusTone(edge.from.obj.status, edge.from.obj.statusCategory) ===
+                'degraded' ||
+              classifyAssetStatusTone(edge.to.obj.status, edge.to.obj.statusCategory) ===
+                'degraded';
 
             const stroke =
               isFocused && touchesDegraded
@@ -418,8 +422,10 @@ export const AssetDependencyGraph: React.FC<Props> = ({
           {positioned.map(({ obj, x, y }) => {
             const isSelected = obj.id === selectedAssetId;
             const isFocused = !connectedIds || connectedIds.has(obj.id);
-            const isDegraded = obj.status === 'Degraded';
-            const isMaint = obj.status === 'Maintenance';
+            const tone = classifyAssetStatusTone(obj.status, obj.statusCategory);
+            const isDegraded = tone === 'degraded';
+            const isMaint = tone === 'maintenance';
+            const isRetired = tone === 'retired';
 
             const borderStroke = isSelected
               ? 'var(--accent)'
@@ -433,8 +439,10 @@ export const AssetDependencyGraph: React.FC<Props> = ({
               ? '#F43F5E'
               : isMaint
               ? '#F59E0B'
-              : obj.status === 'Retired'
+              : isRetired
               ? '#64748B'
+              : tone === 'neutral'
+              ? '#38BDF8'
               : '#10B981';
 
             return (

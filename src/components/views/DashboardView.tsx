@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { dataService } from '../../services/dataService';
 import { useAppStore } from '../../store/useAppStore';
+import { classifyAssetStatusTone } from '../../utils/assetUtils';
 import {
   buildSlaAnalytics,
   buildSprintBurndownSeries,
@@ -110,7 +111,9 @@ export const DashboardView: React.FC = () => {
 
   const slaAnalytics = useMemo(() => buildSlaAnalytics(issues), [issues]);
 
-  const operationalAssets = assetObjects.filter((a) => a.status === 'Operational').length;
+  const operationalAssets = assetObjects.filter(
+    (a) => classifyAssetStatusTone(a.status, a.statusCategory) === 'operational'
+  ).length;
   const assetHealthPct =
     assetObjects.length > 0 ? Math.round((operationalAssets / assetObjects.length) * 100) : 100;
 

@@ -72,7 +72,11 @@ import {
   upsertWorkspaceTab,
 } from '../utils/workspaceTabs';
 import { formatDuration } from '../utils/formatters';
-import { collectDescendantObjectTypeIds } from '../utils/assetUtils';
+import {
+  ASSET_SERIAL_ATTR_REGEX,
+  collectDescendantObjectTypeIds,
+  findMatchingStatusOption,
+} from '../utils/assetUtils';
 import { clearAttachmentPreviewCache } from '../utils/attachmentPreviewCache';
 import { buildJiraFieldUpdatePayload } from '../shared/issueFieldUtils';
 import {
@@ -322,7 +326,10 @@ interface AppState {
   ) => Promise<{ ok: boolean; count: number; error?: string }>;
   loadLiveAssetConnectedIssues: (objectId: string) => Promise<void>;
   loadAssetDetails: (objectId: string) => Promise<void>;
-  loadObjectTypeAttributes: (objectTypeId: string) => Promise<AssetTypeAttributeDef[]>;
+  loadObjectTypeAttributes: (
+    objectTypeId: string,
+    schemaId?: string
+  ) => Promise<AssetTypeAttributeDef[]>;
   loadAssetReferenceOptions: (
     def: AssetTypeAttributeDef,
     searchQuery?: string,
@@ -3188,19 +3195,21 @@ export const useAppStore = create<AppState>((set, get) => ({
 
           let defs = get().assetTypeAttributes[obj.objectTypeId];
           if ((!defs || defs.length === 0) && obj.objectTypeId) {
-            defs = await get().loadObjectTypeAttributes(obj.objectTypeId);
+            defs = await get().loadObjectTypeAttributes(obj.objectTypeId, obj.schemaId);
           }
 
           let targetDef: AssetTypeAttributeDef | undefined;
           let resolvedRaw = input.rawValue;
 
           if (input.kind === 'status') {
-            targetDef = defs?.find(
-              (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
-            );
+            targetDef =
+              defs?.find((d) => d.name.toLowerCase() === 'status') ??
+              defs?.find((d) => d.kind === 'status');
             if (targetDef) {
-              const matchedChoice = targetDef.statusOptions?.find(
-                (st) => st.name.toLowerCase() === input.displayValue.toLowerCase()
+              const matchedChoice = findMatchingStatusOption(
+                targetDef.statusOptions,
+                input.displayValue,
+                input.rawValue
               );
               resolvedRaw = matchedChoice?.id ?? input.rawValue ?? input.displayValue;
             }
@@ -3499,7 +3508,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  loadObjectTypeAttributes: async (objectTypeId) => {
+  loadObjectTypeAttributes: async (objectTypeId, schemaId) => {
     if (!objectTypeId) return [];
     const existing = get().assetTypeAttributes[objectTypeId];
     if (existing && existing.length > 0) return existing;
@@ -3512,9 +3521,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       return demoDefs;
     }
 
+    const resolvedSchemaId =
+      schemaId ?? get().assetObjectTypes.find((t) => t.id === objectTypeId)?.schemaId;
+
     const res = await dataService.getObjectTypeAttributesLive(
       objectTypeId,
-      get().connection?.assetsWorkspaceId
+      get().connection?.assetsWorkspaceId,
+      resolvedSchemaId
     );
     if (!res.ok) return [];
     set((s) => ({
@@ -3695,8 +3708,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const trimmedDisplay = displayValue.trim();
     const isNameField = def.name.toLowerCase() === 'name';
-    const isStatusField = def.kind === 'status' || def.name.toLowerCase() === 'status';
-    const isSerialField = /serial|service.?tag|s\/n|imei/i.test(def.name);
+    const isPrimaryStatusField =
+      def.name.toLowerCase() === 'status' ||
+      (def.kind === 'status' &&
+        !target.attributes.some((a) => a.name.toLowerCase() === 'status'));
+    const isSerialField = ASSET_SERIAL_ATTR_REGEX.test(def.name);
     const isOwnerField =
       def.kind === 'user' ||
       def.name.toLowerCase().includes('owner') ||
@@ -3719,13 +3735,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         )
       : undefined;
 
-    const mappedStatus: AssetStatus | undefined = isStatusField
-      ? trimmedDisplay === 'Degraded' ||
-        trimmedDisplay === 'Maintenance' ||
-        trimmedDisplay === 'Retired'
-        ? trimmedDisplay
-        : 'Operational'
-      : undefined;
+    const matchedStatusOpt =
+      def.kind === 'status'
+        ? findMatchingStatusOption(def.statusOptions, trimmedDisplay, rawValue)
+        : undefined;
 
     const nowIso = new Date().toISOString();
     const actorName = get().currentUser.displayName;
@@ -3742,7 +3755,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? o.attributes[idx].value
           : isNameField
           ? o.label
-          : isStatusField
+          : isPrimaryStatusField
           ? o.status
           : '';
 
@@ -3766,6 +3779,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         value: trimmedDisplay,
         rawValue: sendValues[0] ?? '',
         rawValues: sendValues.length > 0 ? sendValues : undefined,
+        ...(def.kind === 'status' && matchedStatusOpt?.category !== undefined
+          ? { statusCategory: matchedStatusOpt.category }
+          : {}),
         multiValues:
           def.kind === 'reference' && extra?.refObjects && extra.refObjects.length > 1
             ? extra.refObjects.map((r) => r.label)
@@ -3831,7 +3847,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         ...o,
         label: isNameField && trimmedDisplay ? trimmedDisplay : o.label,
-        status: mappedStatus ?? o.status,
+        status: isPrimaryStatusField ? trimmedDisplay : o.status,
+        statusCategory: isPrimaryStatusField ? matchedStatusOpt?.category : o.statusCategory,
         serialNumber: isSerialField ? trimmedDisplay || undefined : o.serialNumber,
         owner: isOwnerField && mappedUser ? mappedUser : o.owner,
         attributes: nextAttrs,

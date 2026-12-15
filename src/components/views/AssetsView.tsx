@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Cloud,
   Columns3,
+  Copy,
   Cpu,
   Database,
   Download,
@@ -33,14 +34,21 @@ import type {
   AssetObject,
   AssetObjectType,
   AssetStatus,
+  AssetStatusOption,
+  AssetTypeAttributeDef,
   SavedAssetSearch,
 } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
 import {
   buildAssetsCsvMatrix,
+  classifyAssetStatusTone,
+  DEMO_DEFAULT_STATUS_OPTIONS,
+  findMatchingStatusOption,
   getDisplaySerial,
+  getDisplaySerialInfo,
+  type AssetStatusTone,
 } from '../../utils/assetUtils';
-import { exportToCsv, exportToJson } from '../../utils/formatters';
+import { copyTextToClipboard, exportToCsv, exportToJson } from '../../utils/formatters';
 import { evaluateAql } from '../../utils/queryEngine';
 import { resolveAuthoritativeAssetScopeTotal } from '../../utils/workspaceCounts';
 import {
@@ -143,6 +151,8 @@ export const AssetsView: React.FC = () => {
   const [bulkAttrName, setBulkAttrName] = useState('');
   const [bulkAttrValue, setBulkAttrValue] = useState('');
   const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
+  const [copiedSerialId, setCopiedSerialId] = useState<string | null>(null);
+  const [copiedBulkSerials, setCopiedBulkSerials] = useState(false);
 
   useEffect(() => {
     setViewMode(workspaceMode === 'live' ? 'table' : 'graph');
@@ -154,14 +164,14 @@ export const AssetsView: React.FC = () => {
     setAppliedAql('');
   }, [workspaceMode]);
 
-  useEffect(() => {
-    if (selectedTypeId) {
-      void loadObjectTypeAttributes(selectedTypeId);
-    }
-  }, [selectedTypeId, loadObjectTypeAttributes]);
-
   const currentSchema =
     assetSchemas.find((s) => s.id === activeAssetSchemaId) ?? assetSchemas[0];
+
+  useEffect(() => {
+    if (selectedTypeId) {
+      void loadObjectTypeAttributes(selectedTypeId, currentSchema?.id);
+    }
+  }, [selectedTypeId, currentSchema?.id, loadObjectTypeAttributes]);
 
   const schemaTypes = useMemo(
     () => assetObjectTypes.filter((ot) => !currentSchema || ot.schemaId === currentSchema.id),
@@ -219,6 +229,61 @@ export const AssetsView: React.FC = () => {
     displayedObjects[0] ??
     null;
 
+  // Preload attribute definitions (including status options) for Cards view and Bulk Edit bar
+  useEffect(() => {
+    if (viewMode !== 'cards' || workspaceMode !== 'live') return;
+    const unloaded = new Map<string, string>();
+    for (const obj of displayedObjects) {
+      if (
+        obj.objectTypeId &&
+        !(assetTypeAttributes[obj.objectTypeId]?.length) &&
+        !unloaded.has(obj.objectTypeId)
+      ) {
+        unloaded.set(obj.objectTypeId, obj.schemaId);
+        if (unloaded.size >= 6) break;
+      }
+    }
+    for (const [typeId, sId] of unloaded.entries()) {
+      void loadObjectTypeAttributes(typeId, sId);
+    }
+  }, [viewMode, workspaceMode, displayedObjects, assetTypeAttributes, loadObjectTypeAttributes]);
+
+  useEffect(() => {
+    if (selectedTableIds.length === 0 || workspaceMode !== 'live') return;
+    const selectedSet = new Set(selectedTableIds);
+    const unloaded = new Map<string, string>();
+    for (const obj of displayedObjects) {
+      if (!selectedSet.has(obj.id) || !obj.objectTypeId) continue;
+      if (!(assetTypeAttributes[obj.objectTypeId]?.length) && !unloaded.has(obj.objectTypeId)) {
+        unloaded.set(obj.objectTypeId, obj.schemaId);
+        if (unloaded.size >= 6) break;
+      }
+    }
+    for (const [typeId, sId] of unloaded.entries()) {
+      void loadObjectTypeAttributes(typeId, sId);
+    }
+  }, [selectedTableIds, workspaceMode, displayedObjects, assetTypeAttributes, loadObjectTypeAttributes]);
+
+  const livePulseBuckets = useMemo(() => {
+    if (workspaceMode !== 'live') return [];
+    const grouped = new Map<string, { label: string; count: number; category?: number }>();
+    for (const o of assetObjects) {
+      const label = o.status?.trim() || 'No Status';
+      const existing = grouped.get(label);
+      if (existing) {
+        existing.count += 1;
+        if (existing.category === undefined && o.statusCategory !== undefined) {
+          existing.category = o.statusCategory;
+        }
+      } else {
+        grouped.set(label, { label, count: 1, category: o.statusCategory });
+      }
+    }
+    return Array.from(grouped.values())
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+      .slice(0, 6);
+  }, [workspaceMode, assetObjects]);
+
   // Gather candidate custom attribute column names from displayed objects & active type definition
   const availableCustomColumns = useMemo(() => {
     const reserved = new Set(['key', 'name', 'status', 'serial number']);
@@ -258,15 +323,41 @@ export const AssetsView: React.FC = () => {
       : editableBulkAttributes[0] ?? '';
 
   const bulkStatusChoices = useMemo(() => {
-    const typeDefs = selectedTypeId ? assetTypeAttributes[selectedTypeId] : undefined;
-    const statusDef = typeDefs?.find(
-      (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
-    );
-    if (statusDef?.statusOptions && statusDef.statusOptions.length > 0) {
-      return statusDef.statusOptions.map((s) => s.name);
+    const byNameLower = new Map<string, AssetStatusOption>();
+    const addStatusDefs = (defs?: AssetTypeAttributeDef[]) => {
+      if (!defs) return;
+      const statusDef =
+        defs.find((d) => d.name.toLowerCase() === 'status') ??
+        defs.find((d) => d.kind === 'status');
+      for (const opt of statusDef?.statusOptions ?? []) {
+        const key = opt.name.trim().toLowerCase();
+        if (key && !byNameLower.has(key)) {
+          byNameLower.set(key, opt);
+        }
+      }
+    };
+
+    if (selectedTypeId) {
+      addStatusDefs(assetTypeAttributes[selectedTypeId]);
     }
-    return ['Operational', 'Degraded', 'Maintenance', 'Retired'];
-  }, [selectedTypeId, assetTypeAttributes]);
+    if (selectedTableIds.length > 0) {
+      const selectedSet = new Set(selectedTableIds);
+      const seenTypeIds = new Set<string>();
+      for (const obj of displayedObjects) {
+        if (!selectedSet.has(obj.id) || !obj.objectTypeId || seenTypeIds.has(obj.objectTypeId)) {
+          continue;
+        }
+        seenTypeIds.add(obj.objectTypeId);
+        addStatusDefs(assetTypeAttributes[obj.objectTypeId]);
+      }
+    }
+    if (byNameLower.size > 0) {
+      return Array.from(byNameLower.values()).map((s) => s.name);
+    }
+    return workspaceMode !== 'live'
+      ? DEMO_DEFAULT_STATUS_OPTIONS.map((s) => s.name)
+      : [];
+  }, [selectedTypeId, selectedTableIds, displayedObjects, assetTypeAttributes, workspaceMode]);
 
   const allTableSelected =
     displayedObjects.length > 0 &&
@@ -286,29 +377,66 @@ export const AssetsView: React.FC = () => {
     );
   };
 
-  const handleCardStatusChange = async (obj: AssetObject, chosenName: string) => {
+  const handleCopySerial = async (assetId: string, value: string, label: string) => {
+    const ok = await copyTextToClipboard(value);
+    if (ok) {
+      setCopiedSerialId(assetId);
+      window.setTimeout(() => {
+        setCopiedSerialId((cur) => (cur === assetId ? null : cur));
+      }, 1400);
+      pushToast({
+        type: 'success',
+        title: `Copied ${label}`,
+        description: value,
+        durationMs: 2200,
+      });
+    } else {
+      pushToast({
+        type: 'warning',
+        title: 'Could not copy to clipboard',
+      });
+    }
+  };
+
+  const handleCardStatusChange = async (obj: AssetObject, chosenIdOrClear: string) => {
+    if (chosenIdOrClear.startsWith('__current__:')) return;
     let defs = assetTypeAttributes[obj.objectTypeId];
     if ((!defs || defs.length === 0) && obj.objectTypeId) {
-      defs = await loadObjectTypeAttributes(obj.objectTypeId);
+      defs = await loadObjectTypeAttributes(obj.objectTypeId, obj.schemaId);
     }
-    const statusDef = defs?.find(
-      (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
-    );
+    const statusDef =
+      defs?.find((d) => d.name.toLowerCase() === 'status') ??
+      defs?.find((d) => d.kind === 'status');
+    const cardChoices =
+      statusDef?.statusOptions && statusDef.statusOptions.length > 0
+        ? statusDef.statusOptions
+        : workspaceMode !== 'live'
+        ? DEMO_DEFAULT_STATUS_OPTIONS
+        : [];
+    if (chosenIdOrClear === '') {
+      if (statusDef) {
+        await saveAssetAttributeValue(obj.id, statusDef, '', '');
+      } else {
+        await updateAssetObject(obj.id, {
+          status: '',
+          objectTypeId: obj.objectTypeId,
+          schemaId: obj.schemaId,
+        });
+      }
+      return;
+    }
+    const matchedChoice = findMatchingStatusOption(cardChoices, chosenIdOrClear, chosenIdOrClear);
+    const chosenName = matchedChoice?.name ?? chosenIdOrClear;
+    const chosenId = matchedChoice?.id ?? chosenIdOrClear;
     if (statusDef) {
-      const matchedChoice = statusDef.statusOptions?.find(
-        (st) => st.name.toLowerCase() === chosenName.toLowerCase()
-      );
-      await saveAssetAttributeValue(
-        obj.id,
-        statusDef,
-        chosenName,
-        matchedChoice?.id ?? chosenName
-      );
+      await saveAssetAttributeValue(obj.id, statusDef, chosenName, chosenId);
       return;
     }
     await updateAssetObject(obj.id, {
       status: chosenName as AssetStatus,
+      statusCategory: matchedChoice?.category,
       objectTypeId: obj.objectTypeId,
+      schemaId: obj.schemaId,
     });
   };
 
@@ -650,30 +778,63 @@ export const AssetsView: React.FC = () => {
             <HardDrive className="h-3.5 w-3.5 text-amber-400" />
             {workspaceMode === 'live' ? 'Loaded Page Pulse' : 'CMDB Health Pulse'}
           </div>
-          <div className="flex justify-between text-txt-secondary">
-            <span>Operational</span>
-            <span className="font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
-              {assetObjects.filter((o) => o.status === 'Operational').length.toLocaleString()}
-            </span>
-          </div>
-          <div className="flex justify-between text-txt-secondary">
-            <span>Degraded</span>
-            <span className="font-mono text-rose-700 dark:text-rose-400 tabular-nums">
-              {assetObjects.filter((o) => o.status === 'Degraded').length.toLocaleString()}
-            </span>
-          </div>
-          <div className="flex justify-between text-txt-secondary">
-            <span>Maintenance</span>
-            <span className="font-mono text-amber-700 dark:text-amber-400 tabular-nums">
-              {assetObjects.filter((o) => o.status === 'Maintenance').length.toLocaleString()}
-            </span>
-          </div>
-          <div className="flex justify-between text-txt-secondary">
-            <span>Retired</span>
-            <span className="font-mono text-txt-muted tabular-nums">
-              {assetObjects.filter((o) => o.status === 'Retired').length.toLocaleString()}
-            </span>
-          </div>
+          {workspaceMode === 'live' ? (
+            livePulseBuckets.length === 0 ? (
+              <div className="text-txt-muted">No objects loaded</div>
+            ) : (
+              livePulseBuckets.map((bucket) => {
+                const tone: AssetStatusTone =
+                  bucket.label === 'No Status'
+                    ? 'neutral'
+                    : classifyAssetStatusTone(bucket.label, bucket.category);
+                const countCls =
+                  tone === 'operational'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : tone === 'degraded'
+                    ? 'text-rose-700 dark:text-rose-400'
+                    : tone === 'maintenance'
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : tone === 'retired'
+                    ? 'text-txt-muted'
+                    : 'text-sky-700 dark:text-sky-400';
+                return (
+                  <div key={bucket.label} className="flex justify-between gap-2 text-txt-secondary">
+                    <span className="truncate">{bucket.label}</span>
+                    <span className={`font-mono tabular-nums ${countCls}`}>
+                      {bucket.count.toLocaleString()}
+                    </span>
+                  </div>
+                );
+              })
+            )
+          ) : (
+            <>
+              <div className="flex justify-between text-txt-secondary">
+                <span>Operational</span>
+                <span className="font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                  {assetObjects.filter((o) => o.status === 'Operational').length.toLocaleString()}
+                </span>
+              </div>
+              <div className="flex justify-between text-txt-secondary">
+                <span>Degraded</span>
+                <span className="font-mono text-rose-700 dark:text-rose-400 tabular-nums">
+                  {assetObjects.filter((o) => o.status === 'Degraded').length.toLocaleString()}
+                </span>
+              </div>
+              <div className="flex justify-between text-txt-secondary">
+                <span>Maintenance</span>
+                <span className="font-mono text-amber-700 dark:text-amber-400 tabular-nums">
+                  {assetObjects.filter((o) => o.status === 'Maintenance').length.toLocaleString()}
+                </span>
+              </div>
+              <div className="flex justify-between text-txt-secondary">
+                <span>Retired</span>
+                <span className="font-mono text-txt-muted tabular-nums">
+                  {assetObjects.filter((o) => o.status === 'Retired').length.toLocaleString()}
+                </span>
+              </div>
+            </>
+          )}
           {workspaceMode === 'live' && (
             <div className="pt-1 mt-1 border-t border-subtle/60 flex justify-between text-[10px] text-txt-muted">
               <span>Loaded page</span>
@@ -1142,7 +1303,7 @@ export const AssetsView: React.FC = () => {
                       </th>
                       <th className="px-3 py-2.5">Key</th>
                       <th className="px-3 py-2.5">Name</th>
-                      <th className="px-3 py-2.5">Serial Number</th>
+                      <th className="px-3 py-2.5">Serial / Service Tag</th>
                       <th className="px-3 py-2.5">Object Type</th>
                       <th className="px-3 py-2.5">Status</th>
                       <th className="px-3 py-2.5">Owner</th>
@@ -1194,13 +1355,43 @@ export const AssetsView: React.FC = () => {
                             {obj.label}
                           </td>
                           <td className="px-3 density-row font-mono text-[11px] text-txt-secondary whitespace-nowrap">
-                            {getDisplaySerial(obj) ?? '—'}
+                            {(() => {
+                              const serialInfo = getDisplaySerialInfo(obj);
+                              if (!serialInfo) {
+                                return <span className="text-txt-muted">—</span>;
+                              }
+                              const isCopied = copiedSerialId === obj.id;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleCopySerial(obj.id, serialInfo.value, serialInfo.label);
+                                  }}
+                                  onDoubleClick={(e) => e.stopPropagation()}
+                                  title={`Copy ${serialInfo.label}: ${serialInfo.value}`}
+                                  aria-label={`Copy ${serialInfo.label} ${serialInfo.value}`}
+                                  className="group/sn inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 -mx-1.5 text-left hover:bg-elevated hover:text-accent transition-colors"
+                                >
+                                  <span>{serialInfo.value}</span>
+                                  {isCopied ? (
+                                    <Check className="h-3 w-3 text-emerald-400 shrink-0" />
+                                  ) : (
+                                    <Copy className="h-3 w-3 opacity-45 group-hover/sn:opacity-100 shrink-0" />
+                                  )}
+                                </button>
+                              );
+                            })()}
                           </td>
                           <td className="px-3 density-row text-txt-secondary">
                             {obj.objectTypeName}
                           </td>
                           <td className="px-3 density-row">
-                            <AssetStatusBadge status={obj.status} />
+                            {obj.status ? (
+                              <AssetStatusBadge status={obj.status} category={obj.statusCategory} />
+                            ) : (
+                              <span className="text-txt-muted">—</span>
+                            )}
                           </td>
                           <td className="px-3 density-row">
                             <UserAvatar user={obj.owner} size="xs" showName />
@@ -1248,14 +1439,34 @@ export const AssetsView: React.FC = () => {
             <div className="h-full overflow-y-auto p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 content-start">
               {displayedObjects.map((obj) => {
                 const isSel = selectedAsset?.id === obj.id;
-                const sn = getDisplaySerial(obj);
-                const statusDef = assetTypeAttributes[obj.objectTypeId]?.find(
-                  (d) => d.kind === 'status' || d.name.toLowerCase() === 'status'
-                );
+                const serialInfo = getDisplaySerialInfo(obj);
+                const statusDef =
+                  assetTypeAttributes[obj.objectTypeId]?.find(
+                    (d) => d.name.toLowerCase() === 'status'
+                  ) ??
+                  assetTypeAttributes[obj.objectTypeId]?.find((d) => d.kind === 'status');
                 const cardStatusOptions =
                   statusDef?.statusOptions && statusDef.statusOptions.length > 0
-                    ? statusDef.statusOptions.map((s) => s.name)
-                    : ['Operational', 'Degraded', 'Maintenance', 'Retired'];
+                    ? statusDef.statusOptions
+                    : workspaceMode !== 'live'
+                    ? DEMO_DEFAULT_STATUS_OPTIONS
+                    : [];
+                const statusAttr = obj.attributes.find(
+                  (a) =>
+                    (statusDef && a.attributeId === statusDef.id) ||
+                    a.name.toLowerCase() === 'status' ||
+                    a.type === 'status'
+                );
+                const matchedCardStatus = findMatchingStatusOption(
+                  cardStatusOptions,
+                  obj.status,
+                  statusAttr?.rawValue
+                );
+                const cardSelectValue = matchedCardStatus
+                  ? matchedCardStatus.id
+                  : obj.status
+                  ? `__current__:${obj.status}`
+                  : '';
 
                 return (
                   <div
@@ -1274,17 +1485,31 @@ export const AssetsView: React.FC = () => {
                         {obj.objectKey}
                       </span>
                       <select
-                        value={obj.status}
+                        value={cardSelectValue}
                         onClick={(e) => e.stopPropagation()}
+                        onFocus={() => {
+                          if (
+                            workspaceMode === 'live' &&
+                            obj.objectTypeId &&
+                            !(assetTypeAttributes[obj.objectTypeId]?.length)
+                          ) {
+                            void loadObjectTypeAttributes(obj.objectTypeId, obj.schemaId);
+                          }
+                        }}
                         onChange={(e) => void handleCardStatusChange(obj, e.target.value)}
                         className="rounded-md border border-subtle bg-canvas px-1.5 py-0.5 text-[11px] font-medium text-txt-primary focus:border-accent focus:outline-none"
                       >
-                        {!cardStatusOptions.includes(obj.status) && (
-                          <option value={obj.status}>{obj.status}</option>
+                        {(!statusDef?.required || !obj.status) && (
+                          <option value="" disabled={Boolean(statusDef?.required)}>
+                            — No Status —
+                          </option>
                         )}
-                        {cardStatusOptions.map((stName) => (
-                          <option key={stName} value={stName}>
-                            {stName}
+                        {!matchedCardStatus && obj.status && (
+                          <option value={`__current__:${obj.status}`}>{obj.status}</option>
+                        )}
+                        {cardStatusOptions.map((st) => (
+                          <option key={st.id} value={st.id}>
+                            {st.name}
                           </option>
                         ))}
                       </select>
@@ -1292,10 +1517,27 @@ export const AssetsView: React.FC = () => {
                     <div className="mt-1.5 text-sm font-semibold text-txt-primary truncate">
                       {obj.label}
                     </div>
-                    {sn && (
-                      <div className="mt-1 font-mono text-[11px] text-txt-secondary">
-                        S/N: {sn}
-                      </div>
+                    {serialInfo && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleCopySerial(obj.id, serialInfo.value, serialInfo.label);
+                        }}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        title={`Copy ${serialInfo.label}: ${serialInfo.value}`}
+                        aria-label={`Copy ${serialInfo.label} ${serialInfo.value}`}
+                        className="mt-1 inline-flex max-w-full items-center gap-1.5 rounded-md border border-subtle bg-canvas/80 px-2 py-0.5 font-mono text-[11px] text-txt-secondary hover:border-accent/50 hover:text-accent transition-colors"
+                      >
+                        <span className="truncate">
+                          {serialInfo.label}: {serialInfo.value}
+                        </span>
+                        {copiedSerialId === obj.id ? (
+                          <Check className="h-3 w-3 text-emerald-400 shrink-0" />
+                        ) : (
+                          <Copy className="h-3 w-3 opacity-70 shrink-0" />
+                        )}
+                      </button>
                     )}
                     <div className="mt-1 flex items-center gap-2 text-[11px] text-txt-muted">
                       <span>{obj.objectTypeName}</span>
@@ -1323,7 +1565,7 @@ export const AssetsView: React.FC = () => {
 
             <select
               defaultValue=""
-              disabled={bulkBusy}
+              disabled={bulkBusy || bulkStatusChoices.length === 0}
               onChange={(e) => {
                 const chosen = e.target.value;
                 e.target.value = '';
@@ -1428,6 +1670,46 @@ export const AssetsView: React.FC = () => {
               <Download className="h-3 w-3" />
               CSV
             </button>
+
+            {(() => {
+              const selectedSet = new Set(selectedTableIds);
+              const selectedSerials = displayedObjects
+                .filter((o) => selectedSet.has(o.id))
+                .map((o) => getDisplaySerial(o))
+                .filter((s): s is string => Boolean(s));
+              if (selectedSerials.length === 0) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void copyTextToClipboard(selectedSerials.join('\n')).then((ok) => {
+                      if (ok) {
+                        setCopiedBulkSerials(true);
+                        window.setTimeout(() => setCopiedBulkSerials(false), 1400);
+                        pushToast({
+                          type: 'success',
+                          title: `Copied ${selectedSerials.length} serial${selectedSerials.length === 1 ? '' : 's'}`,
+                        });
+                      } else {
+                        pushToast({
+                          type: 'warning',
+                          title: 'Could not copy to clipboard',
+                        });
+                      }
+                    });
+                  }}
+                  title={`Copy ${selectedSerials.length} serial/service tag${selectedSerials.length === 1 ? '' : 's'} to clipboard`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-subtle bg-surface px-2.5 py-1 text-xs text-txt-secondary hover:text-accent hover:border-accent/40"
+                >
+                  {copiedBulkSerials ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedBulkSerials ? 'Copied' : 'Copy S/N'}
+                </button>
+              );
+            })()}
 
             <button
               type="button"

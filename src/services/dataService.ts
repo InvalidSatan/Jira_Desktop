@@ -1,5 +1,6 @@
 import { createDemoDataset, type DemoDataset } from '../data/demoData';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../shared/liveWatchConfig';
+import { ASSET_SERIAL_ATTR_REGEX } from '../utils/assetUtils';
 import type {
   ActiveTimer,
   AdfDocument,
@@ -84,7 +85,7 @@ export function loadDemoDataset(): DemoDataset {
         parsed.assetObjects = parsed.assetObjects.map((obj) => {
           if (obj.serialNumber) return obj;
           const serialAttr = obj.attributes.find(
-            (a) => /serial|service.?tag|s\/n|imei/i.test(a.name) && a.value.trim().length > 0
+            (a) => ASSET_SERIAL_ATTR_REGEX.test(a.name) && a.value.trim().length > 0
           );
           return serialAttr ? { ...obj, serialNumber: serialAttr.value.trim() } : obj;
         });
@@ -846,11 +847,12 @@ export const dataService = {
 
   async getObjectTypeAttributesLive(
     objectTypeId: string,
-    workspaceId?: string
+    workspaceId?: string,
+    schemaId?: string
   ): Promise<{ ok: boolean; attributes: AssetTypeAttributeDef[]; error?: string }> {
     const bridge = getElectronBridge();
     if (!bridge) return { ok: false, attributes: [], error: 'Not in Electron runtime.' };
-    return bridge.jira.getObjectTypeAttributes(objectTypeId, workspaceId);
+    return bridge.jira.getObjectTypeAttributes(objectTypeId, workspaceId, schemaId);
   },
 
   async getAssetObjectFullLive(

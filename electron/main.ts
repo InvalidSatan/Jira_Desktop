@@ -2249,14 +2249,14 @@ function registerIpcHandlers(): void {
 
   handleSecureIpc(
     'jira:getObjectTypeAttributes',
-    async (_event, objectTypeId: string, workspaceId?: string) => {
+    async (_event, objectTypeId: string, workspaceId?: string, schemaId?: string) => {
       try {
         const { client, connection } = getLiveClient();
         const wsId = workspaceId || connection.assetsWorkspaceId;
         if (!wsId) {
           return { ok: false, attributes: [], error: 'No Assets Workspace ID configured.' };
         }
-        const attributes = await client.getObjectTypeAttributes(wsId, objectTypeId);
+        const attributes = await client.getObjectTypeAttributes(wsId, objectTypeId, schemaId);
         return { ok: true, attributes };
       } catch (err: any) {
         return {

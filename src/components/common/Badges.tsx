@@ -27,6 +27,7 @@ import type {
   SlaMetric,
   UserRef,
 } from '../../shared/types';
+import { classifyAssetStatusTone, type AssetStatusTone } from '../../utils/assetUtils';
 import { formatSlaRemaining, getInitials } from '../../utils/formatters';
 
 export const StatusBadge: React.FC<{ status: IssueStatus; compact?: boolean }> = ({
@@ -124,27 +125,36 @@ export const IssueTypeIcon: React.FC<{ type: IssueTypeName; className?: string }
   return <SquareCheck className={`${className} text-blue-400`} />;
 };
 
-export const AssetStatusBadge: React.FC<{ status: AssetStatus }> = ({ status }) => {
-  const styles: Record<AssetStatus, string> = {
-    Operational: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
-    Degraded: 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/35',
-    Maintenance: 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30',
-    Retired: 'bg-slate-500/15 text-txt-muted border-subtle',
+export const AssetStatusBadge: React.FC<{ status: AssetStatus; category?: number }> = ({
+  status,
+  category,
+}) => {
+  const label = status?.trim();
+  if (!label) return null;
+
+  const tone = classifyAssetStatusTone(label, category);
+  const styles: Record<AssetStatusTone, string> = {
+    operational: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
+    degraded: 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border-rose-500/35',
+    maintenance: 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30',
+    retired: 'bg-slate-500/15 text-txt-muted border-subtle',
+    neutral: 'bg-sky-500/15 text-sky-700 dark:text-sky-400 border-sky-500/30',
   };
 
-  const dot: Record<AssetStatus, string> = {
-    Operational: 'bg-emerald-400',
-    Degraded: 'bg-rose-500 animate-pulse',
-    Maintenance: 'bg-amber-400',
-    Retired: 'bg-slate-400',
+  const dot: Record<AssetStatusTone, string> = {
+    operational: 'bg-emerald-400',
+    degraded: 'bg-rose-500 animate-pulse',
+    maintenance: 'bg-amber-400',
+    retired: 'bg-slate-400',
+    neutral: 'bg-sky-400',
   };
 
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${styles[status]}`}
+      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${styles[tone]}`}
     >
-      <span className={`h-1.5 w-1.5 rounded-full ${dot[status]}`} />
-      {status}
+      <span className={`h-1.5 w-1.5 rounded-full ${dot[tone]}`} />
+      {label}
     </span>
   );
 };
