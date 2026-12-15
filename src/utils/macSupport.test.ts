@@ -122,6 +122,9 @@ describe('Electron macOS platform helpers', () => {
     ]);
 
     const flat = flattenMenuItems(menu);
+    expect(flat.find((i) => i.label === 'Check for Updates…')?.action).toBe(
+      'check-for-updates'
+    );
     const byAcc = new Map(flat.filter((i) => i.accelerator).map((i) => [i.accelerator, i]));
 
     expect(byAcc.get('Cmd+W')?.action).toBe('close-tab');

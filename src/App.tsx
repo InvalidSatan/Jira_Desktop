@@ -74,10 +74,34 @@ export const App: React.FC = () => {
 
   const gChordTimerRef = useRef<number | null>(null);
   const gChordActiveRef = useRef(false);
+  const startupUpdateCheckedRef = useRef(false);
 
   useEffect(() => {
     void initApp();
   }, [initApp]);
+
+  useEffect(() => {
+    const bridge = getElectronBridge();
+    if (!bridge?.updater) return;
+    void bridge.updater.getState().then((s) => {
+      useAppStore.getState().setAppUpdateState(s);
+    });
+    return bridge.updater.onStateChanged((s) => {
+      useAppStore.getState().setAppUpdateState(s);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!initialized || startupUpdateCheckedRef.current) return;
+    const bridge = getElectronBridge();
+    if (!bridge?.updater) return;
+    startupUpdateCheckedRef.current = true;
+    if (preferences.checkUpdatesOnLaunch === false) return;
+    const timer = window.setTimeout(() => {
+      void useAppStore.getState().checkForUpdates({ silent: true });
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [initialized, preferences.checkUpdatesOnLaunch]);
 
   useEffect(() => {
     if (workspaceMode !== 'live' || preferences.autoRefreshMinutes <= 0) return;
@@ -167,6 +191,11 @@ export const App: React.FC = () => {
           break;
         case 'open-shortcuts':
           store.setShortcutsModalOpen(!store.shortcutsModalOpen);
+          break;
+        case 'check-for-updates':
+          store.activateTab(WORKSPACE_TAB_ID);
+          store.setActiveView('settings');
+          void store.checkForUpdates();
           break;
       }
     });

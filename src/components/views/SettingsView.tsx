@@ -1,15 +1,20 @@
 import React, { useState } from 'react';
 import {
+  ArrowDownToLine,
   Bell,
   Check,
+  CheckCircle2,
   Edit3,
+  ExternalLink,
   Keyboard,
   LayoutDashboard,
+  Loader2,
   Lock,
   MessageSquare,
   Monitor,
   Moon,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Sliders,
@@ -18,6 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatFileSize } from '../../shared/attachmentUtils';
 import {
   DEFAULT_CANNED_RESPONSES,
   resolveCannedResponses,
@@ -32,6 +38,7 @@ import type {
   ThemeMode,
 } from '../../shared/types';
 import { useAppStore } from '../../store/useAppStore';
+import { formatRelativeTime } from '../../utils/formatters';
 import { getWatchableDashboardQueues } from '../../utils/liveWatch';
 import { getOsLabels } from '../../utils/platform';
 import { ConfirmDialog } from '../common/ConfirmDialog';
@@ -59,7 +66,12 @@ export const SettingsView: React.FC = () => {
     serviceDesks,
     importedDashboards,
     workspaceMode,
+    appUpdate,
     updatePreferences,
+    checkForUpdates,
+    downloadAppUpdate,
+    installAppUpdate,
+    openUpdateReleasePage,
     updateLiveWatch,
     toggleWatchQueue,
     toggleWatchDashboardGadget,
@@ -332,6 +344,197 @@ export const SettingsView: React.FC = () => {
               />
             </label>
           </div>
+        </div>
+
+        {/* Software Updates (GitHub) */}
+        <div className="rounded-2xl border border-subtle bg-surface p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <ArrowDownToLine className="h-4 w-4 text-accent mt-0.5 shrink-0" />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-txt-primary">Software Updates</h2>
+                  {appUpdate.currentVersion && (
+                    <span className="rounded-md border border-subtle bg-canvas px-2 py-0.5 font-mono text-[10px] font-semibold text-txt-secondary">
+                      v{appUpdate.currentVersion}
+                    </span>
+                  )}
+                  <span className="rounded-md border border-subtle bg-canvas px-2 py-0.5 text-[10px] font-medium text-txt-muted">
+                    {appUpdate.mode === 'auto' ? 'Auto-Install (Windows)' : 'GitHub Releases'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-txt-muted">
+                  {appUpdate.lastCheckedAt
+                    ? `Last checked ${formatRelativeTime(appUpdate.lastCheckedAt)}`
+                    : 'Check GitHub Releases for new JIRA Desktop versions'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {appUpdate.phase === 'available' ? (
+                <button
+                  type="button"
+                  onClick={() => void downloadAppUpdate()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover"
+                >
+                  <ArrowDownToLine className="h-3.5 w-3.5" />
+                  Download Update
+                </button>
+              ) : appUpdate.phase === 'downloaded' ? (
+                <button
+                  type="button"
+                  onClick={() => void installAppUpdate()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {appUpdate.mode === 'auto' ? 'Restart & Install' : 'Open Installer'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={appUpdate.phase === 'checking' || appUpdate.phase === 'downloading'}
+                  onClick={() => void checkForUpdates()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-subtle bg-elevated px-3 py-1.5 text-xs font-medium text-txt-primary hover:bg-hover disabled:opacity-50"
+                >
+                  {appUpdate.phase === 'checking' || appUpdate.phase === 'downloading' ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                      {appUpdate.phase === 'checking' ? 'Checking GitHub…' : 'Downloading…'}
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="h-3.5 w-3.5 text-accent" />
+                      Check for Updates
+                    </>
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void openUpdateReleasePage()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-subtle bg-canvas px-3 py-1.5 text-xs font-medium text-txt-secondary hover:border-strong hover:text-txt-primary"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                View Releases on GitHub
+              </button>
+            </div>
+          </div>
+
+          <label className="flex items-center justify-between rounded-xl border border-subtle bg-canvas/50 px-3.5 py-2.5 text-xs cursor-pointer hover:border-strong">
+            <div>
+              <div className="font-medium text-txt-primary">
+                Automatically check for updates on launch
+              </div>
+              <div className="text-[11px] text-txt-muted">
+                Silently check GitHub Releases shortly after startup and notify when a newer
+                version is available
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={preferences.checkUpdatesOnLaunch !== false}
+              onChange={(e) => updatePreferences({ checkUpdatesOnLaunch: e.target.checked })}
+              className="h-4 w-4 rounded border-subtle accent-[var(--accent)] shrink-0 ml-3"
+            />
+          </label>
+
+          {appUpdate.phase === 'up-to-date' && (
+            <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <span>
+                You&apos;re up to date (v{appUpdate.currentVersion}). Running the latest GitHub
+                release.
+              </span>
+            </div>
+          )}
+
+          {appUpdate.phase === 'error' && appUpdate.error && (
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200">
+              {appUpdate.error}
+            </div>
+          )}
+
+          {appUpdate.phase === 'available' && (
+            <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-emerald-800 dark:text-emerald-200">
+                  New version available: v{appUpdate.latestVersion}
+                  {appUpdate.releaseName && appUpdate.releaseName !== `v${appUpdate.latestVersion}`
+                    ? ` — ${appUpdate.releaseName}`
+                    : ''}
+                </div>
+                {appUpdate.publishedAt && (
+                  <span className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
+                    Released {formatRelativeTime(appUpdate.publishedAt)}
+                  </span>
+                )}
+              </div>
+              {appUpdate.assetName && (
+                <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-mono">
+                  Installer: {appUpdate.assetName}
+                  {appUpdate.assetSize ? ` (${formatFileSize(appUpdate.assetSize)})` : ''}
+                </div>
+              )}
+              {!appUpdate.assetUrl && appUpdate.mode === 'github-release' && (
+                <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                  No direct installer matched this OS/architecture — clicking Download Update will
+                  open the GitHub Release page.
+                </div>
+              )}
+            </div>
+          )}
+
+          {appUpdate.phase === 'downloading' && (
+            <div className="rounded-xl border border-subtle bg-canvas/60 p-3.5 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-txt-primary">
+                  Downloading {appUpdate.assetName || `v${appUpdate.latestVersion ?? ''}`}…
+                </span>
+                <span className="font-mono text-txt-secondary tabular-nums">
+                  {appUpdate.downloadPercent !== undefined
+                    ? `${Math.round(appUpdate.downloadPercent)}%`
+                    : ''}
+                  {appUpdate.bytesTransferred !== undefined
+                    ? ` (${formatFileSize(appUpdate.bytesTransferred)}${
+                        appUpdate.totalBytes ? ` / ${formatFileSize(appUpdate.totalBytes)}` : ''
+                      })`
+                    : ''}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-surface">
+                <div
+                  className="h-full rounded-full bg-accent transition-all duration-200"
+                  style={{ width: `${Math.min(100, Math.max(4, appUpdate.downloadPercent ?? 15))}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {appUpdate.phase === 'downloaded' && (
+            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3.5 space-y-1.5">
+              <div className="text-xs font-semibold text-emerald-800 dark:text-emerald-200">
+                Update v{appUpdate.latestVersion} is downloaded and ready to install.
+              </div>
+              {appUpdate.downloadedFilePath && (
+                <div className="truncate font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+                  Saved to: {appUpdate.downloadedFilePath}
+                </div>
+              )}
+            </div>
+          )}
+
+          {appUpdate.releaseNotes && (
+            <details className="rounded-xl border border-subtle bg-canvas/50 px-3.5 py-2.5 text-xs">
+              <summary className="cursor-pointer select-none font-medium text-txt-primary hover:text-accent">
+                Release Notes {appUpdate.latestVersion ? `(v${appUpdate.latestVersion})` : ''}
+              </summary>
+              <pre className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap font-sans text-[11px] leading-relaxed text-txt-secondary">
+                {appUpdate.releaseNotes}
+              </pre>
+            </details>
+          )}
         </div>
 
         {/* Live Watch & Desktop Notifications */}

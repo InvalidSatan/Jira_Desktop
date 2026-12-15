@@ -1,5 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { DesktopPlatform, JiraDesktopBridge, MenuAction } from '../src/shared/types';
+import type {
+  AppUpdateState,
+  DesktopPlatform,
+  JiraDesktopBridge,
+  MenuAction,
+} from '../src/shared/types';
 
 const bridge: JiraDesktopBridge = {
   isElectron: true,
@@ -172,6 +177,20 @@ const bridge: JiraDesktopBridge = {
       ipcRenderer.invoke('jira:getAssetHistory', objectId, workspaceId),
     getAssetAttachments: (objectId, workspaceId) =>
       ipcRenderer.invoke('jira:getAssetAttachments', objectId, workspaceId),
+  },
+  updater: {
+    getState: () => ipcRenderer.invoke('updater:getState'),
+    checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+    downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+    installUpdate: () => ipcRenderer.invoke('updater:install'),
+    openReleasePage: () => ipcRenderer.invoke('updater:openReleasePage'),
+    onStateChanged: (cb) => {
+      const listener = (_event: unknown, state: AppUpdateState) => cb(state);
+      ipcRenderer.on('updater:state-changed', listener);
+      return () => {
+        ipcRenderer.removeListener('updater:state-changed', listener);
+      };
+    },
   },
 };
 

@@ -24,6 +24,14 @@
   "build": {
     "appId": "com.jiradesktop.app",
     "productName": "JIRA Desktop",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "InvalidSatan",
+        "repo": "Jira_Desktop",
+        "releaseType": "release"
+      }
+    ],
     "directories": {
       "buildResources": "build",
       "output": "release"
@@ -70,7 +78,7 @@
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
-      "artifactName": "${productName}-${version}-mac-${arch}.${ext}"
+      "artifactName": "JIRA-Desktop-${version}-mac-${arch}.${ext}"
     },
     "dmg": {
       "contents": [
@@ -97,10 +105,15 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "artifactName": "JIRA-Desktop-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "JIRA-Desktop-Portable-${version}.${ext}"
     }
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "lucide-react": "^0.469.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

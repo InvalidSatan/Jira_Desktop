@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDownToLine,
   Bell,
   BellOff,
   Check,
+  CheckCircle2,
   ChevronDown,
   Clock,
   Layers,
+  Loader2,
   Minus,
   Pause,
   Play,
@@ -37,6 +40,7 @@ export const TitleBar: React.FC = () => {
     isPollingUpdates,
     liveWatchLastCheckedAt,
     preferences,
+    appUpdate,
     queues,
     importedDashboards,
     activeTimer,
@@ -44,6 +48,7 @@ export const TitleBar: React.FC = () => {
     switchConnectionProfile,
     syncLiveWorkspace,
     pollLiveUpdates,
+    installAppUpdate,
     updateLiveWatch,
     triggerTestNotification,
     simulateIncomingTicket,
@@ -331,6 +336,48 @@ export const TitleBar: React.FC = () => {
         >
           <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin text-accent' : ''}`} />
         </button>
+
+        {(appUpdate.phase === 'available' ||
+          appUpdate.phase === 'downloading' ||
+          appUpdate.phase === 'downloaded') && (
+          <button
+            type="button"
+            onClick={() => {
+              if (appUpdate.phase === 'downloaded') {
+                void installAppUpdate();
+              } else {
+                setActiveView('settings');
+              }
+            }}
+            title={
+              appUpdate.phase === 'downloaded'
+                ? 'Install downloaded update'
+                : 'Open Software Updates in Settings'
+            }
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+              appUpdate.phase === 'downloaded'
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                : 'border-accent/40 bg-accent-subtle text-accent hover:brightness-110'
+            }`}
+          >
+            {appUpdate.phase === 'downloading' ? (
+              <>
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>Updating {Math.round(appUpdate.downloadPercent ?? 0)}%</span>
+              </>
+            ) : appUpdate.phase === 'downloaded' ? (
+              <>
+                <CheckCircle2 className="h-3 w-3" />
+                <span>{appUpdate.mode === 'auto' ? 'Restart to Update' : 'Install Update'}</span>
+              </>
+            ) : (
+              <>
+                <ArrowDownToLine className="h-3 w-3" />
+                <span>Update v{appUpdate.latestVersion ?? ''}</span>
+              </>
+            )}
+          </button>
+        )}
 
         {/* Live Watch Pill & Popover */}
         <div className="relative">

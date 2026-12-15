@@ -660,6 +660,7 @@ export interface AppPreferences {
   sidebarCollapsed: boolean;
   minimizeToTray?: boolean;
   restoreTabsOnLaunch?: boolean;
+  checkUpdatesOnLaunch?: boolean;
   proxy?: ProxyConfig;
   liveWatch?: LiveWatchSettings;
   cannedResponses?: CannedResponse[];
@@ -816,7 +817,39 @@ export type MenuAction =
   | 'prev-tab'
   | 'sync-now'
   | 'open-settings'
-  | 'open-shortcuts';
+  | 'open-shortcuts'
+  | 'check-for-updates';
+
+export type UpdateInstallMode = 'auto' | 'github-release';
+
+export type AppUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+export interface AppUpdateState {
+  phase: AppUpdatePhase;
+  mode: UpdateInstallMode;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseName?: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  publishedAt?: string;
+  assetName?: string;
+  assetUrl?: string;
+  assetSize?: number;
+  downloadPercent?: number;
+  bytesTransferred?: number;
+  totalBytes?: number;
+  downloadedFilePath?: string;
+  lastCheckedAt?: string;
+  error?: string;
+}
 
 export interface JiraDesktopBridge {
   isElectron: boolean;
@@ -1126,6 +1159,14 @@ export interface JiraDesktopBridge {
       objectId: string,
       workspaceId?: string
     ) => Promise<{ ok: boolean; attachments: AssetAttachment[]; error?: string }>;
+  };
+  updater: {
+    getState: () => Promise<AppUpdateState>;
+    checkForUpdates: () => Promise<AppUpdateState>;
+    downloadUpdate: () => Promise<AppUpdateState>;
+    installUpdate: () => Promise<{ ok: boolean; error?: string }>;
+    openReleasePage: () => Promise<void>;
+    onStateChanged: (cb: (state: AppUpdateState) => void) => () => void;
   };
 }
 

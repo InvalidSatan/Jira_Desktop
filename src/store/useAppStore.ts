@@ -15,10 +15,12 @@ import {
   saveDemoDataset,
 } from '../services/dataService';
 import { adfToPlainText, textToAdf } from '../shared/adf';
+import { GITHUB_RELEASES_URL } from '../shared/updateUtils';
 import type {
   ActiveTimer,
   AdfDocument,
   AppPreferences,
+  AppUpdateState,
   AssetObject,
   AssetObjectType,
   AssetReferenceOption,
@@ -222,6 +224,12 @@ interface AppState {
   dismissToast: (id: string) => void;
 
   updatePreferences: (patch: Partial<AppPreferences>) => void;
+  appUpdate: AppUpdateState;
+  setAppUpdateState: (state: AppUpdateState) => void;
+  checkForUpdates: (options?: { silent?: boolean }) => Promise<void>;
+  downloadAppUpdate: () => Promise<void>;
+  installAppUpdate: () => Promise<void>;
+  openUpdateReleasePage: () => Promise<void>;
   updateLiveWatch: (patch: Partial<LiveWatchSettings>) => void;
   toggleWatchQueue: (queueId: string) => void;
   toggleWatchDashboardGadget: (dashboardId: string, gadgetId: string) => void;
@@ -431,6 +439,7 @@ const DEFAULT_PREFS: AppPreferences = {
   density: 'comfortable',
   autoRefreshMinutes: 5,
   sidebarCollapsed: false,
+  checkUpdatesOnLaunch: true,
   liveWatch: { ...DEFAULT_LIVE_WATCH },
 };
 
@@ -696,6 +705,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeTimer: null,
   pausedTimersByIssueKey: {},
   preferences: DEFAULT_PREFS,
+  appUpdate: {
+    phase: 'idle',
+    mode: 'github-release',
+    currentVersion: '',
+    releaseUrl: GITHUB_RELEASES_URL,
+  },
   toasts: [],
 
   initApp: async () => {
@@ -1174,6 +1189,66 @@ export const useAppStore = create<AppState>((set, get) => ({
     applyDomPreferences(next);
     set({ preferences: next });
     void dataService.savePreferences(next);
+  },
+
+  setAppUpdateState: (state) => set({ appUpdate: state }),
+
+  checkForUpdates: async (options) => {
+    const silent = Boolean(options?.silent);
+    const res = await dataService.checkForUpdates();
+    set({ appUpdate: res });
+
+    if (res.phase === 'available') {
+      get().pushToast({
+        type: 'info',
+        title: `Update v${res.latestVersion ?? 'available'} ready on GitHub`,
+        description:
+          res.mode === 'auto'
+            ? 'Open Appearance → Software Updates to download and install.'
+            : 'Open Appearance → Software Updates to download the latest installer.',
+        badge: 'Update',
+        durationMs: 7000,
+      });
+    } else if (!silent && res.phase === 'up-to-date') {
+      get().pushToast({
+        type: 'success',
+        title: `You're up to date (v${res.currentVersion})`,
+        description: 'JIRA Desktop is running the latest GitHub release.',
+      });
+    } else if (!silent && res.phase === 'error') {
+      get().pushToast({
+        type: 'error',
+        title: 'Update check failed',
+        description: res.error,
+      });
+    }
+  },
+
+  downloadAppUpdate: async () => {
+    const res = await dataService.downloadUpdate();
+    set({ appUpdate: res });
+    if (res.phase === 'error') {
+      get().pushToast({
+        type: 'error',
+        title: 'Update download failed',
+        description: res.error,
+      });
+    }
+  },
+
+  installAppUpdate: async () => {
+    const res = await dataService.installUpdate();
+    if (!res.ok) {
+      get().pushToast({
+        type: 'error',
+        title: 'Could not launch update installer',
+        description: res.error,
+      });
+    }
+  },
+
+  openUpdateReleasePage: async () => {
+    await dataService.openUpdateReleasePage();
   },
 
   updateLiveWatch: (patch) => {

@@ -174,6 +174,7 @@ export function buildMacApplicationMenuSpec(): MacMenuSpecItem[] {
       label: 'JIRA Desktop',
       submenu: [
         { role: 'about' },
+        { label: 'Check for Updates…', action: 'check-for-updates' },
         { type: 'separator' },
         { label: 'Settings…', accelerator: 'Cmd+,', action: 'open-settings' },
         { label: 'Keyboard Shortcuts', accelerator: 'Cmd+/', action: 'open-shortcuts' },

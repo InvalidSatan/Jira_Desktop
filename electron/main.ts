@@ -38,12 +38,14 @@ import {
   sanitizeProxyUrl,
   validateJiraSiteUrl,
 } from './securityHelpers';
+import { AppUpdaterManager } from './updaterManager';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../src/shared/liveWatchConfig';
 import type {
   ActiveTimer,
   AdfDocument,
   AppConfigSnapshot,
   AppPreferences,
+  AppUpdateState,
   AssetReferenceSearchRequest,
   AttachmentUploadInput,
   ConnectionProfile,
@@ -100,6 +102,7 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   sidebarCollapsed: false,
   minimizeToTray: false,
   restoreTabsOnLaunch: true,
+  checkUpdatesOnLaunch: true,
   proxy: { mode: 'system' },
   liveWatch: { ...DEFAULT_LIVE_WATCH },
 };
@@ -107,6 +110,7 @@ const DEFAULT_PREFERENCES: AppPreferences = {
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let updaterManager: AppUpdaterManager | null = null;
 let cachedConfig: StoredConfigFile | null = null;
 let cachedDashboards: ImportedDashboard[] | null = null;
 let cachedLiveClient: {
@@ -2416,6 +2420,48 @@ function registerIpcHandlers(): void {
       }
     }
   );
+
+  handleSecureIpc('updater:getState', (): AppUpdateState => {
+    return getUpdaterManager().getState();
+  });
+
+  handleSecureIpc('updater:check', async (): Promise<AppUpdateState> => {
+    return getUpdaterManager().checkForUpdates();
+  });
+
+  handleSecureIpc('updater:download', async (): Promise<AppUpdateState> => {
+    return getUpdaterManager().downloadUpdate();
+  });
+
+  handleSecureIpc('updater:install', async (): Promise<{ ok: boolean; error?: string }> => {
+    return getUpdaterManager().installUpdate();
+  });
+
+  handleSecureIpc('updater:openReleasePage', async (): Promise<void> => {
+    await getUpdaterManager().openReleasePage();
+  });
+}
+
+function getUpdaterManager(): AppUpdaterManager {
+  if (updaterManager) return updaterManager;
+  updaterManager = new AppUpdaterManager({
+    getAppVersion: () => app.getVersion(),
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath || '',
+    downloadsDir: app.getPath('downloads'),
+    fetchImpl: electronFetch,
+    getSession: () => getJiraApiSession(),
+    emitState: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('updater:state-changed', state);
+      }
+    },
+    beforeQuitAndInstall: () => {
+      isQuitting = true;
+      destroySystemTray();
+    },
+  });
+  return updaterManager;
 }
 
 if (process.platform === 'win32') {

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
   ArrowRight,
   BarChart3,
   CalendarRange,
@@ -62,6 +63,7 @@ export const CommandPalette: React.FC = () => {
     openCreateIssueModal,
     updatePreferences,
     syncLiveWorkspace,
+    checkForUpdates,
   } = useAppStore();
 
   const [query, setQuery] = useState('');
@@ -179,6 +181,18 @@ export const CommandPalette: React.FC = () => {
         keywords: 'refresh reload jira cloud',
         icon: <ArrowRight className="h-4 w-4 text-emerald-400" />,
         onSelect: () => void syncLiveWorkspace(),
+      },
+      {
+        id: 'act-check-updates',
+        category: 'Actions',
+        title: 'Check for Software Updates',
+        subtitle: 'Check GitHub Releases for a newer version of JIRA Desktop',
+        keywords: 'update upgrade version github release download',
+        icon: <ArrowDownToLine className="h-4 w-4 text-accent" />,
+        onSelect: () => {
+          setActiveView('settings');
+          void checkForUpdates();
+        },
       },
     ];
     const actionItems = allActionItems.filter(matchesKeywords);

@@ -1,11 +1,13 @@
 import { createDemoDataset, type DemoDataset } from '../data/demoData';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../shared/liveWatchConfig';
+import { GITHUB_RELEASES_URL } from '../shared/updateUtils';
 import { ASSET_SERIAL_ATTR_REGEX } from '../utils/assetUtils';
 import type {
   ActiveTimer,
   AdfDocument,
   AppConfigSnapshot,
   AppPreferences,
+  AppUpdateState,
   AssetAttachment,
   AssetHistoryEntry,
   AssetObject,
@@ -64,6 +66,7 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   sidebarCollapsed: false,
   minimizeToTray: false,
   restoreTabsOnLaunch: true,
+  checkUpdatesOnLaunch: true,
   proxy: { mode: 'system' },
   liveWatch: { ...DEFAULT_LIVE_WATCH },
 };
@@ -978,5 +981,63 @@ export const dataService = {
       return;
     }
     window.open(url, '_blank', 'noopener,noreferrer');
+  },
+
+  async getUpdateState(): Promise<AppUpdateState> {
+    const bridge = getElectronBridge();
+    if (!bridge?.updater) {
+      return {
+        phase: 'idle',
+        mode: 'github-release',
+        currentVersion: '0.0.0',
+        releaseUrl: GITHUB_RELEASES_URL,
+      };
+    }
+    return bridge.updater.getState();
+  },
+
+  async checkForUpdates(): Promise<AppUpdateState> {
+    const bridge = getElectronBridge();
+    if (!bridge?.updater) {
+      return {
+        phase: 'error',
+        mode: 'github-release',
+        currentVersion: '0.0.0',
+        releaseUrl: GITHUB_RELEASES_URL,
+        error: 'Software update checks require the Electron desktop app.',
+      };
+    }
+    return bridge.updater.checkForUpdates();
+  },
+
+  async downloadUpdate(): Promise<AppUpdateState> {
+    const bridge = getElectronBridge();
+    if (!bridge?.updater) {
+      return {
+        phase: 'error',
+        mode: 'github-release',
+        currentVersion: '0.0.0',
+        releaseUrl: GITHUB_RELEASES_URL,
+        error: 'Update downloads require the Electron desktop app.',
+      };
+    }
+    return bridge.updater.downloadUpdate();
+  },
+
+  async installUpdate(): Promise<{ ok: boolean; error?: string }> {
+    const bridge = getElectronBridge();
+    if (!bridge?.updater) {
+      return { ok: false, error: 'Update installation requires the Electron desktop app.' };
+    }
+    return bridge.updater.installUpdate();
+  },
+
+  async openUpdateReleasePage(): Promise<void> {
+    const bridge = getElectronBridge();
+    if (bridge?.updater) {
+      await bridge.updater.openReleasePage();
+      return;
+    }
+    window.open(GITHUB_RELEASES_URL, '_blank', 'noopener,noreferrer');
   },
 };

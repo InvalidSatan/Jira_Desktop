@@ -73,6 +73,8 @@ jobs:
             release/*-mac-x64.dmg
             release/*-mac-arm64.zip
             release/*-mac-x64.zip
+            release/*.blockmap
+            release/latest-mac.yml
 
   build-windows:
     name: Build Windows
@@ -103,7 +105,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: jira-desktop-windows
-          path: release/*.exe
+          path: |
+            release/*.exe
+            release/*.exe.blockmap
+            release/latest.yml
 
   release:
     name: Publish GitHub Release
