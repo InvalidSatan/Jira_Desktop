@@ -4,12 +4,12 @@
 
 **A high-speed, keyboard-first desktop workstation for Jira Software, Jira Service Management, and JSM Assets CMDB.**
 
-![Electron](https://img.shields.io/badge/Electron-33-47848F?style=flat-square&logo=electron&logoColor=white)
+![Electron](https://img.shields.io/badge/Electron-45-47848F?style=flat-square&logo=electron&logoColor=white)
 ![React](https://img.shields.io/badge/React-18-61DAFB?style=flat-square&logo=react&logoColor=111827)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Vite](https://img.shields.io/badge/Vite-6-646CFF?style=flat-square&logo=vite&logoColor=white)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind%20CSS-3.4-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white)
-![Vitest](https://img.shields.io/badge/Vitest-2-6E9F18?style=flat-square&logo=vitest&logoColor=white)
+![Vitest](https://img.shields.io/badge/Vitest-5-6E9F18?style=flat-square&logo=vitest&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0078D6?style=flat-square&logo=apple&logoColor=white)
 
 [Overview](#overview) ·
@@ -309,15 +309,15 @@ JIRA_DESKTOP/
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Desktop Runtime** | Electron `33`, Node.js, `esbuild` |
+| **Desktop Runtime** | Electron `45`, Node.js, `esbuild` |
 | **Frontend & State** | React `18`, TypeScript `5.7`, Zustand `5`, Vite `6` |
 | **Styling & Visualization** | Tailwind CSS `3.4`, Lucide React, Recharts `2.15`, custom SVG topology graph |
-| **Verification** | Vitest `2`, TypeScript (`tsc --noEmit`) |
+| **Verification** | Vitest `5`, TypeScript (`tsc --noEmit`) |
 
 ### Automated Checks
 
 ```powershell
-# Run the full unit test suite (16 test files, 131 tests)
+# Run the full unit test suite (17 test files, 141 tests)
 npm test
 
 # Type-check both renderer and Electron main/preload sources

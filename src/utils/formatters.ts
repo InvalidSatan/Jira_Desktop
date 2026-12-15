@@ -84,20 +84,27 @@ export function formatSlaRemaining(millis: number): string {
   return negative ? `-${label} breached` : label;
 }
 
+const CSV_FORMULA_PREFIX_RE = /^[\t\r ]*[=+\-@]|^[\t\r]/;
+
+export function sanitizeCsvCell(cell: string | number | undefined | null): string {
+  const raw = cell == null ? '' : String(cell);
+  const neutralized =
+    typeof cell !== 'number' && CSV_FORMULA_PREFIX_RE.test(raw) ? `'${raw}` : raw;
+  if (/[",\n\r]/.test(neutralized)) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
 export function exportToCsv(
   filename: string,
   headers: string[],
   rows: Array<Array<string | number | undefined | null>>
 ): void {
-  const escape = (cell: string | number | undefined | null): string => {
-    const str = cell == null ? '' : String(cell);
-    if (/[",\n\r]/.test(str)) {
-      return `"${str.replace(/"/g, '""')}"`;
-    }
-    return str;
-  };
-
-  const lines = [headers.map(escape).join(','), ...rows.map((r) => r.map(escape).join(','))];
+  const lines = [
+    headers.map(sanitizeCsvCell).join(','),
+    ...rows.map((r) => r.map(sanitizeCsvCell).join(',')),
+  ];
   const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');

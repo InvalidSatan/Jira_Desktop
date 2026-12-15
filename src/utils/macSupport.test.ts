@@ -205,7 +205,7 @@ describe('macOS build assets and launcher verification', () => {
     const plist = fs.readFileSync(path.join(ROOT_DIR, 'build', 'entitlements.mac.plist'), 'utf8');
     expect(plist).toContain('com.apple.security.cs.allow-jit');
     expect(plist).toContain('com.apple.security.cs.allow-unsigned-executable-memory');
-    expect(plist).toContain('com.apple.security.cs.allow-dyld-environment-variables');
+    expect(plist).not.toContain('com.apple.security.cs.allow-dyld-environment-variables');
     expect(plist).toContain('com.apple.security.network.client');
 
     const launcherBuf = fs.readFileSync(path.join(ROOT_DIR, 'Launch-Jira-Desktop.command'));
@@ -218,11 +218,15 @@ describe('macOS build assets and launcher verification', () => {
       path.join(ROOT_DIR, '.github', 'workflows', 'build.yml'),
       'utf8'
     );
+    expect(workflow).toContain('permissions:\n  contents: read');
     expect(workflow).toContain('macos-latest');
     expect(workflow).toContain('npm run dist:mac');
     expect(workflow).toContain('lipo -info');
     expect(workflow).toContain('windows-latest');
     expect(workflow).toContain('unset CSC_LINK');
+    expect(workflow).toContain(
+      'softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65'
+    );
 
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>;

@@ -12,13 +12,14 @@ import {
   session,
   shell,
   Tray,
+  type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
   type ProxyConfig as ElectronProxyConfig,
   type Session,
 } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import { JiraCloudClient, normalizeSiteUrl } from './jiraCloudClient';
+import { JiraCloudClient } from './jiraCloudClient';
 import {
   buildBrowserWindowOptions,
   buildMacApplicationMenuSpec,
@@ -28,6 +29,15 @@ import {
   type MacMenuSpecItem,
   type TrayIconCandidate,
 } from './platformHelpers';
+import {
+  canReuseStoredProfileToken,
+  isAllowedMainNavigationUrl,
+  isAllowedSubframeNavigationUrl,
+  isSafeExternalHttpUrl,
+  isTrustedIpcSender,
+  sanitizeProxyUrl,
+  validateJiraSiteUrl,
+} from './securityHelpers';
 import { DEFAULT_LIVE_WATCH, normalizeLiveWatch } from '../src/shared/liveWatchConfig';
 import type {
   ActiveTimer,
@@ -454,13 +464,26 @@ function readConfigFile(): StoredConfigFile {
   }
 }
 
-function writeAtomicJson(targetPath: string, data: unknown): void {
+const PROD_INDEX_HTML_PATH = path.join(__dirname, '../dist/index.html');
+
+function writeAtomicJson(
+  targetPath: string,
+  data: unknown,
+  options?: { mode?: number }
+): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const payload = JSON.stringify(data, null, 2);
   const tmpPath = `${targetPath}.${process.pid}.tmp`;
+  const writeOpts: fs.WriteFileOptions =
+    options?.mode !== undefined
+      ? { encoding: 'utf8', mode: options.mode }
+      : 'utf8';
   try {
-    fs.writeFileSync(tmpPath, payload, 'utf8');
+    fs.writeFileSync(tmpPath, payload, writeOpts);
+    if (options?.mode !== undefined && process.platform !== 'win32') {
+      fs.chmodSync(tmpPath, options.mode);
+    }
     fs.renameSync(tmpPath, targetPath);
   } catch {
     try {
@@ -468,7 +491,10 @@ function writeAtomicJson(targetPath: string, data: unknown): void {
     } catch {
       // ignore cleanup error
     }
-    fs.writeFileSync(targetPath, payload, 'utf8');
+    fs.writeFileSync(targetPath, payload, writeOpts);
+    if (options?.mode !== undefined && process.platform !== 'win32') {
+      fs.chmodSync(targetPath, options.mode);
+    }
   }
 }
 
@@ -529,9 +555,13 @@ function saveEncryptedToken(
     ...existingMap,
     [profileId]: entry,
   };
-  writeAtomicJson(getSecretPath(), {
-    tokensByProfile,
-  } satisfies StoredSecretFile);
+  writeAtomicJson(
+    getSecretPath(),
+    {
+      tokensByProfile,
+    } satisfies StoredSecretFile,
+    { mode: 0o600 }
+  );
 }
 
 function readEncryptedToken(profileId?: string): string | null {
@@ -564,7 +594,11 @@ function deleteEncryptedToken(profileId?: string): void {
     if (Object.keys(nextTokens).length === 0) {
       fs.unlinkSync(getSecretPath());
     } else {
-      writeAtomicJson(getSecretPath(), { tokensByProfile: nextTokens } satisfies StoredSecretFile);
+      writeAtomicJson(
+        getSecretPath(),
+        { tokensByProfile: nextTokens } satisfies StoredSecretFile,
+        { mode: 0o600 }
+      );
     }
   } catch {
     // ignore missing file
@@ -908,27 +942,35 @@ function createWindow(): void {
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('https://') || url.startsWith('http://')) {
-      void shell.openExternal(url);
+    if (isSafeExternalHttpUrl(url)) {
+      void shell.openExternal(new URL(url.trim()).toString());
     }
     return { action: 'deny' };
   });
 
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    const allowedDev = Boolean(devUrl && url.startsWith(devUrl));
-    const allowedProd = Boolean(!devUrl && url.startsWith('file://'));
-    if (!allowedDev && !allowedProd) {
+    if (!isAllowedMainNavigationUrl(url, PROD_INDEX_HTML_PATH, devUrl)) {
       event.preventDefault();
-      if (url.startsWith('https://') || url.startsWith('http://')) {
-        void shell.openExternal(url);
+      if (isSafeExternalHttpUrl(url)) {
+        void shell.openExternal(new URL(url.trim()).toString());
       }
     }
+  });
+
+  mainWindow.webContents.on('will-frame-navigate', (details) => {
+    if (!isAllowedSubframeNavigationUrl(details.url, PROD_INDEX_HTML_PATH, devUrl)) {
+      details.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
   });
 
   if (devUrl) {
     void mainWindow.loadURL(devUrl);
   } else {
-    void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    void mainWindow.loadFile(PROD_INDEX_HTML_PATH);
   }
 }
 
@@ -965,44 +1007,62 @@ function buildConfigSnapshot(): AppConfigSnapshot {
   };
 }
 
+function handleSecureIpc(
+  channel: string,
+  listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown
+): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (
+      !isTrustedIpcSender(
+        event.senderFrame?.url,
+        PROD_INDEX_HTML_PATH,
+        process.env.VITE_DEV_SERVER_URL
+      )
+    ) {
+      throw new Error('Blocked IPC request from untrusted origin.');
+    }
+    return listener(event, ...args);
+  });
+}
+
 function registerIpcHandlers(): void {
-  ipcMain.handle('window:minimize', () => {
+  handleSecureIpc('window:minimize', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.minimize();
   });
 
-  ipcMain.handle('window:maximize', () => {
+  handleSecureIpc('window:maximize', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
     else mainWindow.maximize();
   });
 
-  ipcMain.handle('window:close', () => {
+  handleSecureIpc('window:close', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.close();
   });
 
-  ipcMain.handle('window:isMaximized', () => {
+  handleSecureIpc('window:isMaximized', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return false;
     return mainWindow.isMaximized();
   });
 
-  ipcMain.handle('window:isFullScreen', () => {
+  handleSecureIpc('window:isFullScreen', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return false;
     return mainWindow.isFullScreen();
   });
 
-  ipcMain.handle('app:openExternal', async (_event, url: string) => {
-    if (typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'))) {
-      await shell.openExternal(url);
+  handleSecureIpc('app:openExternal', async (_event, url: string) => {
+    if (isSafeExternalHttpUrl(url)) {
+      await shell.openExternal(new URL(url.trim()).toString());
     }
   });
 
-  ipcMain.handle('app:getVersion', () => {
+  handleSecureIpc('app:getVersion', () => {
     return app.getVersion();
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'app:showNotification',
     (_event, payload: DesktopNotificationPayload): boolean => {
       try {
@@ -1027,16 +1087,26 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('config:get', (): AppConfigSnapshot => {
+  handleSecureIpc('config:get', (): AppConfigSnapshot => {
     return buildConfigSnapshot();
   });
 
-  ipcMain.handle('config:savePreferences', async (_event, prefs: AppPreferences) => {
+  handleSecureIpc('config:savePreferences', async (_event, prefs: AppPreferences) => {
     const cfg = readConfigFile();
+    const rawProxy = prefs?.proxy ?? cfg.preferences.proxy ?? DEFAULT_PREFERENCES.proxy;
+    const sanitizedProxyUrl = sanitizeProxyUrl(rawProxy?.url);
+    const nextProxy: ProxyConfig =
+      rawProxy?.mode === 'custom'
+        ? sanitizedProxyUrl
+          ? { mode: 'custom', url: sanitizedProxyUrl }
+          : { mode: 'system' }
+        : rawProxy?.mode === 'direct'
+          ? { mode: 'direct' }
+          : { mode: 'system' };
     const nextPrefs: AppPreferences = {
       ...DEFAULT_PREFERENCES,
       ...prefs,
-      proxy: prefs?.proxy ?? cfg.preferences.proxy ?? DEFAULT_PREFERENCES.proxy,
+      proxy: nextProxy,
       liveWatch: normalizeLiveWatch(prefs?.liveWatch),
     };
     writeConfigFile({
@@ -1051,7 +1121,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('config:saveWorkspaceMode', (_event, mode: WorkspaceMode) => {
+  handleSecureIpc('config:saveWorkspaceMode', (_event, mode: WorkspaceMode) => {
     const cfg = readConfigFile();
     writeConfigFile({
       ...cfg,
@@ -1059,11 +1129,11 @@ function registerIpcHandlers(): void {
     });
   });
 
-  ipcMain.handle('config:saveImportedDashboards', (_event, dashboards: ImportedDashboard[]) => {
+  handleSecureIpc('config:saveImportedDashboards', (_event, dashboards: ImportedDashboard[]) => {
     writeDashboardsCache(Array.isArray(dashboards) ? dashboards : []);
   });
 
-  ipcMain.handle('config:saveAssetSearches', (_event, searches: SavedAssetSearch[]) => {
+  handleSecureIpc('config:saveAssetSearches', (_event, searches: SavedAssetSearch[]) => {
     const cfg = readConfigFile();
     writeConfigFile({
       ...cfg,
@@ -1071,7 +1141,7 @@ function registerIpcHandlers(): void {
     });
   });
 
-  ipcMain.handle('config:saveFilters', (_event, filters: SavedFilter[]) => {
+  handleSecureIpc('config:saveFilters', (_event, filters: SavedFilter[]) => {
     const cfg = readConfigFile();
     writeConfigFile({
       ...cfg,
@@ -1079,7 +1149,7 @@ function registerIpcHandlers(): void {
     });
   });
 
-  ipcMain.handle('config:saveActiveTimer', (_event, timer: ActiveTimer | null) => {
+  handleSecureIpc('config:saveActiveTimer', (_event, timer: ActiveTimer | null) => {
     const cfg = readConfigFile();
     writeConfigFile({
       ...cfg,
@@ -1087,7 +1157,7 @@ function registerIpcHandlers(): void {
     });
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'config:saveSessionTabs',
     (
       _event,
@@ -1107,7 +1177,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'config:saveProfile',
     (
       _event,
@@ -1132,9 +1202,27 @@ function registerIpcHandlers(): void {
         `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       const authType: JiraAuthType =
         input.authType === 'datacenter-pat' ? 'datacenter-pat' : 'cloud-basic';
-      const normalizedUrl = normalizeSiteUrl(input.siteUrl, authType === 'datacenter-pat');
+      const urlCheck = validateJiraSiteUrl(input.siteUrl, authType);
+      if (!urlCheck.ok) {
+        throw new Error(urlCheck.error);
+      }
+      const normalizedUrl = urlCheck.normalizedUrl;
 
-      if (input.apiToken && input.apiToken.trim().length > 0) {
+      const prev = existingProfiles.find((p) => p.id === profileId);
+      const hasNewToken = Boolean(input.apiToken && input.apiToken.trim().length > 0);
+      const existingStoredToken = readEncryptedToken(profileId);
+      if (
+        prev &&
+        existingStoredToken &&
+        !hasNewToken &&
+        !canReuseStoredProfileToken(normalizedUrl, prev.siteUrl, authType)
+      ) {
+        throw new Error(
+          'Site URL origin changed. Please re-enter your API token or Personal Access Token before saving.'
+        );
+      }
+
+      if (hasNewToken && input.apiToken) {
         saveEncryptedToken(
           input.apiToken.trim(),
           Boolean(input.allowPlaintextFallback),
@@ -1142,8 +1230,7 @@ function registerIpcHandlers(): void {
         );
       }
 
-      const prev = existingProfiles.find((p) => p.id === profileId);
-      const hasToken = Boolean(input.apiToken?.trim() || readEncryptedToken(profileId));
+      const hasToken = Boolean(hasNewToken || existingStoredToken);
       const profile: ConnectionProfile = {
         id: profileId,
         name: input.name.trim() || normalizedUrl,
@@ -1188,7 +1275,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('config:setActiveProfile', (_event, profileId: string): AppConfigSnapshot => {
+  handleSecureIpc('config:setActiveProfile', (_event, profileId: string): AppConfigSnapshot => {
     const cfg = readConfigFile();
     const target = (cfg.profiles ?? []).find((p) => p.id === profileId);
     if (!target) {
@@ -1207,7 +1294,7 @@ function registerIpcHandlers(): void {
     return buildConfigSnapshot();
   });
 
-  ipcMain.handle('config:deleteProfile', (_event, profileId: string): AppConfigSnapshot => {
+  handleSecureIpc('config:deleteProfile', (_event, profileId: string): AppConfigSnapshot => {
     const cfg = readConfigFile();
     const nextProfiles = (cfg.profiles ?? []).filter((p) => p.id !== profileId);
     deleteEncryptedToken(profileId);
@@ -1229,7 +1316,7 @@ function registerIpcHandlers(): void {
     return buildConfigSnapshot();
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'config:saveConnection',
     (
       _event,
@@ -1249,16 +1336,33 @@ function registerIpcHandlers(): void {
       const cfg = readConfigFile();
       const authType: JiraAuthType =
         input.authType === 'datacenter-pat' ? 'datacenter-pat' : 'cloud-basic';
+      const urlCheck = validateJiraSiteUrl(input.siteUrl, authType);
+      if (!urlCheck.ok) {
+        throw new Error(urlCheck.error);
+      }
+      const normalizedUrl = urlCheck.normalizedUrl;
       const profileId = input.profileId?.trim() || cfg.activeProfileId || 'default';
-      if (input.apiToken && input.apiToken.trim().length > 0) {
+      const prevProfile = (cfg.profiles ?? []).find((p) => p.id === profileId);
+      const hasNewToken = Boolean(input.apiToken && input.apiToken.trim().length > 0);
+      const existingStoredToken = readEncryptedToken(profileId);
+      if (
+        prevProfile &&
+        existingStoredToken &&
+        !hasNewToken &&
+        !canReuseStoredProfileToken(normalizedUrl, prevProfile.siteUrl, authType)
+      ) {
+        throw new Error(
+          'Site URL origin changed. Please re-enter your API token or Personal Access Token before saving.'
+        );
+      }
+
+      if (hasNewToken && input.apiToken) {
         saveEncryptedToken(
           input.apiToken.trim(),
           Boolean(input.allowPlaintextFallback),
           profileId
         );
       }
-      const normalizedUrl = normalizeSiteUrl(input.siteUrl, authType === 'datacenter-pat');
-      const prevProfile = (cfg.profiles ?? []).find((p) => p.id === profileId);
       let fallbackHost = 'Primary Jira';
       try {
         fallbackHost = new URL(normalizedUrl).hostname || 'Primary Jira';
@@ -1297,7 +1401,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('config:clearConnection', () => {
+  handleSecureIpc('config:clearConnection', () => {
     const cfg = readConfigFile();
     const activeId = cfg.activeProfileId;
     const remainingProfiles = activeId
@@ -1321,7 +1425,7 @@ function registerIpcHandlers(): void {
     invalidateLiveClient();
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:testConnection',
     async (
       _event,
@@ -1335,21 +1439,57 @@ function registerIpcHandlers(): void {
       }
     ) => {
       const cfg = readConfigFile();
-      const token =
-        input.apiToken?.trim() ||
-        readEncryptedToken(input.profileId ?? cfg.activeProfileId);
+      const authType: JiraAuthType =
+        input.authType === 'datacenter-pat' ? 'datacenter-pat' : 'cloud-basic';
+      const urlCheck = validateJiraSiteUrl(input.siteUrl, authType);
+      if (!urlCheck.ok) {
+        return {
+          ok: false,
+          error: urlCheck.error,
+        };
+      }
+
+      let token: string | null = input.apiToken?.trim() || null;
+      if (!token) {
+        const requestedProfileId = input.profileId?.trim();
+        const storedProfile = requestedProfileId
+          ? (cfg.profiles ?? []).find((p) => p.id === requestedProfileId)
+          : (cfg.profiles ?? []).find((p) => p.id === cfg.activeProfileId) ??
+            (cfg.connection
+              ? {
+                  id: cfg.connection.profileId || cfg.activeProfileId || 'default',
+                  siteUrl: cfg.connection.siteUrl,
+                }
+              : undefined);
+
+        if (storedProfile) {
+          const candidateToken = readEncryptedToken(storedProfile.id);
+          if (candidateToken) {
+            if (canReuseStoredProfileToken(urlCheck.normalizedUrl, storedProfile.siteUrl, authType)) {
+              token = candidateToken;
+            } else {
+              return {
+                ok: false,
+                error:
+                  'Site URL origin changed. Please re-enter your API token or Personal Access Token to test this site.',
+              };
+            }
+          }
+        }
+      }
+
       if (!token) {
         return {
           ok: false,
           error:
-            input.authType === 'datacenter-pat'
+            authType === 'datacenter-pat'
               ? 'Please enter a Personal Access Token.'
               : 'Please enter a Jira Cloud API token.',
         };
       }
       const client = new JiraCloudClient({
-        authType: input.authType ?? 'cloud-basic',
-        siteUrl: input.siteUrl,
+        authType,
+        siteUrl: urlCheck.normalizedUrl,
         email: input.email,
         apiToken: token,
         assetsWorkspaceId: input.assetsWorkspaceId,
@@ -1359,7 +1499,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:syncWorkspace', async () => {
+  handleSecureIpc('jira:syncWorkspace', async () => {
     try {
       const { client, connection } = getLiveClient();
       const result = await client.syncWorkspace();
@@ -1421,7 +1561,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:searchIssues',
     async (_event, jql: string, maxResults = 100, nextPageToken?: string) => {
       try {
@@ -1439,7 +1579,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:getIssueFull', async (_event, issueKey: string) => {
+  handleSecureIpc('jira:getIssueFull', async (_event, issueKey: string) => {
     try {
       const { client } = getLiveClient();
       const res = await client.getIssueFull(issueKey);
@@ -1449,7 +1589,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:updateIssueField',
     async (_event, issueKey: string, fieldKey: string, value: unknown) => {
       try {
@@ -1462,7 +1602,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:searchAssignableUsers',
     async (_event, issueKey: string, query?: string) => {
       try {
@@ -1475,7 +1615,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:searchUsers', async (_event, query?: string) => {
+  handleSecureIpc('jira:searchUsers', async (_event, query?: string) => {
     try {
       const { client } = getLiveClient();
       const users = await client.searchUsers(query);
@@ -1485,7 +1625,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:getTransitions', async (_event, issueKey: string) => {
+  handleSecureIpc('jira:getTransitions', async (_event, issueKey: string) => {
     try {
       const { client } = getLiveClient();
       const transitions = await client.getTransitions(issueKey);
@@ -1495,7 +1635,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:transitionIssue',
     async (
       _event,
@@ -1514,7 +1654,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:createIssue', async (_event, input: CreateIssueInput) => {
+  handleSecureIpc('jira:createIssue', async (_event, input: CreateIssueInput) => {
     try {
       const { client } = getLiveClient();
       const issue = await client.createIssue(input);
@@ -1524,7 +1664,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:getProjectCreateMeta', async (_event, projectKey: string) => {
+  handleSecureIpc('jira:getProjectCreateMeta', async (_event, projectKey: string) => {
     try {
       const { client } = getLiveClient();
       const meta = await client.getProjectCreateMeta(projectKey);
@@ -1539,7 +1679,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getCreateMetaFields',
     async (_event, projectKey: string, issueTypeId: string) => {
       try {
@@ -1556,7 +1696,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:getWatchers', async (_event, issueKey: string) => {
+  handleSecureIpc('jira:getWatchers', async (_event, issueKey: string) => {
     try {
       const { client } = getLiveClient();
       const watchers = await client.getWatchers(issueKey);
@@ -1566,7 +1706,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:setWatching', async (_event, issueKey: string, watch: boolean) => {
+  handleSecureIpc('jira:setWatching', async (_event, issueKey: string, watch: boolean) => {
     try {
       const { client } = getLiveClient();
       const watchers = await client.setWatching(issueKey, watch);
@@ -1576,7 +1716,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:getIssueLinkTypes', async () => {
+  handleSecureIpc('jira:getIssueLinkTypes', async () => {
     try {
       const { client } = getLiveClient();
       const linkTypes = await client.getIssueLinkTypes();
@@ -1586,7 +1726,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:createIssueLink',
     async (
       _event,
@@ -1602,7 +1742,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:deleteIssueLink', async (_event, linkId: string) => {
+  handleSecureIpc('jira:deleteIssueLink', async (_event, linkId: string) => {
     try {
       const { client } = getLiveClient();
       await client.deleteIssueLink(linkId);
@@ -1612,7 +1752,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:updateIssue', async (_event, issueKey: string, patch: Partial<Issue>) => {
+  handleSecureIpc('jira:updateIssue', async (_event, issueKey: string, patch: Partial<Issue>) => {
     try {
       const { client } = getLiveClient();
       await client.updateIssue(issueKey, patch);
@@ -1622,7 +1762,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:addComment',
     async (_event, issueKey: string, bodyText: string, isInternal?: boolean, bodyAdf?: AdfDocument) => {
       try {
@@ -1635,7 +1775,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:addIssueAttachments',
     async (_event, issueKey: string, files: AttachmentUploadInput[]) => {
       try {
@@ -1652,7 +1792,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:deleteIssueAttachment',
     async (_event, attachmentId: string) => {
       try {
@@ -1665,7 +1805,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getAttachmentContent',
     async (_event, targetUrl: string, fallbackMimeType?: string) => {
       try {
@@ -1686,7 +1826,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:saveAttachmentFile',
     async (
       _event,
@@ -1729,7 +1869,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:addWorklog',
     async (
       _event,
@@ -1748,7 +1888,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:updateWorklog',
     async (
       _event,
@@ -1774,7 +1914,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:deleteWorklog', async (_event, issueKey: string, worklogId: string) => {
+  handleSecureIpc('jira:deleteWorklog', async (_event, issueKey: string, worklogId: string) => {
     try {
       const { client } = getLiveClient();
       await client.deleteWorklog(issueKey, worklogId);
@@ -1784,7 +1924,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:answerApproval',
     async (_event, issueKey: string, approvalId: string, decision: 'approve' | 'decline') => {
       try {
@@ -1797,7 +1937,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getQueueIssues',
     async (_event, serviceDeskId: string, queueId: string, maxResults = 100, start = 0) => {
       try {
@@ -1816,7 +1956,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:refreshQueues', async (_event, serviceDeskId?: string) => {
+  handleSecureIpc('jira:refreshQueues', async (_event, serviceDeskId?: string) => {
     try {
       const { client } = getLiveClient();
       const res = await client.getServiceDeskQueues(serviceDeskId);
@@ -1826,7 +1966,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:moveIssuesToSprint', async (_event, sprintId: string, issueKeys: string[]) => {
+  handleSecureIpc('jira:moveIssuesToSprint', async (_event, sprintId: string, issueKeys: string[]) => {
     try {
       const { client } = getLiveClient();
       await client.moveIssuesToSprint(sprintId, issueKeys);
@@ -1836,7 +1976,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('jira:moveIssuesToBacklog', async (_event, issueKeys: string[]) => {
+  handleSecureIpc('jira:moveIssuesToBacklog', async (_event, issueKeys: string[]) => {
     try {
       const { client } = getLiveClient();
       await client.moveIssuesToBacklog(issueKeys);
@@ -1846,7 +1986,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:createSprint',
     async (
       _event,
@@ -1862,7 +2002,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:updateSprint',
     async (
       _event,
@@ -1885,7 +2025,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getBoardIssues',
     async (_event, boardId: string, activeSprintId?: string, maxResults = 200) => {
       try {
@@ -1898,7 +2038,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:createFilter',
     async (
       _event,
@@ -1914,7 +2054,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:setFilterFavourite',
     async (_event, filterId: string, favourite: boolean) => {
       try {
@@ -1927,7 +2067,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:deleteFilter', async (_event, filterId: string) => {
+  handleSecureIpc('jira:deleteFilter', async (_event, filterId: string) => {
     try {
       const { client } = getLiveClient();
       await client.deleteSavedFilter(filterId);
@@ -1937,7 +2077,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:createSubtask',
     async (_event, parentKey: string, projectKey: string, summary: string) => {
       try {
@@ -1950,7 +2090,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:updateIssueAssets',
     async (
       _event,
@@ -1974,7 +2114,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('jira:listDashboards', async () => {
+  handleSecureIpc('jira:listDashboards', async () => {
     try {
       const { client } = getLiveClient();
       const dashboards = await client.listDashboards();
@@ -1984,7 +2124,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:importDashboard',
     async (_event, dashboardId: string, summary?: JiraDashboardSummary) => {
       try {
@@ -1997,7 +2137,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:searchAssetsAql',
     async (
       _event,
@@ -2034,7 +2174,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:searchAssetsBySerial',
     async (_event, query: string, workspaceId?: string, schemaId?: string) => {
       try {
@@ -2064,7 +2204,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:searchAssetReferenceObjects',
     async (_event, req: AssetReferenceSearchRequest) => {
       try {
@@ -2092,7 +2232,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getAssetConnectedIssues',
     async (_event, objectId: string, workspaceId?: string) => {
       try {
@@ -2107,7 +2247,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getObjectTypeAttributes',
     async (_event, objectTypeId: string, workspaceId?: string) => {
       try {
@@ -2128,7 +2268,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getAssetObjectFull',
     async (_event, objectId: string, workspaceId?: string) => {
       try {
@@ -2143,7 +2283,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:updateAssetAttribute',
     async (
       _event,
@@ -2173,7 +2313,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:createAssetObject',
     async (_event, input: CreateAssetInput, workspaceId?: string) => {
       try {
@@ -2188,7 +2328,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:updateAssetObject',
     async (_event, objectId: string, patch: Record<string, unknown>, workspaceId?: string) => {
       try {
@@ -2203,7 +2343,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:deleteAssetObject',
     async (_event, objectId: string, workspaceId?: string) => {
       try {
@@ -2218,7 +2358,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getAssetHistory',
     async (_event, objectId: string, workspaceId?: string) => {
       try {
@@ -2233,7 +2373,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:getAssetAttachments',
     async (_event, objectId: string, workspaceId?: string) => {
       try {
@@ -2254,7 +2394,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleSecureIpc(
     'jira:pollUpdates',
     async (_event, req: LiveWatchPollRequest) => {
       try {
@@ -2291,6 +2431,13 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      callback(permission === 'clipboard-sanitized-write');
+    });
+    session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+      return permission === 'clipboard-sanitized-write';
+    });
+
     const initialCfg = readConfigFile();
     await applyProxyConfig(initialCfg.preferences.proxy);
     registerIpcHandlers();

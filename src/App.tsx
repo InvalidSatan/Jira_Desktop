@@ -280,6 +280,18 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  useEffect(() => {
+    const preventFileDropNavigation = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', preventFileDropNavigation);
+    window.addEventListener('drop', preventFileDropNavigation);
+    return () => {
+      window.removeEventListener('dragover', preventFileDropNavigation);
+      window.removeEventListener('drop', preventFileDropNavigation);
+    };
+  }, []);
+
   const renderView = (view: NavView) => {
     switch (view) {
       case 'my-work':
