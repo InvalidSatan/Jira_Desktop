@@ -1,6 +1,6 @@
 {
   "name": "jira-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "JIRA Desktop — Sleek enterprise workstation for Jira Cloud, Service Management & Assets",
   "main": "dist-electron/main.cjs",
